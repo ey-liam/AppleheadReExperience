@@ -141,6 +141,8 @@ u32 Hook_CamToolsDepthRefine() {
   return 0u;
 }
 
+REX_EXTERN(__imp__sub_82F622F0);
+
 
 std::string ReadGuestWStringAscii(rex::u8* base, u32 guest_addr) {
   if (guest_addr == 0u) {
@@ -220,12 +222,32 @@ REX_HOOK_RAW(sub_82F8FA10) {
   }
 }
 
-// NOTE(alpha.8): reactivating the original in real mode (alpha.7) crashed the CamTools
-// thread with a tracked player (guest read 0x2A at lr=82F62480, log _025) because it
-// dereferences depth/skeleton globals our synthesized frames don't fully populate.
-// The skeleton-based crown hook (sub_82F8FA10) already covers this refinement, so the
-// stub stays in all modes.
-REX_HOOK(sub_82F622F0, Hook_CamToolsDepthRefine);
+// CamToolsDepthRefine reads depth pixels via *(frame+72) with stride *(frame+48).
+// On real Xbox the NUI kernel fills those fields; our synthesized frames only publish
+// the pixel buffer through the bridge, so populate them before running the original
+// (alpha.7 crashed at lr=82F62480 reading guest 0x2A with *(frame+72)==0, log _025).
+// Virtual Kinect has no depth buffer: keep the stub (crown comes from the skeleton hook).
+REX_HOOK_RAW(sub_82F622F0) {
+  if (applehead::nui::IsUsingVirtualKinect()) {
+    ctx.r3.u64 = Hook_CamToolsDepthRefine();
+    return;
+  }
+  const rex::u32 frame = ctx.r4.u32;
+  const rex::u32 pixels = applehead::nui::CurrentDepthPixelsGuestAddr();
+  static std::atomic_flag logged_depth;
+  if (frame != 0u && pixels != 0u) {
+    *rex::memory::GuestPtr<be_u32*>(base, frame + 72u) = pixels;
+    auto* width = rex::memory::GuestPtr<be_u32*>(base, frame + 48u);
+    if (static_cast<rex::u32>(*width) == 0u) {
+      *width = applehead::nui::CurrentDepthWidth();
+    }
+    if (!logged_depth.test_and_set()) {
+      REXLOG_INFO("CamToolsDepthRefine: populated frame depth buffer @ {:#x} (w={})", pixels,
+                  applehead::nui::CurrentDepthWidth());
+    }
+  }
+  __imp__sub_82F622F0(ctx, base);
+}
 
 // Play Space & gesture detours for Virtual Kinect (passes through untouched for real Kinect)
 REX_DETOUR(sub_82F5C000, rex::u32, (rex::u32 self, rex::be_f32* pos)) {

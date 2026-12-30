@@ -1,8 +1,8 @@
 diff --git a/src/kernel/usb_microphones.cpp b/src/kernel/usb_microphones.cpp
-index c0478dde..39bc2d3f 100644
+index c0478dde..364e0d85 100644
 --- a/src/kernel/usb_microphones.cpp
 +++ b/src/kernel/usb_microphones.cpp
-@@ -495,6 +495,16 @@ bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock
+@@ -495,6 +495,17 @@ bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock
    }
    const u32 request_ptr = slot.reads.front();
    u8* block = Translate(request_ptr);
@@ -12,14 +12,15 @@ index c0478dde..39bc2d3f 100644
 +  // lr=BCBCBCBC on the USB Microphones thread).
 +  if (memory::load_and_swap<u16>(block + kOffsetCode) != kCodeRead ||
 +      !StateOf(runtime_).GetAddressSpace()->IsAddressMapped(
-+          memory::load_and_swap<u32>(block + kOffsetArgument))) {
++          memory::load_and_swap<u32>(block + kOffsetArgument)) ||
++      memory::load_and_swap<u32>(block + kOffsetCount) > 64) {
 +    slot.reads.pop_front();
 +    return true;
 +  }
    const u32 count = memory::load_and_swap<u32>(block + kOffsetCount);
    const u32 buffer_ptr = memory::load_and_swap<u32>(block + kOffsetArgument);
    const u32 frames = count * (slot.packet_bytes / 2);
-@@ -569,7 +579,10 @@ bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock
+@@ -569,7 +580,10 @@ bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock
  void UsbMicrophones::CallCompletion(u32 request_ptr, X_STATUS status, u32 statuses_ptr,
                                      u32 lengths_ptr) {
    const u32 routine = memory::load_and_swap<u32>(Translate(request_ptr) + kOffsetRoutine);

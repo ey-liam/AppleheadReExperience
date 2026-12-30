@@ -225,6 +225,8 @@ struct BridgeState {
   FnNuiImageStreamReleaseFrame fn_image_release = nullptr;
 #endif
   std::map<rex::u32, ImageStreamState> image_streams;
+  std::atomic<rex::u32> current_depth_pixels{0};
+  std::atomic<rex::u32> current_depth_width{0};
 };
 
 BridgeState& State() {
@@ -1421,6 +1423,10 @@ rex::u32 GetNextImageFrame(rex::u32 guest_handle, rex::u32 /*wait_ms*/, rex::be_
   ++stream.frame_number;
   stream.pixel_swap ^= 1;
   stream.last_player_pixels = player_pixels;
+  if (stream.guest_type == 1u) {
+    st.current_depth_pixels.store(dst_addr, std::memory_order_release);
+    st.current_depth_width.store(stream.width, std::memory_order_release);
+  }
 
   // Refresh guest texture + frame objects for the buffer just filled.
   GuestWriteU32(base, stream.guest_texture + 24, dst_addr);
@@ -1458,6 +1464,14 @@ rex::u32 GetNextImageFrame(rex::u32 guest_handle, rex::u32 /*wait_ms*/, rex::be_
 rex::u32 ReleaseImageFrame(rex::u32 /*guest_handle*/, rex::u32 /*guest_frame*/) {
   // Double-buffered guest frames are recycled by the next GetNextImageFrame; nothing to free.
   return 0u;
+}
+
+rex::u32 CurrentDepthPixelsGuestAddr() {
+  return State().current_depth_pixels.load(std::memory_order_acquire);
+}
+
+rex::u32 CurrentDepthWidth() {
+  return State().current_depth_width.load(std::memory_order_acquire);
 }
 
 rex::u32 EnableSkeletonTracking(rex::u32 flags) {

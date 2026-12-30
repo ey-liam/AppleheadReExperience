@@ -4,6 +4,16 @@ Todas las compilaciones actuales corresponden a fase **Alpha temprana** (enfoque
 
 ---
 
+## `[0.1.0-alpha.10]` — 2026-12-30
+
+### DepthRefine con buffer real (sin crash) y botón OPCIONES nativo: investigación
+
+- **`CamToolsDepthRefine` vuelve a correr el original en modo real, sin crashear:** el crash de Alpha.7 (`_025`, lectura guest `0x2A` en `82F62480`) era porque el original lee la profundidad desde `*(frame+72)` con stride `*(frame+48)`, campos que en Xbox rellena el kernel NUI y que nadie poblaba. El hook RAW ahora escribe ahí el buffer de profundidad entregado por el puente (guest addr + ancho 640) antes de llamar al original; en Virtual sigue el stub. Verificado en vivo con jugador rastreado: `CamToolsDepthRefine: populated frame depth buffer`, sin crash en esa ruta (el formato guest `depth<<5|player` coincide con el `&7` que el juego aplica a cada píxel).
+- **Worker de micrófono, segunda guarda:** además de validar bloque/rutina, `CompleteRead` descarta lecturas con `count` irreal (>64) que tras una reutilización del bloque habrían desbordado el buffer guest. Diagnóstico con logging de rutinas (`828E8348` control / `828E8928` lecturas, bloques sanos `count=8`): el patrón restante es una carrera del propio juego al reutilizar su bloque de control cada pocos ms; con las guardas, la corrida de diagnóstico de 180 s terminó sin crash.
+- **Botón OPCIONES nativo idéntico al juego: investigado, no viable a corto plazo.** Sí existe la ranura dormida (izquierda ~+4.5°, `state5`), pero activarla con texto propio exige mapear los campos de texto/acción del widget radial Yeti (`sub_82DFFC00` solo evalúa hover/ángulos; el texto y la acción viven en la construcción del widget desde scripts `.LIN`) e interceptar su confirmación sin romper el flujo de menús. Riesgo alto de regresiones; se mantiene el botón overlay `OPCIONES ◆` (visible y clicable, verificado por captura en Alpha.9) y queda como trabajo futuro de RE.
+
+---
+
 ## `[0.1.0-alpha.9]` — 2026-12-30
 
 ### Crash del worker de micrófono (SDK) y botón OPCIONES por fin visible
