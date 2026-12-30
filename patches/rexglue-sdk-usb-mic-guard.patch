@@ -1,8 +1,126 @@
 diff --git a/src/kernel/usb_microphones.cpp b/src/kernel/usb_microphones.cpp
-index c0478dde..364e0d85 100644
+index c0478dde..0fb9154b 100644
 --- a/src/kernel/usb_microphones.cpp
 +++ b/src/kernel/usb_microphones.cpp
-@@ -495,6 +495,17 @@ bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock
+@@ -1,4 +1,4 @@
+-/**
++﻿/**
+  * @file        kernel/usb_microphones.cpp
+  * @brief       The title's USB microphones (see kernel/usb_microphones.h)
+  *
+@@ -174,7 +174,7 @@ void UsbMicrophones::Shutdown() {
+     worker_thread_ = 0;
+   }
+   {
+-    std::lock_guard<std::mutex> lock(mutex_);
++    std::lock_guard<std::recursive_mutex> lock(mutex_);
+     for (Slot& slot : slots_) {
+       slot.recording.reset();
+       slot.reads.clear();
+@@ -195,7 +195,7 @@ IUsbMicrophones::Presence UsbMicrophones::GetContext(u32 index, u32* out_context
+   if (!enabled_ || index >= kCount || !slots_[index].configured) {
+     return IUsbMicrophones::Presence::kNotConfigured;
+   }
+-  std::lock_guard<std::mutex> lock(mutex_);
++  std::lock_guard<std::recursive_mutex> lock(mutex_);
+   const Slot& slot = slots_[index];
+   if (!slot.present) {
+     return IUsbMicrophones::Presence::kDisconnected;
+@@ -212,7 +212,7 @@ X_STATUS UsbMicrophones::Request(u32 request_ptr) {
+   const u16 code = memory::load_and_swap<u16>(block + kOffsetCode);
+   const u16 handle = memory::load_and_swap<u16>(block + kOffsetHandle);
+ 
+-  std::unique_lock<std::mutex> lock(mutex_);
++  std::unique_lock<std::recursive_mutex> lock(mutex_);
+   Slot* slot = nullptr;
+   for (Slot& candidate : slots_) {
+     if (candidate.present && candidate.handle == handle) {
+@@ -285,7 +285,7 @@ void UsbMicrophones::WorkerMain() {
+ 
+     {
+       // Reads of a device that went away end with an error, as on the console.
+-      std::lock_guard<std::mutex> lock(mutex_);
++      std::lock_guard<std::recursive_mutex> lock(mutex_);
+       for (Slot& slot : slots_) {
+         if (!slot.present || !slot.open) {
+           std::ranges::move(slot.reads, std::back_inserter(failed_reads));
+@@ -293,9 +293,12 @@ void UsbMicrophones::WorkerMain() {
+         }
+       }
+     }
+-    for (const u32 request_ptr : failed_reads) {
+-      CallCompletion(request_ptr, kStatusDeviceNotConnected, packet_statuses_ptr_,
+-                     packet_lengths_ptr_);
++    {
++      std::lock_guard<std::recursive_mutex> lock(mutex_);
++      for (const u32 request_ptr : failed_reads) {
++        CallCompletion(request_ptr, kStatusDeviceNotConnected, packet_statuses_ptr_,
++                       packet_lengths_ptr_);
++      }
+     }
+     failed_reads.clear();
+ 
+@@ -303,7 +306,7 @@ void UsbMicrophones::WorkerMain() {
+     for (;;) {
+       Pending pending;
+       {
+-        std::lock_guard<std::mutex> lock(mutex_);
++        std::lock_guard<std::recursive_mutex> lock(mutex_);
+         if (pending_.empty()) {
+           break;
+         }
+@@ -313,7 +316,7 @@ void UsbMicrophones::WorkerMain() {
+       Complete(pending);
+     }
+ 
+-    std::unique_lock<std::mutex> lock(mutex_);
++    std::unique_lock<std::recursive_mutex> lock(mutex_);
+     for (Slot& slot : slots_) {
+       while (CompleteRead(slot, lock)) {}
+     }
+@@ -330,7 +333,7 @@ void UsbMicrophones::RefreshPresence() {
+         (IsDefault(slot.device) ? !devices.empty()
+                                 : std::ranges::find(devices, slot.device) != devices.end());
+   }
+-  std::lock_guard<std::mutex> lock(mutex_);
++  std::lock_guard<std::recursive_mutex> lock(mutex_);
+   for (u32 i = 0; i < kCount; ++i) {
+     Slot& slot = slots_[i];
+     if (present[i] == slot.present) {
+@@ -376,8 +379,12 @@ bool UsbMicrophones::OpenRecording(Slot& slot) {
+ 
+ void UsbMicrophones::Complete(const Pending& pending) {
+   X_STATUS status = X_STATUS_SUCCESS;
++  // Applehead patch: hold mutex_ (now recursive) through CallCompletion so the title
++  // cannot rewrite the shared request block while its completion routine reads it
++  // (MJ polls/reuses one block from its audio thread; torn reads crashed the worker).
++  // The routine re-enters Request() to queue the next transfer, hence recursive.
+   {
+-    std::lock_guard<std::mutex> lock(mutex_);
++    std::lock_guard<std::recursive_mutex> lock(mutex_);
+     Slot& slot = slots_[pending.slot];
+     u8* block = Translate(pending.request_ptr);
+     // A block the title used again before its request ended (The Beatles: Rock Band sets the
+@@ -432,8 +439,8 @@ void UsbMicrophones::Complete(const Pending& pending) {
+           break;
+       }
+     }
+-  }
+   CallCompletion(pending.request_ptr, status, 0, 0);
++  }
+ }
+ 
+ X_STATUS UsbMicrophones::Control(Slot& slot, u32 request_ptr) {
+@@ -481,7 +488,7 @@ X_STATUS UsbMicrophones::Control(Slot& slot, u32 request_ptr) {
+   return X_STATUS_SUCCESS;
+ }
+ 
+-bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock) {
++bool UsbMicrophones::CompleteRead(Slot& slot, [[maybe_unused]] std::unique_lock<std::recursive_mutex>& lock) {
+   if (slot.reads.empty() || !slot.recording) {
+     return false;
+   }
+@@ -495,6 +502,17 @@ bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock
    }
    const u32 request_ptr = slot.reads.front();
    u8* block = Translate(request_ptr);
@@ -20,15 +138,59 @@ index c0478dde..364e0d85 100644
    const u32 count = memory::load_and_swap<u32>(block + kOffsetCount);
    const u32 buffer_ptr = memory::load_and_swap<u32>(block + kOffsetArgument);
    const u32 frames = count * (slot.packet_bytes / 2);
-@@ -569,7 +580,10 @@ bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock
+@@ -559,9 +577,10 @@ bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock
+   slot.untaken = true;
+   ending_read_ = true;
+ 
+-  lock.unlock();
++  // Applehead patch: keep mutex_ (recursive) held across the completion routine so the
++  // title cannot rewrite this read block underneath it; the routine may re-enter
++  // Request() to queue the next read on this same thread.
+   CallCompletion(request_ptr, X_STATUS_SUCCESS, packet_statuses_ptr_, packet_lengths_ptr_);
+-  lock.lock();
+   ending_read_ = false;
+   return true;
+ }
+@@ -569,7 +588,13 @@ bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock
  void UsbMicrophones::CallCompletion(u32 request_ptr, X_STATUS status, u32 statuses_ptr,
                                      u32 lengths_ptr) {
    const u32 routine = memory::load_and_swap<u32>(Translate(request_ptr) + kOffsetRoutine);
 -  if (!routine) {
++  const u32 context = memory::load_and_swap<u32>(Translate(request_ptr) + 12);
 +  // Applehead patch: never dispatch to a routine outside the guest code image or into
-+  // unmapped memory (stale/freed blocks read back 0xBCBCBCBC fill patterns).
++  // unmapped memory (stale/freed blocks read back 0xBCBCBCBC fill patterns), and never
++  // with a null context: MJ's routine dereferences *(context+0x24) first (crash _040).
 +  if (!routine || routine < 0x80000000u || routine >= 0x84000000u ||
-+      !StateOf(runtime_).GetAddressSpace()->IsAddressMapped(routine)) {
++      !StateOf(runtime_).GetAddressSpace()->IsAddressMapped(routine) || context == 0 ||
++      !StateOf(runtime_).GetAddressSpace()->IsAddressMapped(context)) {
      return;
    }
    // routine(request, status, the packets' statuses, the packets' lengths); the last two for reads.
+diff --git a/src/kernel/usb_microphones.h b/src/kernel/usb_microphones.h
+index b345e8a3..7f3f9aa0 100644
+--- a/src/kernel/usb_microphones.h
++++ b/src/kernel/usb_microphones.h
+@@ -1,4 +1,4 @@
+-/**
++﻿/**
+  * @file        kernel/usb_microphones.h
+  * @brief       The title's USB microphones, answered with the host's recording devices (internal)
+  *
+@@ -93,7 +93,7 @@ class UsbMicrophones final : public NonCopyable {
+   void RefreshPresence();
+   bool OpenRecording(Slot& slot);
+   void Complete(const Pending& pending);
+-  bool CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock);
++  bool CompleteRead(Slot& slot, std::unique_lock<std::recursive_mutex>& lock);
+   void CallCompletion(u32 request_ptr, X_STATUS status, u32 statuses_ptr, u32 lengths_ptr);
+   X_STATUS Control(Slot& slot, u32 request_ptr);
+   u8* Translate(u32 address) const;
+@@ -105,7 +105,7 @@ class UsbMicrophones final : public NonCopyable {
+   bool in_turn_ = false;
+   bool ending_read_ = false; /**< A read's completion routine is running. */
+ 
+-  std::mutex mutex_;
++  std::recursive_mutex mutex_;
+   std::array<Slot, kCount> slots_;
+   std::deque<Pending> pending_;
+   u16 next_handle_ = 1;

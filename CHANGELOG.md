@@ -4,6 +4,14 @@ Todas las compilaciones actuales corresponden a fase **Alpha temprana** (enfoque
 
 ---
 
+## `[0.1.0-alpha.12]` — 2026-12-30
+
+### Crash del worker de micrófono por carrera con el bloque compartido del juego (SDK)
+
+- **Causa (`logs _027/_040`, hilo USB Microphones, `lr=BCBCBCBC`, lectura guest `0x24`):** la rutina de completado del juego (`828E8348`) lee `context = *(block+12)` y luego `*(context+36)`. El juego reutiliza un único bloque de control desde su hilo de audio cada pocos ms; el worker lo completaba sin lock, así que la rutina llegaba a leer campos ya reescritos (contexto nulo → `0x0+0x24`). Parche ampliado en `patches/rexglue-sdk-usb-mic-guard.patch`: `mutex_` pasa a `recursive_mutex` y se mantiene tomado durante `CallCompletion` en los tres caminos (`Complete`, `CompleteRead` ya no hace unlock/relock, lecturas fallidas por desconexión), porque la rutina re-entra a `Request()` para encolar la siguiente transferencia. Además `CallCompletion` no despacha si el contexto es nulo o no está mapeado. Verificado: corrida real de 180 s viva, sin crash, con lecturas de micrófono fluyendo (`the title reads it, 8 packets a read`).
+
+---
+
 ## `[0.1.0-alpha.11]` — 2026-12-30
 
 ### Kinect real: el jugador ahora llega en el slot 0 (bug “no detecta nada”) y se puede saltar la intro
