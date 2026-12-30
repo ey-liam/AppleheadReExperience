@@ -9,12 +9,14 @@ reproduce el binario Alpha local (guarda SEH de shaders y ajustes Vulkan):
 | --- | --- | --- |
 | `native_x_renderer-shader-guard.patch` | `native_x_renderer/` | Guarda SEH `TranslateProtected` en `src/shaders.{h,cpp}` |
 | `diligent-core-vulkan-patches.patch` | `native_x_renderer/thirdparty/diligent-core/` | Ajustes Vulkan en DiligentCore (23 archivos) |
+| `rexglue-sdk-usb-mic-guard.patch` | `thirdparty/rexglue-sdk/` | Guarda en el worker de micrófonos USB: no completar lecturas con bloques reutilizados/liberados ni despachar rutinas fuera de la imagen guest (crash `_027`) |
 
 Aplicar tras `git submodule update --init --recursive` (desde la raíz del repo):
 
 ```powershell
 git -C native_x_renderer apply ..\patches\native_x_renderer-shader-guard.patch
 git -C native_x_renderer/thirdparty/diligent-core apply ..\..\..\patches\diligent-core-vulkan-patches.patch
+git -C thirdparty/rexglue-sdk apply ..\patches\rexglue-sdk-usb-mic-guard.patch
 ```
 
 Verificar que están aplicados (debe salir sin error):

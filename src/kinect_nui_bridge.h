@@ -75,6 +75,7 @@ struct VirtualHudState {
   int real_detected_count = 0;
   int real_tracked_count = 0;
   bool has_menu_buttons = false;
+  bool on_main_menu = false;
   bool aiming = false;
   bool hovered = false;
   bool is_right_arm = false;

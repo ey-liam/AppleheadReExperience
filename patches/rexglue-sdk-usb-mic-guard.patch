@@ -1,0 +1,33 @@
+diff --git a/src/kernel/usb_microphones.cpp b/src/kernel/usb_microphones.cpp
+index c0478dde..39bc2d3f 100644
+--- a/src/kernel/usb_microphones.cpp
++++ b/src/kernel/usb_microphones.cpp
+@@ -495,6 +495,16 @@ bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock
+   }
+   const u32 request_ptr = slot.reads.front();
+   u8* block = Translate(request_ptr);
++  // Applehead patch: MJ's mic library can reuse/free a read block while its read is still
++  // queued (menu transitions). Complete() already guards this for control requests; reads
++  // must too, or a stale block's buffer/routine garbage crashes the worker (log _027:
++  // lr=BCBCBCBC on the USB Microphones thread).
++  if (memory::load_and_swap<u16>(block + kOffsetCode) != kCodeRead ||
++      !StateOf(runtime_).GetAddressSpace()->IsAddressMapped(
++          memory::load_and_swap<u32>(block + kOffsetArgument))) {
++    slot.reads.pop_front();
++    return true;
++  }
+   const u32 count = memory::load_and_swap<u32>(block + kOffsetCount);
+   const u32 buffer_ptr = memory::load_and_swap<u32>(block + kOffsetArgument);
+   const u32 frames = count * (slot.packet_bytes / 2);
+@@ -569,7 +579,10 @@ bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock
+ void UsbMicrophones::CallCompletion(u32 request_ptr, X_STATUS status, u32 statuses_ptr,
+                                     u32 lengths_ptr) {
+   const u32 routine = memory::load_and_swap<u32>(Translate(request_ptr) + kOffsetRoutine);
+-  if (!routine) {
++  // Applehead patch: never dispatch to a routine outside the guest code image or into
++  // unmapped memory (stale/freed blocks read back 0xBCBCBCBC fill patterns).
++  if (!routine || routine < 0x80000000u || routine >= 0x84000000u ||
++      !StateOf(runtime_).GetAddressSpace()->IsAddressMapped(routine)) {
+     return;
+   }
+   // routine(request, status, the packets' statuses, the packets' lengths); the last two for reads.

@@ -327,6 +327,21 @@ ActiveMenuSnapshot QueryActiveButtons(BridgeState& st, std::chrono::steady_clock
   return snap;
 }
 
+// Main Menu radial signature (measured telemetry): two left buttons — ESCUELA MJ at
+// ~+23° (narrow, active) plus the dormant slot at ~+4.5° (state5) — and at least one
+// right button (UN JUGADOR / GRUPO). Used to place the OPCIONES ◆ HUD entry only there.
+bool IsMainMenuSnapshot(const ActiveMenuSnapshot& snap) {
+  if (snap.left_buttons.size() != 2 || snap.right_buttons.empty()) {
+    return false;
+  }
+  for (const auto& b : snap.left_buttons) {
+    if (b.elev_deg >= 14.0f && b.elev_deg <= 36.0f && !b.state5 && b.half_span_deg <= 12.0f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool IsOverlayOpen(BridgeState& st) {
   std::function<bool()> query;
   {
@@ -945,6 +960,7 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
   VirtualHudState hud{};
   hud.active_virtual = !overlay_open;
   hud.has_menu_buttons = has_menu_buttons;
+  hud.on_main_menu = IsMainMenuSnapshot(menu);
   hud.aiming = aim_mouse || (key_mag > 0.01f);
   hud.hovered = menu.any_hovered;
   hud.is_right_arm = (key_mag > 0.01f) ? (key_dx >= 0.0f) : mouse_is_right;
@@ -1585,6 +1601,7 @@ rex::u32 GetNextSkeletonFrame([[maybe_unused]] rex::u32 wait_ms, XboxNuiSkeleton
         st.hud_state.real_detected_count = detected;
         st.hud_state.real_tracked_count = tracked;
         st.hud_state.has_menu_buttons = !menu.left_buttons.empty() || !menu.right_buttons.empty();
+        st.hud_state.on_main_menu = IsMainMenuSnapshot(menu);
         st.hud_state.active_left_count = static_cast<int>(menu.left_buttons.size());
         st.hud_state.active_right_count = static_cast<int>(menu.right_buttons.size());
       }

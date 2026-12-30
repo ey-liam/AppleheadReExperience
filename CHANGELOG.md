@@ -4,6 +4,16 @@ Todas las compilaciones actuales corresponden a fase **Alpha temprana** (enfoque
 
 ---
 
+## `[0.1.0-alpha.9]` — 2026-12-30
+
+### Crash del worker de micrófono (SDK) y botón OPCIONES por fin visible
+
+- **Crash USB Microphones (`log _027`, `lr=BCBCBCBC`, lectura guest `0x24`):** el worker de `rexglue-sdk` completaba lecturas sin validar que el bloque de petición siguiera vigente; si el juego reutiliza/libera el bloque (transiciones de menú/canción), el buffer/rutina leídos son basura `0xBCBCBCBC`. Parche `patches/rexglue-sdk-usb-mic-guard.patch`: `CompleteRead` descarta lecturas cuyo bloque ya no es una petición de lectura válida o cuyo buffer no está mapeado, y `CallCompletion` nunca despacha rutinas fuera de la imagen guest ni a memoria no asignada (mismo criterio que la guarda que el SDK ya tenía para peticiones de control).
+- **Botón OPCIONES ◆ visible (verificado por captura):** la firma inicial 1+2 era incorrecta; la telemetría real del menú principal es izquierda=2 con ESCUELA MJ en ~+23° (activo, span estrecho). `IsMainMenuSnapshot` ahora exige esa firma exacta y alimenta `hud.on_main_menu` en modo virtual y real. Captura de verificación: `OPCIONES ◆` dibujado bajo ESCUELA MJ en el menú principal.
+- **“Sigo sin verme”:** en la sesión reportada el HUD marcaba `Virtual` (sensor ignorado por `Forzar Virtual Kinect` guardado en el `.toml`, o caída a fallback tras perder el sensor). Los logs confirman que con sensor real la segmentación sí llega (hasta ~77k píxeles de jugador/frame en `_027`); la silueta Player Projection debe verse en selección de canción con el modo real activo.
+
+---
+
 ## `[0.1.0-alpha.8]` — 2026-12-30
 
 ### Crash de CamTools corregido, streams en hot-plug, foto de fin de canción, botón OPCIONES, ayudas de menú, RecompLauncher y README nuevo

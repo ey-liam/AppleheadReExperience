@@ -657,8 +657,7 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
     // left button (ESCUELA MJ) + two right buttons (UN JUGADOR / GRUPO). Works with mouse
     // (click) in both Virtual and real Kinect modes; a real hand can also just point there
     // and press Y via the native "LANZAR EL CONFIGURADOR" entry.
-    const bool on_main_menu = hud.has_menu_buttons && hud.active_left_count == 1 &&
-                              hud.active_right_count == 2;
+    const bool on_main_menu = hud.on_main_menu;
     if (on_main_menu) {
       const bool es = settings_->game_language.Get() != 1;
       const char* label = es ? "OPCIONES" : "OPTIONS";
