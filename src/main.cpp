@@ -854,6 +854,19 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     ApplyAudioInitSettings(initial_audio_dev, initial_audio_ch, initial_audio_mode,
                            rex::SettingLayer::kTitle);
 
+    // USB singing microphone: the SDK default is "" (disabled), which left the game with
+    // no mic at all. Default to the Windows recording device (laptop/USB mic) unless the
+    // user explicitly saved "none" (Desactivado in Configuración → Audio).
+    const std::string initial_mic =
+        ReadSavedSectionSetting(cfg_path, "apu", "usb_microphone_1", "");
+    if (initial_mic.empty()) {
+      ApplyRegistryText(rex::SettingLayer::kTitle, "apu.usb_microphone_1", "default");
+    } else if (initial_mic == "none") {
+      ApplyRegistryText(rex::SettingLayer::kTitle, "apu.usb_microphone_1", "");
+    } else {
+      ApplyRegistryText(rex::SettingLayer::kTitle, "apu.usb_microphone_1", initial_mic);
+    }
+
     return TitleApp::OnConfigure(settings);
   }
 
@@ -1134,7 +1147,9 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
           es ? "Desactivado" : "Disabled",
           es ? "Predeterminado de Windows" : "Windows Default",
       };
-      std::vector<std::string> mic_values = {"", "default"};
+      // "none" is our explicit-disable sentinel: "" means unset, which OnConfigure turns
+      // into "default" (Windows recording device) so the mic works out of the box.
+      std::vector<std::string> mic_values = {"none", "default"};
       for (const auto& dev : GetAudio().ListRecordingDevices()) {
         mic_labels.push_back(dev);
         mic_values.push_back(dev);
@@ -2417,27 +2432,36 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       audio.rows.push_back({
           .kind = rex::ui::GameMenuRow::Kind::kChoice,
           .label = es ? "Micrófono para cantar" : "Singing Microphone",
-          .hint = es ? "Dispositivo de grabación usado como Micrófono USB de Xbox 360"
-                     : "Windows recording device mapped to Xbox 360 USB Microphone 1",
+          .hint = es ? "Dispositivo de grabación usado como Micrófono USB de Xbox 360 "
+                      "(micrófono de la laptop, USB, etc.). Se aplica al próximo inicio."
+                     : "Windows recording device mapped to Xbox 360 USB Microphone 1 "
+                       "(laptop/USB mic). Applies on next launch.",
           .values = std::move(mic_labels),
           .get = [&audio_settings, mic_values]() -> rex::i32 {
             const std::string cur = audio_settings.usb_microphone_1.Get();
+            if (cur.empty()) {
+              return 1;  // unset behaves as Windows Default (see OnConfigure)
+            }
             for (size_t i = 0; i < mic_values.size(); ++i) {
               if (cur == mic_values[i]) {
                 return static_cast<rex::i32>(i);
               }
             }
-            return 0;
+            return 1;
           },
-          .set = [&audio_settings, mic_values](rex::i32 idx) {
+          .set = [this, &audio_settings, mic_values](rex::i32 idx) {
             if (mic_values.empty()) {
               return;
             }
             const size_t i = static_cast<size_t>(
                 std::clamp<rex::i32>(idx, 0, static_cast<rex::i32>(mic_values.size()) - 1));
-            ApplyRuntimeSetting(audio_settings.usb_microphone_1, mic_values[i]);
+            if (mic_values[i] != audio_settings.usb_microphone_1.Get()) {
+              ApplyRuntimeSetting(audio_settings.usb_microphone_1, mic_values[i]);
+              pending_restart_ = true;
+            }
           },
-          .default_index = 0,
+          .default_index = 1,
+          .when = when_next_launch,
       });
       audio.rows.push_back({
           .kind = rex::ui::GameMenuRow::Kind::kChoice,
@@ -2456,11 +2480,15 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
             }
             return best_idx;
           },
-          .set = [&audio_settings](rex::i32 idx) {
+          .set = [this, &audio_settings](rex::i32 idx) {
             const size_t i = static_cast<size_t>(std::clamp(idx, 0, 4));
-            ApplyRuntimeSetting(audio_settings.usb_microphone_1_gain, kMicGains[i]);
+            if (kMicGains[i] != audio_settings.usb_microphone_1_gain.Get()) {
+              ApplyRuntimeSetting(audio_settings.usb_microphone_1_gain, kMicGains[i]);
+              pending_restart_ = true;
+            }
           },
           .default_index = 2,
+          .when = when_next_launch,
       });
       audio.rows.push_back({
           .kind = rex::ui::GameMenuRow::Kind::kSwitch,
@@ -2468,10 +2496,14 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
           .get = [&audio_settings]() -> rex::i32 {
             return audio_settings.usb_microphone_raw.Get() ? 1 : 0;
           },
-          .set = [&audio_settings](rex::i32 v) {
-            ApplyRuntimeSetting(audio_settings.usb_microphone_raw, v != 0);
+          .set = [this, &audio_settings](rex::i32 v) {
+            if ((v != 0) != audio_settings.usb_microphone_raw.Get()) {
+              ApplyRuntimeSetting(audio_settings.usb_microphone_raw, v != 0);
+              pending_restart_ = true;
+            }
           },
           .default_index = 1,
+          .when = when_next_launch,
       });
       audio.rows.push_back(make_restart_row());
 

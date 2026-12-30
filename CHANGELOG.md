@@ -4,6 +4,17 @@ Todas las compilaciones actuales corresponden a fase **Alpha temprana** (enfoque
 
 ---
 
+## `[0.1.0-alpha.7]` — 2026-12-29
+
+### Kinect real: frames de profundidad/color al juego (Player Projection) y micrófono USB por defecto
+
+- **Streams de imagen reales (`src/kinect_nui_bridge.{h,cpp}`, `src/AppleheadReExperience_hooks.cpp`):** antes `NuiImageStreamGetNextFrame` devolvía siempre `E_NUI_FRAME_NO_DATA`, así que el juego jamás recibía profundidad y no podía dibujar la silueta del jugador. Ahora el puente abre en `Kinect10.dll` los streams host correspondientes (profundidad+índice de jugador 320×240 y color 640×480, inicializando el sensor con las flags `DEPTH_AND_PLAYER_INDEX|COLOR|SKELETON`), convierte cada frame al formato guest (profundidad 640×480 `depth<<5|playerIndex` big-endian con upscale 2×; color 320×240 YUY2) y lo entrega en un `NUI_IMAGE_FRAME` guest sintetizado con su `INuiFrameTexture` (vtable con thunks `LockRect/GetLevelDesc/BufferLen/Pitch/UnlockRect` vía `AllocateThunk`, doble buffer de píxeles). Verificado en vivo 50 s: ambos streams entregan frames (`First image frame delivered to guest (type=1/type=4)`), 0 crashes. *Pendiente de verificación visual por el usuario: pararse frente al sensor y confirmar que la silueta Player Projection se dibuja en menús.*
+- **`CamToolsDepthRefine` (`sub_82F622F0`) ya no está stubbeada en modo real:** se convirtió en detour que solo devuelve 0 en Virtual Kinect y ejecuta el original con sensor real.
+- **Micrófono USB activado por defecto (`src/main.cpp` — `OnConfigure` + `Configuración → Audio`):** el default del SDK era `""` (desactivado), por lo que el juego arrancaba sin micrófono. Si no hay valor guardado se aplica `apu.usb_microphone_1 = 'default'` (dispositivo de grabación predeterminado de Windows: laptop/USB/Kinect). Verificado: `USB microphone 1: opened ... the title reads it` sin pasar flags CLI. Cambiar de dispositivo (laptop/USB/Kinect) en el menú ahora marca **“Aplica al próximo inicio”** y activa el botón de reinicio (el backend lee el dispositivo una sola vez al arrancar); el centinela `none` = Desactivado explícito. Ganancia y audio puro igual.
+- **Nota:** si `Configuración → Kinect y Controles → Forzar Virtual Kinect` está activado, el sensor real se ignora aunque esté conectado (guardado en el `.toml`).
+
+---
+
 ## `[0.1.0-alpha.6]` — 2026-12-29
 
 ### Audio sin cortes, 1 % low ~57–58 FPS, packs de texturas HD, panorámica Hor+, efectos modernos y tema monocromático blanco/azul hielo

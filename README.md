@@ -7,11 +7,11 @@ Proyecto de recompilación estática a PC (Windows x64) de ***Michael Jackson: T
 > - Este repositorio **no incluye** ni incluirá archivos del juego (`Default.xex`, `.iso`, paquetes GOD/SVOD, música, videos, texturas ni claves de consola).
 > - Cada usuario aporta los archivos extraídos de su propia copia original en `assets/` (ver [`assets/README.md`](assets/README.md)).
 > - Por favor, no pidas ni compartas archivos con derechos de autor ni enlaces de descarga.
-> - **Estado (Alpha):** publicado como Alpha temprana `v0.1.0-alpha.6` (pre-release, solo código fuente; sin binario portable hasta cerrar el empaquetado `--prepare` de RecompLauncher). Ver limitaciones conocidas en el CHANGELOG.
+> - **Estado (Alpha):** publicado como Alpha temprana `v0.1.0-alpha.7` (pre-release, solo código fuente; sin binario portable hasta cerrar el empaquetado `--prepare` de RecompLauncher). Ver limitaciones conocidas en el CHANGELOG.
 
 ---
 
-## Estado actual (`v0.1.0-alpha.6`)
+## Estado actual (`v0.1.0-alpha.7`)
 
 Versión **Alpha temprana** compilada en `out/build/win-amd64/Release/Applehead Re-Experience.exe` (consulta el historial completo y benchmarks en [`CHANGELOG.md`](CHANGELOG.md) y [`docs/native-x-renderer-applehead.md`](docs/native-x-renderer-applehead.md)):
 
@@ -22,7 +22,7 @@ Versión **Alpha temprana** compilada en `out/build/win-amd64/Release/Applehead 
 - [x] **Panorámica Hor+ real y efectos modernos en vivo:** modos `Panorámica / Llenar (Hor+)`, `16:10`, `21:9` y `32:9` sin franjas negras ni estiramiento 3D/HUD; controles en vivo de **Desenfoque / Bloom (Yeti)** (`Original / Reducido / Desactivado`) y **Reflejos del escenario**, más **XeGTAO** calibrado (`ao_radius = 60 cm`) y **Resolución de mapas de sombra** hasta `4.0x`.
 - [x] **Configuración completa PC en 8 pestañas (`F2` o botón en pantalla):** **`General`**, **`Pantalla`**, **`Gráficos`**, **`Efectos`**, **`Texturas (Mods)`**, **`Audio`**, **`Kinect y Controles`** y **`Partidas y Carpetas`**.
 - [x] **Arranque en 1 clic, barra HUD y Virtual Kinect:** autodetección de `assets/`, botón directo `Configuración` / `Pausa / Guía` / `Saludar`, puntero 1:1 en menús de 1–3 barras y puente dinámico `Kinect10.dll` (`x64`) cuando hay un Kinect v1 conectado.
-- [ ] **Pendiente para futuras Alphas/Beta:** validación de puntuación vocal en vivo, soporte Kinect v2 / webcam, empaquetado final para `RecompLauncher` y pruebas extendidas de packs HD de comunidad.
+- [ ] **Pendiente para futuras Alphas/Beta:** verificación visual de la silueta Player Projection con el jugador frente al sensor (frames de profundidad/color ya entregados), validación de puntuación vocal/canto en vivo, soporte Kinect v2 / webcam, empaquetado final para `RecompLauncher` y pruebas extendidas de packs HD de comunidad.
 
 ---
 

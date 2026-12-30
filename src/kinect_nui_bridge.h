@@ -95,6 +95,8 @@ void StopTicker();
 rex::u32 SetFrameEndEvent(rex::u32 event_handle, rex::u32 flags);
 rex::u32 OpenImageStream(rex::u32 image_type, rex::u32 resolution, rex::u32 flags,
                          rex::u32 frame_limit, rex::be_u32* out_handle);
+rex::u32 GetNextImageFrame(rex::u32 guest_handle, rex::u32 wait_ms, rex::be_u32* out_frame_slot);
+rex::u32 ReleaseImageFrame(rex::u32 guest_handle, rex::u32 guest_frame);
 rex::u32 EnableSkeletonTracking(rex::u32 flags);
 rex::u32 SetTrackedSkeletons(const rex::be_u32* tracking_ids);
 rex::u32 GetNextSkeletonFrame(rex::u32 wait_ms, XboxNuiSkeletonFrame* out_frame);

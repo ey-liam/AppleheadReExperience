@@ -73,17 +73,12 @@ u32 Hook_NuiImageStreamOpen(u32 image_type, u32 resolution, u32 flags, u32 frame
   return applehead::nui::OpenImageStream(image_type, resolution, flags, frame_limit, out_handle);
 }
 
-u32 Hook_NuiImageStreamGetNextFrame([[maybe_unused]] u32 stream_handle,
-                                    [[maybe_unused]] u32 wait_ms, be_u32* out_image_frame) {
-  if (out_image_frame) {
-    *out_image_frame = 0u;
-  }
-  return applehead::nui::kNuiErrFrameNoData;
+u32 Hook_NuiImageStreamGetNextFrame(u32 stream_handle, u32 wait_ms, be_u32* out_image_frame) {
+  return applehead::nui::GetNextImageFrame(stream_handle, wait_ms, out_image_frame);
 }
 
-u32 Hook_NuiImageStreamReleaseFrame([[maybe_unused]] u32 stream_handle,
-                                    [[maybe_unused]] u32 image_frame) {
-  return 0u;
+u32 Hook_NuiImageStreamReleaseFrame(u32 stream_handle, u32 image_frame) {
+  return applehead::nui::ReleaseImageFrame(stream_handle, image_frame);
 }
 
 rex::u32 Hook_NuiSkeletonTrackingEnable([[maybe_unused]] u32 next_frame_event, u32 flags) {
@@ -145,6 +140,7 @@ u32 Hook_CamToolsDepthRefine() {
   }
   return 0u;
 }
+
 
 std::string ReadGuestWStringAscii(rex::u8* base, u32 guest_addr) {
   if (guest_addr == 0u) {
@@ -224,7 +220,14 @@ REX_HOOK_RAW(sub_82F8FA10) {
   }
 }
 
-REX_HOOK(sub_82F622F0, Hook_CamToolsDepthRefine);
+// In real Kinect mode the original depth refinement must run (it consumes the delivered
+// depth frames via CamTools); only Virtual Kinect (no depth buffer) takes the stub.
+REX_DETOUR(sub_82F622F0, rex::u32, (rex::u32 self, rex::u32 player_idx, rex::f32 unused)) {
+  if (applehead::nui::IsUsingVirtualKinect()) {
+    return 0u;
+  }
+  return original(self, player_idx, unused);
+}
 
 // Play Space & gesture detours for Virtual Kinect (passes through untouched for real Kinect)
 REX_DETOUR(sub_82F5C000, rex::u32, (rex::u32 self, rex::be_f32* pos)) {
