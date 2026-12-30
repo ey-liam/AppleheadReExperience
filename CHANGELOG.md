@@ -4,6 +4,17 @@ Todas las compilaciones actuales corresponden a fase **Alpha temprana** (enfoque
 
 ---
 
+## `[0.1.0-alpha.11]` — 2026-12-30
+
+### Kinect real: el jugador ahora llega en el slot 0 (bug “no detecta nada”) y se puede saltar la intro
+
+- **Compactación de esqueletos host→guest:** el SDK de Windows entregaba al único jugador en `SkeletonData[4]` (medido: `DiagRealSkel[4]`, `user=0`), pero Yeti lee al Jugador 1 desde el slot 0 — el sensor parecía muerto (sin saludo en la intro, sin menús, sin silueta) aunque los logs mostraran `tracked=1`. `ConvertWinFrameToXbox` ahora compacta los esqueletos rastreados a los slots frontales en orden y asigna `dwUserIndex` = nuevo slot.
+- **Plano de suelo saneado:** el host devuelve `vFloorClipPlane.w = 0` cuando su ajuste de suelo no está disponible; sin suelo el PlaySpace rechazaba al jugador. Se sintetiza el plano estándar (sensor a ~1.05 m sobre el suelo según la gravedad medida) y se normaliza la gravedad.
+- **Auto-salto de intro y botón Saludar también en modo real:** `ConsumeVirtualWaveTrigger` ya no exige modo virtual para los disparos manual/automáticos (`Saludar`, `auto_skip_intro`, `auto_start_title`), y el HUD muestra **Saludar** también con sensor real. Verificado por captura: en real se avanza más allá del video de inicio hasta la pantalla de título, con el jugador en slot 0 (`pos≈1.4–1.7 m`).
+- Eliminado el logging diagnóstico temporal de esqueletos.
+
+---
+
 ## `[0.1.0-alpha.10]` — 2026-12-30
 
 ### DepthRefine con buffer real (sin crash) y botón OPCIONES nativo: investigación

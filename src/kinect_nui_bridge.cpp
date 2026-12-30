@@ -581,23 +581,53 @@ void ConvertWinFrameToXbox(const WinNuiSkeletonFrame& src, XboxNuiSkeletonFrame&
   dst.liTimeStamp = (src.liTimeStamp > 0) ? src.liTimeStamp : fallback_ms;
   dst.dwFrameNumber = (src.dwFrameNumber != 0) ? src.dwFrameNumber : fallback_frame_num;
   dst.dwFlags = src.dwFlags;
-  SetVec4(dst.vFloorClipPlane, src.vFloorClipPlane.x, src.vFloorClipPlane.y, src.vFloorClipPlane.z,
-          src.vFloorClipPlane.w);
-  SetVec4(dst.vNormalToGravity, src.vNormalToGravity.x, src.vNormalToGravity.y,
-          src.vNormalToGravity.z, src.vNormalToGravity.w);
+  // Floor plane: the host returns w=0 when its floor fit is unavailable, and the game's
+  // PlaySpace check then rejects the player entirely. Synthesize a standard plane
+  // (sensor ~1.05 m above the floor along gravity) in that case, like Virtual Kinect.
+  float floor_w = src.vFloorClipPlane.w;
+  float grav_x = src.vNormalToGravity.x;
+  float grav_y = src.vNormalToGravity.y;
+  float grav_z = src.vNormalToGravity.z;
+  const float grav_len = std::sqrt(grav_x * grav_x + grav_y * grav_y + grav_z * grav_z);
+  if (grav_len < 0.01f) {
+    grav_x = 0.0f;
+    grav_y = 1.0f;
+    grav_z = 0.0f;
+  } else {
+    grav_x /= grav_len;
+    grav_y /= grav_len;
+    grav_z /= grav_len;
+  }
+  if (std::fabs(floor_w) < 0.01f) {
+    floor_w = grav_y * 1.05f;
+  }
+  // The plane normal follows gravity when the host plane is degenerate.
+  const float plane_len = std::sqrt(src.vFloorClipPlane.x * src.vFloorClipPlane.x +
+                                    src.vFloorClipPlane.y * src.vFloorClipPlane.y +
+                                    src.vFloorClipPlane.z * src.vFloorClipPlane.z);
+  if (plane_len < 0.01f) {
+    SetVec4(dst.vFloorClipPlane, grav_x, grav_y, grav_z, floor_w);
+  } else {
+    SetVec4(dst.vFloorClipPlane, src.vFloorClipPlane.x, src.vFloorClipPlane.y,
+            src.vFloorClipPlane.z, floor_w);
+  }
+  SetVec4(dst.vNormalToGravity, grav_x, grav_y, grav_z, src.vNormalToGravity.w);
 
+  // Compact tracked skeletons into the front slots: the host SDK may deliver the only
+  // player in slot 4 (measured: DiagRealSkel[4], user=0), but Yeti reads player 0 from
+  // slot 0 — with the raw layout the game saw an empty slot 0 and ignored the sensor.
+  int dst_slot = 0;
   for (int i = 0; i < 6; ++i) {
     const WinNuiSkeletonData& s = src.SkeletonData[i];
-    XboxNuiSkeletonData& d = dst.SkeletonData[i];
+    if (s.eTrackingState == 0u) {
+      continue;
+    }
+    XboxNuiSkeletonData& d = dst.SkeletonData[dst_slot];
     d.eTrackingState = s.eTrackingState;
     d.dwTrackingID = s.dwTrackingID;
-    if (s.eTrackingState != 0u) {
-      d.dwEnrollmentIndex = (s.dwEnrollmentIndex < 8u) ? s.dwEnrollmentIndex : 0u;
-      d.dwUserIndex = (s.dwUserIndex < 4u) ? s.dwUserIndex : 0u;
-    } else {
-      d.dwEnrollmentIndex = s.dwEnrollmentIndex;
-      d.dwUserIndex = s.dwUserIndex;
-    }
+    d.dwEnrollmentIndex = (s.dwEnrollmentIndex < 8u) ? s.dwEnrollmentIndex : 0u;
+    d.dwUserIndex = static_cast<rex::u32>(dst_slot);
+    ++dst_slot;
     SetVec4(d.Position, s.Position.x, s.Position.y, s.Position.z, s.Position.w);
     for (int j = 0; j < 20; ++j) {
       SetVec4(d.SkeletonPositions[j], s.SkeletonPositions[j].x, s.SkeletonPositions[j].y,
@@ -1697,7 +1727,11 @@ bool IsUsingVirtualKinect() {
 
 bool ConsumeVirtualWaveTrigger() {
   auto& st = State();
-  if (!IsUsingVirtualKinect() || IsOverlayOpen(st)) {
+  // Manual (HUD Saludar) and automatic (auto_skip_intro / auto_start_title) wave triggers
+  // are honored in BOTH modes: in real mode they are the escape hatch when the game's own
+  // wave-gesture evaluation does not fire (e.g. stuck on the intro video). Physical
+  // key/mouse waving still only applies to Virtual Kinect (see IsUserWavingInput callers).
+  if (IsOverlayOpen(st)) {
     return false;
   }
   const rex::i64 init_ms = st.init_epoch_ms.load(std::memory_order_acquire);

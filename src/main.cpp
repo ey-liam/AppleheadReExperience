@@ -607,7 +607,7 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
       if (ImGui::Button("Pausa / Guía")) {
         applehead::nui::TriggerGuidePauseNow();
       }
-      if (hud.active_virtual && !hud.has_menu_buttons) {
+      if (!hud.has_menu_buttons) {
         ImGui::SameLine();
         if (ImGui::Button("Saludar")) {
           applehead::nui::TriggerVirtualWaveNow();
