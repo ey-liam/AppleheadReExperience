@@ -1,0 +1,79 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "_draft_notice": "PLANTILLA BORRADOR: NO renombrar a recomplauncher.json ni publicar hasta construir AppleheadReExperience.exe con soporte --prepare, --play y RECOMPLAUNCHER_DATA, y validar dumps/checksums reales sin inventar entradas.",
+  "format": 1,
+  "name": "Applehead Re-Experience",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Tu copia de Michael Jackson: The Experience para Xbox 360: imagen de disco (.iso), carpeta extraida con Default.xex o paquete GOD (55530851).",
+      "help": "Los archivos se preparan una sola vez desde tu copia legal.",
+      "formats": [
+        { "type": "file", "extensions": ["iso"] },
+        { "type": "folder" }
+      ],
+      "check": {
+        "ids": ["55530851"]
+      }
+    }
+  ],
+  "prepare": {
+    "program": ["Applehead Re-Experience.exe"],
+    "args": ["--prepare", "--game={input:game}"],
+    "label": "Archivos del juego desde tu copia y compilacion de shaders",
+    "done": [
+      "{install}/assets/Default.xex",
+      "{data}/prepared.toml"
+    ],
+    "keeps_copy": true
+  },
+  "start": {
+    "program": ["Applehead Re-Experience.exe"],
+    "args": ["--play"],
+    "opens": "game"
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "toml",
+      "file": [
+        { "path": "{data}/applehead_options.toml" }
+      ]
+    }
+  ],
+  "saves": [
+    "{data}/profile_store"
+  ],
+  "folders": {
+    "game": [{ "path": "{install}/assets" }],
+    "logs": [{ "path": "{data}/logs" }],
+    "mods": [{ "path": "{data}/userdata/Mods" }],
+    "userdata": [{ "path": "{data}/userdata" }]
+  },
+  "actions": [
+    {
+      "id": "mods",
+      "label": "Open Mods Folder",
+      "help": "Paquetes de mods locales (VFS overlays / texturas personalizadas).",
+      "open": "mods"
+    },
+    {
+      "id": "logs",
+      "label": "Open Logs",
+      "help": "Archivos de registro de la ultima ejecucion para reportes de errores.",
+      "open": "logs"
+    },
+    {
+      "id": "cache",
+      "label": "Shader cache",
+      "help": "Cache de shaders compilados para tu GPU.",
+      "clear": "userdata/cache"
+    }
+  ],
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": { "vulkan": "1.3" }
+    }
+  }
+}

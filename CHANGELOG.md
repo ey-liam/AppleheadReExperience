@@ -1,0 +1,150 @@
+# Registro de cambios (Changelog) — Applehead Re-Experience
+
+Todas las compilaciones actuales corresponden a fase **Alpha temprana** (enfoque local, estable y jugable sin Kinect mediante **Virtual Kinect**, antes de abrir repositorio público).
+
+---
+
+## `[0.1.0-alpha.6]` — 2026-12-29
+
+### Audio sin cortes, 1 % low ~57–58 FPS, packs de texturas HD, panorámica Hor+, efectos modernos y tema monocromático blanco/azul hielo
+
+- **Audio anti-cortes (`src/main.cpp` — `ApplyAudioInitSettings` + `applehead.audio_mode`):**
+  - El intervalo predeterminado `0` permitía ráfagas de callbacks en Windows (`~0.1 ms`), provocando huecos en el decodificador XMA de Yeti (**`74`** huecos totales / **`24`** cada 30 s en gameplay). Con **`Estabilidad y sincronía de audio`** en **`Sin cortes (Recomendado)`** (`apu.callback_min_interval_us = "2500"`, `apu.max_queued_frames = "12"`, `apu.thread_priority = "true"` MMCSS `Pro Audio`, `apu.keep_time = "true"` y `apu.keep_time_device_gaps = "true"`), los huecos bajaron **12×**: **`0` huecos y `0.0 %` periodos vacíos** los primeros 30 s y solo **`3` huecos con frames disponibles en 30 s** (`6` desde el inicio, `0` dips, `0.0 %` de `5627` periodos vacíos) durante *Bad* (`out/verify_a6_audio_perf.log`).
+- **Fluidez real a 60 FPS (`src/main.cpp` — `OnConfigure`):**
+  - Corregido el *frame pacing* en `NativeXRenderer` activando por defecto `native_x_renderer.present_mode = "vsync"` (`VK_PRESENT_MODE_FIFO_KHR`), `record_thread = "true"`, `display_queue_drain = "true"` y `present_with_swaps = "true"`.
+  - Resultado medido en gameplay (*Bad*): CPU del hilo renderizador reducida **4–6×** (`9.08 ms` → **`1.59–2.35 ms/frame`**), espera por GPU en **`0.00 ms`**, intervalo promedio **`16.67–16.69 ms`**, p99 **`17.20–17.63 ms`** y **`1 % low`** elevado de `23.2–37.7 FPS` a **`56.7–57.8 FPS`** (hasta `58.2 FPS` en menú/transición) con `0` frames descartados.
+- **Packs de texturas HD externos y herramientas para creadores (`src/main.cpp`, `EnsureCustomTexturesFolderAndGuide`):**
+  - Crea automáticamente `<exe_dir>/textures/` y [`LEEME-TEXTURAS.txt`](out/build/win-amd64/Release/textures/LEEME-TEXTURAS.txt) al iniciar y apunta `native_x_renderer.texture_replacements = "textures"`.
+  - Nueva pestaña **`Texturas (Mods)`** con carga por hash de 16 dígitos (`.png`/`.dds`/`.jpg`/`.tga`), **Recarga en vivo al editar** (`texture_reload`, cada 0.5 s), presupuesto VRAM (`texture_memory_mb`), **Volcar texturas del juego a DDS** (`texture_dump` hacia `texture_dump/`, verificado con **`448` archivos `.dds`**) y registro de hashes.
+- **Nombre personalizado del jugador sin perder partidas (`src/main.cpp`):**
+  - Nueva clave `applehead.player_name` enlazada a `kernel.profile_name`: muestra tu gamertag (hasta 15 caracteres ASCII) en la fila **`Nombre del jugador: <nombre>`** en `General` (con diálogo `ShowPrompt`) y en el Menú Principal del juego en lugar de `"User"`, conservando intacta la carpeta de guardado XUID `user/B13EBABEBABEBABE/`.
+- **Cambios en vivo vs inicio sin reinicios molestos:**
+  - Los ajustes en vivo (`Desenfoque / Bloom (Yeti)`, `Reflejos del escenario (Yeti)`, resolución/modo de ventana, volumen, micrófono, Virtual Kinect) se aplican al instante.
+  - Los ajustes de inicio se etiquetan **`Aplica al próximo inicio`**, y el botón **`Reiniciar ahora (cambios pendientes)`** solo aparece dinámicamente (`pending_restart_`) cuando modificas realmente una opción de arranque.
+- **Tema monocromático blanco y azul hielo muy claro (`ApplyMonochromeIceTheme` + `VirtualKinectHudDialog`):**
+  - Reemplazada por completo la paleta naranja por blanco frío (`#F5F9FD`), azul hielo claro (`#CDE7FF` / `#D8ECFF`), pizarra oscuro (`#0B0F17` / `#16202F`) y retícula azul hielo en la barra HUD.
+- **Panorámica Hor+ real sin franjas negras (`src/native_x_renderer_applehead.cpp`, `src/native_x_renderer_profile.cpp`):**
+  - Activado `widens_cameras = true` junto con el hook de matriz perspectiva en `SetVertexShaderConstantF` (`sub_825723E0`, `LooksLikePerspective` con filtro de proporción `0.48 < ||x||/||y|| < 0.65`) y envoltura de pases 2D/HUD (`sub_82F872C8` y `sub_82F812A8` con `SetGameAspectBox`). Verificado en `1680x720` (`21:9` Hor+): amplía el escenario lateral sin franjas negras y sin estirar bailarines ni UI.
+- **Efectos modernos y calibración Yeti (`src/applehead_gfx_hooks.h`, `src/native_x_renderer_applehead.cpp`, `src/native_x_renderer_profile.cpp`):**
+  - Nueva pestaña **`Efectos`** (8 pestañas totales en `Configuración`): **`Desenfoque / Bloom (Yeti)`** en vivo (`REX_HOOK_RAW(sub_82F897C8)` en modos `original`, `reduced` y `off`), **`Reflejos del escenario (Yeti)`** en vivo (`REX_HOOK_RAW(sub_82F89C30)`), **Oclusión Ambiental `XeGTAO`** calibrada a unidades en centímetros del motor Yeti (`p.ao_radius = 60.0f` tras observar `near 199.7, far 69999`), **Resolución de mapas de sombra** (`1.5x`–`4.0x`) y **Post-proceso a resolución base (`D127`)** (`unscaled_screen_fractions = true`, `upscale_resolve_caller = 0x82f694d4`).
+  - Nueva pestaña **`Gráficos`** ampliada con **`Escala 3D (HUD nítido)`** (`scene_scale`), **`Hilo de grabación Vulkan`** (`record_thread`) y **`Nitidez de texturas 3D (LOD Bias)`**.
+- **Estabilidad de caché de shaders (`native_x_renderer/src/shaders.{h,cpp}`):**
+  - Agregada guarda SEH `TranslateProtected` + recuperación automática del `SPIRVShaderTranslator` en workers ante microcódigo corrupto/transitorio de Yeti (complementando `AnalyzeProtected`), resolviendo el cierre al iniciar con `pipeline_storage = true` y caché `55530851.pipelines` (`343` shaders, `456` traducciones, `559` pipelines) — verificado con **`2` arranques consecutivos limpios (`0` crashes, `1 % low 57.3 / 57.9 FPS`)**.
+- **Kinect v1 físico — seguimiento completo, suavizado y conexión en caliente (`src/kinect_nui_bridge.{h,cpp}`, `src/AppleheadReExperience_hooks.cpp`, `src/main.cpp`):**
+  - Reenvío real de **`NuiSkeletonSetTrackedSkeletons`** (`sub_826D9450`) y **`NuiTransformSmooth`** hacia `Kinect10.dll` (`x64`) + normalización de índice de usuario/enrolamiento (`0`), ya que antes `NuiSkeletonSetTrackedSkeletons` era un stub y el sensor en modo app-controlled (`flags = 0x2`) nunca promovía esqueletos a `TRACKED`.
+  - Detección automática en caliente (*hot-plug* cada 2 s si conectas el Kinect después de abrir el juego, y respaldo automático a `Virtual Kinect` si se desconecta) + indicador en vivo en la barra HUD (`Kinect (sin jugador)` / `(detectado)` / `(N jug.)`) y nota de estado en **`Configuración → Kinect y Controles`**. Verificado con sensor real en vivo ([`out/verify_real_kinect.log`](out/verify_real_kinect.log): `sensorCount=1`, `mode=RealKinectV1`, `NuiSkeletonSetTrackedSkeletons` reenviado a `Kinect10.dll`, `0` crashes).
+
+---
+
+## `[0.1.0-alpha.5]` — 2026-12-29
+
+### Integración de NativeXRenderer (Vulkan nativo) — 60 FPS en iGPU y controles de nitidez
+- **Motor nativo Vulkan integrado (`CMakeLists.txt`, `src/native_x_renderer_profile.{h,cpp}`, `src/native_x_renderer_applehead.cpp`, `src/main.cpp`):**
+  - Enlazado `NativeXRenderer` (`0.12.1`, DiligentCore Vulkan 1.3) junto con un shim ATL mínimo en `cmake/nxr_atl_compat/atlbase.h` (sin modificar `native_x_renderer/thirdparty/diligent-core`).
+  - Mapeado completo de structs y 27 entry points D3D del XDK `2.0.20353.0` (`TitleID 0x55530851`), incluyendo `BeginZPass`/`EndZPass` (`0x82580168`/`0x82580460`), `REX_HOOK_RAW(sub_8257CAF8)` para llamadores directos de `ResolveEx` y `scene_resolve_caller` (`0x82f694d4` / `0x82f8d46c`) justo antes del post-proceso y HUD.
+  - Verificación con `verify` (observer): **98.4 %** en intro (frame `600`), **96.7 %** en transición (frame `3200`) y **99.4 %** en gameplay 3D completo de *Bad* (frame `3800`, 167/168 draw calls, 0 draws fallidos).
+- **Salto de rendimiento medido en AMD Ryzen 7 5825U + Radeon Vega 8 (1080p):**
+  - Menú Principal: **46 FPS** (D3D12 Xenos) → **52 FPS** (`1.5x` 1080p nativo + SMAA) → **60 FPS clavados** (`1.0x` 720p + SMAA + NIS `0.5`, GPU 3D `87.7 %`).
+  - Gameplay *Bad* (4 bailarines + reflejos): **35 FPS** (D3D12 Xenos, 98.9 % GPU) → **45 FPS** (`1.5x` 1080p + SMAA, **+28.6 %**) → **60 FPS en HUD / 58.7 FPS avg** (`1.0x` + SMAA + NIS `0.5`, **+71 %**, GPU `15.88 ms`).
+- **Nuevos controles en `Configuración → Gráficos` (`src/main.cpp`):**
+  - **`Renderizador`:** selector entre **`NativeXRenderer (Vulkan · Recomendado)`** (activo por defecto mediante `applehead.gpu_backend = "native"`), **`Direct3D 12 (Xenos · Respaldo)`** y **`Vulkan (Xenos · Respaldo)`**.
+  - Sección **`NATIVEXRENDERER (VULKAN)`:** **`Escala de render`** (`Auto`, `1.0x 720p`, `1.25x 900p`, `1.5x 1080p Nativo`, `2.0x 1440p`), **`Antialiasing`** (`SMAA`, `FXAA`, `Desactivado`), **`Escalado de salida`** (`NIS`, `FSR 1.0`, `Bilineal + AMD CAS`), **`Nitidez (Sharpness)`** (`0 %`–`100 %`) y **`Sincronización Vulkan`** (`Automático`, `V-Sync FIFO`, `Mailbox`).
+  - Sincronización de `aspect_mode` con `native_x_renderer.fill_screen` / `aspect` y limpieza conjunta de `user/cache/shaders` + `user/cache/native_x_renderer` desde **`Partidas`** (preservando `user/B13EBABEBABEBABE/`).
+
+---
+
+## `[0.1.0-alpha.4]` — 2026-12-29
+
+### Corrección definitiva de menús de 3 barras y menú de Configuración completo (6 secciones)
+- **Fix definitivo en listas radiales anchos y menús de 3 barras (`src/kinect_nui_bridge.{h,cpp}`, `src/AppleheadReExperience_hooks.cpp`):**
+  - El diagnóstico en vivo (`--applehead.log_menu_buttons=true`) reveló que pantallas como *Blood On The Dance Floor* (`PRÁCTICA / BAILAR / ACTUAR`) y *Workin' Day And Night* usan un **único widget radial ancho** (`0.0 ± 47.0`, `half_span = 47°`), que antes quedaba bloqueado en una sola inclinación por el imán de `side_btns.size() == 1u`, por el filtro de estado 5 (`res & 0x40`) en `sub_82DFFC00` y por una inversión de signo en `YetiRangeToElevDeg`.
+  - Restaurado el signo exacto de Yeti (`mid - 180.0f` izquierdo, `-mid` derecho), aceptados widgets que cruzan `0°/360°` y botones inactivos en estado `5`, restringido el enganche magnético únicamente a botones estrechos (`half_span <= 16°`) y calibrado `center_ny = 0.28f` en listas anchas (`0.40f` en menú principal) para que apuntar a **`PRÁCTICA`**, **`BAILAR`** / **`GRUPO 3`**, o **`ACTUAR`** / **`GRUPO 1`** coincida 1:1 bajo el cursor.
+- **Menú de `Configuración` estilo GHWoR Ultimate en 6 secciones (`src/main.cpp`, `CMakeLists.txt`):**
+  - **`General`:** Idioma del juego (`Auto (Sistema)` + 7 idiomas), Saltar videos de introducción, Barra y botones en pantalla (HUD), Teclas de depuración (`F3` / `F4` / Consola), Notificaciones de logros (`GetText()`), Confirmar al salir y **`Guardar y reiniciar ahora`**.
+  - **`Pantalla`:** Detección real de **`Monitor`** (`GetUI().GetDisplays()`), **`Tipo de pantalla`** (Ventana, Sin bordes, Pantalla completa exclusiva), **`Resolución`** (9 presets de `540p` a `4K`), **`Formato de imagen`**, **`Límite FPS`** (`Sin límite`, `30`–`144 FPS`), **`V-Sync`**, **`Sincronizar con refresco del monitor`** y **`Ocultar cursor inactivo`**.
+  - **`Gráficos`:** **`Renderizador`** (`Direct3D 12` / `Vulkan`), **`Perfil de rendimiento GPU`** (`performance` RTV, `balanced`, `accurate` ROV), **`Antialiasing (FXAA)`**, **`Escala de resolución 3D`** (`1x`/`2x`/`3x`), **`Filtrado anisotrópico`**, **`Readback de memoria (CPU)`** (`none`/`fast`/`some`/`full`), **`Compilación asíncrona de shaders`**, **`Guardar caché de shaders en disco`** y aviso transparente de funciones futuras de `NativeXRenderer` (`FSR 3.1 / DLSS`, `SMAA`, `Nitidez`, `Sombras`, `Oclusión ambiental` y pestaña `Efectos`).
+  - **`Audio`:** Enumeración real WASAPI de **`Salida de audio`** (`IMMDeviceEnumerator`), **`Canales`** (`Automático`/`Estéreo`/`Mono`), **`Volumen`** (`0 %`–`150 %`), **`Silenciar audio`**, **`Silenciar en segundo plano`**, **`Audio de baja latencia`** (WASAPI exclusivo + prioridad Pro Audio + cola corta), **`Mantener sincronía musical`** y sección **`Micrófono USB (Canto)`** (`GetAudio().ListRecordingDevices()`, ganancia `-12..+12 dB` y modo crudo).
+  - **`Kinect y Controles`** y **`Partidas y Carpetas`:** botones directos para abrir `user/`, `logs/`, cambiar `assets/` y limpiar únicamente `user/cache/shaders/` sin tocar partidas guardadas.
+  - Nuevas claves puente `kInitOnly` (`gpu_backend`, `audio_output_device`, `audio_channels`, `audio_low_latency`) aplicadas en `OnConfigure()` desde `AppleheadReExperience.toml` antes de cargar los drivers.
+
+### Verificación (`out/alpha4_verify3.log`, `out/alpha4_verify4.log`, `out/alpha4_verify5.log`)
+- Confirmado visualmente el desplazamiento y selección bajo el cursor sobre menús de 2/3 barras (`PRÁCTICA`, `ACTUAR`, `GRUPO 3`, `GRUPO 1`, `BAILAR`), las 6 secciones de `Configuración` con detección real `1: SONY TV — 1920x1080 (60 Hz)` y dispositivos de audio WASAPI (`STILL_ALIVE=True`, `0` crashes, partidas en `user/B13EBABEBABEBABE/` intactas).
+
+---
+
+## `[0.1.0-alpha.3]` — 2026-12-29
+
+### Mejoras de control, usabilidad y optimización GPU
+- **Apuntado hacia abajo y menús de 3+ botones corregido (`src/kinect_nui_bridge.cpp`):**
+  - Rango vertical ampliado a `[-60°, +55°]` y ordenamiento descendente de los botones activos en cada lado (`DedupeAndSortButtons`).
+  - La asistencia automática de **Guante Blanco** solo se activa en pares reales de 2 pasos (`size <= 2`), eliminando el secuestro hacia arriba al apuntar botones inferiores como `MENÚ PRINCIPAL` al terminar canción o `GRUPO` en el Menú Principal.
+- **Botones clicables en pantalla sin depender del teclado (`VirtualKinectHudDialog` en `src/main.cpp`):**
+  - Barra compacta abajo a la izquierda con fuente `Manrope SemiBold`, FPS en vivo y botones de **1 clic**: **`Configuración`**, **`Pausa / Guía`** (`TriggerGuidePauseNow()`) y **`Saludar`** (`TriggerVirtualWaveNow()`).
+  - Bloqueo limpio del puntero (`SetHudPointerCaptured`) sobre la barra para evitar clics fantasmas en el juego, además de conectar **`LANZAR EL CONFIGURADOR DE KINECT (Y)`** (`Hook_XamShowNuiTroubleshooterUI` / `sub_826CCF88`) al menú PC.
+- **Arranque práctico en 1 clic (`FindDefaultGameRoot` + `Jugar Applehead Re-Experience.lnk`):**
+  - El ejecutable autodetecta `assets\Default.xex` (o abre un selector de carpeta una sola vez si falta) y se añade el acceso directo raíz `Jugar Applehead Re-Experience.lnk` (`*.lnk` ignorado en `.gitignore`).
+- **Optimización de rendimiento GPU y nuevas opciones de video (`src/main.cpp`):**
+  - Nuevo **Perfil de rendimiento GPU** (`performance` por defecto con `gpu.d3d12.render_target_path = "rtv"`, `queue_priority = 2`, `readback_memexport = false`, `native_2x_msaa = false`, `clear_memory_page_state = false`, `render_target_draw_clears = true`, y lectura de `perf_profile` desde `OnConfigure` antes de congelar `kInitOnly`; más modos `balanced` y `accurate`).
+  - **9 resoluciones de ventana** (`960x540`, `1280x720`, `1366x768`, `1600x900`, `1920x1080`, `2560x1080`, `2560x1440`, `3440x1440`, `3840x2160`) y nuevo selector **`Suavizado de imagen (FXAA)`** (`none`, `fxaa`, `fxaa_extreme`) para nitidez 1080p con escala 3D en `1x` (explicando por qué Xenos EDRAM solo usa múltiplos enteros `1x`/`2x`/`3x`).
+  - Configuración predeterminada guardada en `out/build/win-amd64/Release/AppleheadReExperience.toml` (`1920x1080`, `1x`, `fxaa`, `performance`) preservando intacta la carpeta de guardado `user/`.
+
+### Verificación (`out/alpha3_verify.log` — arranque directo sin `--title.game_root`)
+- Autodetección de `assets/` confirmada (`STILL_ALIVE_AFTER_65S=True`, 68 líneas limpias), renderizado `RTV + FXAA + 1080p` verificado sin fallos visuales en pantalla de título (`59 FPS`), apuntado inferior a `GRUPO` con mira verde (`MANO DER *`) y apertura/cierre de **`Configuración`** mediante clic directo en pantalla.
+
+---
+
+## `[0.1.0-alpha.2]` — 2026-12-29
+
+### Correcciones clave reportadas en pruebas reales
+- **Apuntado real con Mouse en tutorial y menús (`src/kinect_nui_bridge.cpp`, `src/AppleheadReExperience_hooks.cpp`):**
+  - El hook silencioso `sub_82DFFC00` (sin logs) alimenta en tiempo real los sectores radiales activos (`j=6` brazo izquierdo y `j=9` brazo derecho) hacia Virtual Kinect.
+  - Cuando solo un lado tiene botones activos (como el paso 2 del Tutorial donde la cámara panea el menú), Virtual Kinect selecciona automáticamente ese brazo independientemente de dónde quede visualmente el ícono `(★)` en pantalla y aplica enganche magnético al cursor.
+  - Sostener **Clic Izquierdo** después de activar el **Guante Blanco** confirma automáticamente la selección; `VK_LBUTTON` ya no dispara *Wave* accidentalmente cuando hay botones de menú activos.
+- **HUD de mano virtual en pantalla (`VirtualKinectHudDialog` en `src/main.cpp`):**
+  - Dibuja una mira discreta sobre el cursor que cambia a verde/dorado (`MANO IZQ *` / `MANO DER *` / `MANTEN CLIC / BAJA`) cuando el juego detecta hover, además de una etiqueta discreta en la esquina inferior izquierda (`[F2 Config]`), ocultándose al abrir `Configuración` o `F4`.
+- **Resolución, relación de aspecto real e idioma del juego (`src/main.cpp`):**
+  - **Idioma en español por defecto:** `kernel.user_language` ahora inicia en `"0"` (sigue al idioma de Windows) y se agrega selector **`Idioma del juego`** (`Auto (Sistema)`, `Español`, `English`, `Français`, `Deutsch`, `Italiano`, `Nederlands`, `Polski`).
+  - **Resolución de ventana al instante:** nueva opción **`Resolución de ventana`** (`720p` a `4K`) modificando `ui.resolution`, `ui.window_width` y `ui.window_height` en caliente.
+  - **Escala de resolución 3D visible al instante:** lee `GetText()` en `gpu.resolution_scale_x` para mostrar `1x`/`2x`/`3x` inmediatamente al cambiarla, más botón **`Guardar y reiniciar ahora`** (`RequestRestart()`).
+  - **Relación de aspecto real en D3D12:** actualiza `gpu.xenos.present_letterbox`, `gpu.xenos.present_aspect` y `ui.aspect_ratio` juntos mediante `applehead.aspect_mode` (`Auto`, `Estirar (Llenar)`, `16:9`, `16:10`, `21:9`, `4:3`).
+- **Prevención de sangrado de teclas al cerrar menús:**
+  - `Esc` / cierre de overlays ahora aplican enfriamiento de `500 ms` y detección por flanco en `VK_ESCAPE`/`VK_BACK`/`P`/`Clic Derecho`, evitando que cerrar `Configuración` dispare `XN_SYS_NUIPAUSE`.
+  - `--applehead.auto_start_title` marcado `rex::kNoSave` para no quedar guardado en `AppleheadReExperience.toml`.
+
+### Verificación (`out/alpha2_verify.log` — 80 s con mouse real, 0 crashes)
+- Arranque en español desde Windows (`Tutorial` -> paso 2 con mouse real en `(0.56, 0.31)` -> `Guante Blanco` -> `CONTINUAR` -> **`MENÚ PRINCIPAL`** -> menú `Configuración` con `F2` -> cierre limpio con `Esc` sin disparo de `XN_SYS_NUIPAUSE`).
+
+---
+
+## `[0.1.0-alpha.1]` — 2026-12-29
+
+### Hito principal
+- El juego arranca de forma nativa en Windows x64 (`D3D12` / `Xenos` a `60 Hz`), supera el video introductorio, la pantalla de título, selector de perfil/almacenamiento y el **Tutorial completo de Kinect**, entra al **Menú Principal** (`MJ SCHOOL`, `SOLO`, `PARTY`), navega hacia **`SOLO SONG SELECTION`** y abre el **menú nativo de Configuración PC (`F2`)** sin requerir un sensor Kinect físico conectado.
+
+### Identidad, binario y rendimiento
+- **Binario renombrado y firmado con recursos propios:** ejecutable de salida cambiado a `out/build/win-amd64/Release/Applehead Re-Experience.exe` mediante `CMakeLists.txt`, con título de ventana `Applehead Re-Experience [Alpha v0.1.0-alpha.1]` (`src/version.h`) e ícono personalizado incrustado (`resources/applehead.ico` y `resources/applehead.rc`).
+- **Ajustes predeterminados estables (`src/main.cpp`):** ventana `1280x720`, `gpu.vsync=true`, `gpu.vblank_follows_display=true` (60 Hz), `gpu.xenos.allow_invalid_fetch_constants=true`, `gpu.xenos.async_shader_compilation=true` y `gpu.xenos.store_shaders=true` (en prueba final cargó `86` shaders cacheados en `2 ms` y `130` pipelines en `13 ms`).
+- **Menú de Configuración PC (`F2`) y guardado automático:** menú nativo de 3 columnas (`Video y Rendimiento`, `Kinect y Controles`, `Guía de Controles sin Kinect`) construido sobre `GameMenuConfig` que persiste cambios en `AppleheadReExperience.toml` (complementado por el overlay avanzado de ReXGlue con `F4`, estadísticas con `F3` y logros con `F7`).
+
+### Correcciones de estabilidad y crashes (`src/AppleheadReExperience_hooks.cpp`)
+- **Perfil Kinect enrollado (`Hook_NuiIdentityGetEnrollmentInfo`, `sub_826CD280`):** enrolla el slot `0` como Xbox User `0` (`{0u, 1u}`), eliminando el bucle infinito entre `XamShowNuiMessageBoxUI` y `XamShowNuiSigninUI`.
+- **Modo solo-esqueleto sin buffer de profundidad (`sub_82F8FA10` y `Hook_CamToolsDepthRefine` / `sub_82F622F0`):** evita `ACCESS_VIOLATION` al estimar coronilla o refinar profundidad cuando Virtual Kinect no provee buffer depth crudo.
+- **Guardia de deserializador Ubisoft (`REX_HOOK_RAW(sub_82FED8F0)`):** intercepta buffers vacíos o sin la firma de 6 bytes esperada en `0x82187EC8` antes de la dereferencia NULL, devolviendo el código de error controlado `16u`.
+- **Forwarders de UI del sistema Xbox 360:** reenvía `sub_82747450` -> `XamShowMessageBoxUI`, `sub_82747448` -> `XamShowDeviceSelectorUI` y `sub_82747420` -> `XamShowSigninUI`, y conecta `sub_82747418` (`Hook_XamShowNuiGuideUI`) al menú de Configuración PC (`F2`).
+- **Detours de PlaySpace, postura y gestos (`sub_82F5C000`, `sub_82F61B30`, `sub_82F61EC8`, `sub_82F63260`, `sub_82F90E18`):** mantienen activo el tracking en Virtual Kinect, limpian falsas alertas de inclinación del PlaySpace y permiten disparar gestos *Wave*.
+
+### Virtual Kinect y controles sin sensor (`src/kinect_nui_bridge.cpp`)
+- **Geometría radial calibrada para menús de Ubisoft Yeti (`ExtendVirtualArm`):** pivote en el pecho (`cy = 0.17f`) con compensación del ángulo de inclinación interno del motor (~22.6°, `wz = sz + (wy - cy) * 0.416f`), resolviendo el mecanismo real de selección en **2 pasos** de los menús (`(★)` -> aparición del **Guante Blanco** debajo -> confirmación).
+- **Notificación de Pausa / Guía (`XN_SYS_NUIPAUSE = 0x0006001Au`):** transmitida al runtime al presionar `Clic Derecho`, `Esc`, `Backspace` o `P` (o durante secuencia automática de prueba).
+- **Controles Mouse + Teclado:** puntero de mouse mapeado 1-a-1 a la zona del botón, flechas/`WASD` calibradas para apuntar opciones superiores (`+Arriba`), confirmar guante (`Izq/Der`) u opciones inferiores (`+Abajo`), teclas de saludo (`Espacio`, `Enter`, `W`, `Clic Izquierdo`), poses rápidas (`1`–`4`, `Q`, `E`) y bloqueo de entrada virtual cuando un overlay (`F2`/`F4`) está abierto.
+- **Verificación (`out/alpha1_final.log`):** corrida visual completa de 96 segundos (`STILL_ALIVE_AFTER_96S=True`, 0 crashes, log limpio de 65 líneas) validando Menú Principal, entrada a `SOLO SONG SELECTION` y apertura de `Configuración`.
+
+---
+
+## `[0.1.0-alpha.0]` — 2026-12-29
+
+### Infraestructura inicial y primer arranque
+- Estructura inicial del proyecto `Applehead Re-Experience` (`TitleID 55530851`, `MediaID 7E956E6D`) con compilación de `ElGuslml/rexglue-sdk` en Windows x64 (`Clang` + `Ninja` + `CMake`).
+- Análisis estático y generación de código PPC->C++ (`rexglue codegen`, `468` archivos en `generated/default/`).
+- Comparación binaria entre `.iso` y paquete GOD (`1,076` archivos idénticos al 100%) y documentación legal/arquitectónica inicial (`README.md`, `docs/ARCHITECTURE-AND-RESEARCH.md`, `recomplauncher.json.template`).
+- Primera versión de `src/kinect_nui_bridge.{h,cpp}` y `src/AppleheadReExperience_hooks.cpp` con carga dinámica de `Kinect10.dll` (`x64`) + esqueleto Virtual Kinect de 20 articulaciones a 30 Hz, logrando arranque estable en `Release` hasta el video introductorio Bink.

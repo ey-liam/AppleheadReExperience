@@ -1,0 +1,117 @@
+diff --git a/src/shaders.cpp b/src/shaders.cpp
+index b667265..827aeee 100644
+--- a/src/shaders.cpp
++++ b/src/shaders.cpp
+@@ -45,6 +45,24 @@ bool AnalyzeProtected(rg::Shader& shader, rex::string::StringBuffer& disassembly
+ #endif
+ }
+ 
++// Same guard as AnalyzeProtected: malformed guest microcode (such as transient Yeti vertex
++// shaders) can pass analysis and dereference null inside SPIRVShaderTranslator.
++bool TranslateProtected(rg::SPIRVShaderTranslator& translator, rg::Shader::Translation& translation,
++                        bool& access_violation) {
++  access_violation = false;
++#ifdef _WIN32
++  __try {
++    return translator.TranslateAnalyzedShader(translation);
++  } __except (_exception_code() == 0xC0000005u ? 1 /* EXCEPTION_EXECUTE_HANDLER */
++                                                : 0 /* EXCEPTION_CONTINUE_SEARCH */) {
++    access_violation = true;
++    return false;
++  }
++#else
++  return translator.TranslateAnalyzedShader(translation);
++#endif
++}
++
+ }  // namespace
+ 
+ ShaderCache::ShaderCache() = default;
+@@ -238,8 +256,8 @@ IShader* ShaderCache::GetMotionShader(rg::SPIRVShader& shader, uint64_t modifica
+ }
+ 
+ void ShaderCache::Worker() {
+-  rg::SPIRVShaderTranslator translator(features_, true, true, false);
+-  ConfigureScale(translator);
++  auto translator = std::make_unique<rg::SPIRVShaderTranslator>(features_, true, true, false);
++  ConfigureScale(*translator);
+   while (!shutdown_.load(std::memory_order_acquire)) {
+     Job job;
+     {
+@@ -255,7 +273,12 @@ void ShaderCache::Worker() {
+     switch (job.kind) {
+       case JobKind::kMotion: MakeMotionShader(job); break;
+       case JobKind::kSpecialize: MakeSpecializedShader(job); break;
+-      default: Translate(translator, job); break;
++      default:
++        if (!Translate(*translator, job)) {
++          translator = std::make_unique<rg::SPIRVShaderTranslator>(features_, true, true, false);
++          ConfigureScale(*translator);
++        }
++        break;
+     }
+     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+     std::lock_guard<std::mutex> lock(times_mutex_);
+@@ -265,24 +288,30 @@ void ShaderCache::Worker() {
+ 
+ // On a worker thread: the translation's SPIR-V, then its DiligentCore shader (DiligentCore creates device
+ // objects from any thread).
+-void ShaderCache::Translate(rg::SPIRVShaderTranslator& translator, const Job& job) {
++bool ShaderCache::Translate(rg::SPIRVShaderTranslator& translator, const Job& job) {
+   rg::Shader::Translation* translation = job.translation;
+   const rg::Shader& shader = translation->GetShader();
+   uint64_t modification = translation->GetModification();
+   bool vertex = shader.GetType() == rg::xenos::ShaderType::kVertex;
+   auto finish = [&](uint32_t state) { job.host->state.store(state, std::memory_order_release); };
+   bool translated = false;
++  bool access_violation = false;
+   try {
+-    translated = translator.TranslateAnalyzedShader(*translation);
++    translated = TranslateProtected(translator, *translation, access_violation);
+   } catch (const std::exception& e) {
+     REXLOG_ERROR("[native_x_renderer] translation threw: {}", e.what());
+   }
+   if (!translated) {
+-    REXLOG_ERROR("[native_x_renderer] {} shader {:016X} (modification {:016X}): translation failed",
+-                 vertex ? "vertex" : "pixel", shader.GetUcodeDataHash(), modification);
+-    return finish(kFailed);
++    REXLOG_ERROR("[native_x_renderer] {} shader {:016X} (modification {:016X}): translation failed{}",
++                 vertex ? "vertex" : "pixel", shader.GetUcodeDataHash(), modification,
++                 access_violation ? " (access violation)" : "");
++    finish(kFailed);
++    return !access_violation;
++  }
++  if (!translation->IsValid()) {
++    finish(kFailed);
++    return true;
+   }
+-  if (!translation->IsValid()) return finish(kFailed);
+   std::vector<uint32_t> spirv = HostModule(*translation);
+   // D146: what a draw could fix in this pixel shader.
+   if (specialize_ && !vertex) {
+@@ -302,9 +331,11 @@ void ShaderCache::Translate(rg::SPIRVShaderTranslator& translator, const Job& jo
+   device_->CreateShader(create_info, &job.host->shader);
+   if (!job.host->shader) {
+     REXLOG_ERROR("[native_x_renderer] {}: DiligentCore did not accept the SPIR-V ({} bytes)", name, spirv.size() * 4);
+-    return finish(kFailed);
++    finish(kFailed);
++    return true;
+   }
+   finish(kReady);
++  return true;
+ }
+ 
+ std::vector<uint32_t> ShaderCache::HostModule(const rg::Shader::Translation& translation) const {
+diff --git a/src/shaders.h b/src/shaders.h
+index 1239896..4834213 100644
+--- a/src/shaders.h
++++ b/src/shaders.h
+@@ -128,7 +128,7 @@ class ShaderCache {
+   };
+ 
+   void Worker();
+-  void Translate(rex::gpu::SPIRVShaderTranslator& translator, const Job& job);
++  bool Translate(rex::gpu::SPIRVShaderTranslator& translator, const Job& job);
+   void MakeMotionShader(const Job& job);
+   void MakeSpecializedShader(const Job& job);
+   // The translation's SPIR-V as its host shader takes it: an OpSource (D18), the textures named by their place (D131).

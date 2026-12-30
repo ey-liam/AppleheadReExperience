@@ -1,0 +1,1386 @@
+diff --git a/Graphics/GraphicsEngine/interface/PipelineState.h b/Graphics/GraphicsEngine/interface/PipelineState.h
+index 8ed8c55..906ace0 100644
+--- a/Graphics/GraphicsEngine/interface/PipelineState.h
++++ b/Graphics/GraphicsEngine/interface/PipelineState.h
+@@ -700,7 +700,20 @@ DILIGENT_TYPED_ENUM(PSO_CREATE_FLAGS, Uint32)
+     /// the flag is ignored and the pipeline is created synchronously.
+     PSO_CREATE_FLAG_ASYNCHRONOUS                      = 1u << 3u,
+ 
+-    PSO_CREATE_FLAG_LAST = PSO_CREATE_FLAG_ASYNCHRONOUS
++    /// Vulkan (NativeXRenderer's patch): link the graphics pipeline from VK_EXT_graphics_pipeline_library parts the
++    /// device keeps (vertex input, pre-rasterization shaders, fragment shader, fragment output), with its cull mode,
++    /// front face, depth bias and depth-stencil state dynamic, and compile the whole pipeline behind it at a low
++    /// priority: it replaces the linked one the next time the pipeline is set. The application enables
++    /// VK_KHR_pipeline_library and VK_EXT_graphics_pipeline_library (EngineVkCreateInfo::ppDeviceExtensionNames and
++    /// pDeviceExtensionFeatures), draws with dynamic rendering and creates the pipeline asynchronously; otherwise, or if a
++    /// part cannot be made, the pipeline is made whole as without the flag.
++    PSO_CREATE_FLAG_VK_LINK_FROM_LIBRARIES            = 1u << 4u,
++
++    /// Vulkan (NativeXRenderer's patch): ask the driver not to optimize the graphics pipeline
++    /// (VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT), for one whose optimizer cannot take its shaders.
++    PSO_CREATE_FLAG_VK_DISABLE_OPTIMIZATION           = 1u << 5u,
++
++    PSO_CREATE_FLAG_LAST = PSO_CREATE_FLAG_VK_DISABLE_OPTIMIZATION
+ };
+ DEFINE_FLAG_ENUM_OPERATORS(PSO_CREATE_FLAGS);
+ 
+diff --git a/Graphics/GraphicsEngineVulkan/include/PipelineStateVkImpl.hpp b/Graphics/GraphicsEngineVulkan/include/PipelineStateVkImpl.hpp
+index 9362b3a..8d6a884 100644
+--- a/Graphics/GraphicsEngineVulkan/include/PipelineStateVkImpl.hpp
++++ b/Graphics/GraphicsEngineVulkan/include/PipelineStateVkImpl.hpp
+@@ -31,6 +31,7 @@
+ /// Declaration of Diligent::PipelineStateVkImpl class
+ 
+ #include <array>
++#include <atomic>
+ #include <memory>
+ 
+ #include "EngineVkImplTraits.hpp"
+@@ -43,6 +44,7 @@
+ #include "PipelineLayoutVk.hpp"
+ #include "VulkanUtilities/ObjectWrappers.hpp"
+ #include "VulkanUtilities/CommandBuffer.hpp"
++#include "ThreadPool.h"
+ 
+ namespace Diligent
+ {
+@@ -78,6 +80,15 @@ public:
+ 
+     const PipelineLayoutVk& GetPipelineLayout() const { return m_PipelineLayout; }
+ 
++    // NativeXRenderer's patch (PSO_CREATE_FLAG_VK_LINK_FROM_LIBRARIES): whether the pipeline bound is the one linked
++    // from parts, whose dynamic states the context sets from these when it binds it.
++    bool                                          IsLinkedFromLibraries() const { return m_LinkedFromLibraries; }
++    const VkPipelineRasterizationStateCreateInfo& GetLinkedRasterizationState() const { return m_LinkedRasterization; }
++    const VkPipelineDepthStencilStateCreateInfo&  GetLinkedDepthStencilState() const { return m_LinkedDepthStencil; }
++    // On the context's thread, before the pipeline is bound: the whole pipeline in place of the linked one once it is
++    // compiled (the linked one released when the GPU is done with it).
++    void PromoteWholePipeline();
++
+     using ShaderResourcesSharedPtr = std::shared_ptr<const SPIRVShaderResources>;
+     struct ShaderStageInfo
+     {
+@@ -144,6 +155,10 @@ private:
+ 
+     void InitializePipeline(const GraphicsPipelineStateCreateInfo& CreateInfo);
+     void InitializePipeline(const ComputePipelineStateCreateInfo& CreateInfo);
++    // NativeXRenderer's patch: m_Pipeline linked from the device's parts; false (nothing made) if it cannot be.
++    bool LinkGraphicsPipeline(const std::vector<VkPipelineShaderStageCreateInfo>& vkShaderStages,
++                              const TShaderStages&                                ShaderStages,
++                              VkPipelineCache                                     vkPSOCache);
+     void InitializePipeline(const RayTracingPipelineStateCreateInfo& CreateInfo);
+ 
+     // TPipelineStateBase::Construct needs access to InitializePipeline
+@@ -154,6 +169,14 @@ private:
+     VulkanUtilities::PipelineWrapper m_Pipeline;
+     PipelineLayoutVk                 m_PipelineLayout;
+ 
++    // NativeXRenderer's patch: the linked pipeline's dynamic states, and the whole pipeline compiled behind it.
++    bool                                   m_LinkedFromLibraries = false;
++    VkPipelineRasterizationStateCreateInfo m_LinkedRasterization{};
++    VkPipelineDepthStencilStateCreateInfo  m_LinkedDepthStencil{};
++    std::atomic<bool>                      m_WholeReady{false};
++    VulkanUtilities::PipelineWrapper       m_WholePipeline; // written by the task before m_WholeReady
++    RefCntAutoPtr<IAsyncTask>              m_WholeTask;
++
+ #ifdef DILIGENT_DEVELOPMENT
+     // Shader resources for all shaders in all shader stages
+     TShaderResources m_ShaderResources;
+diff --git a/Graphics/GraphicsEngineVulkan/include/RenderDeviceVkImpl.hpp b/Graphics/GraphicsEngineVulkan/include/RenderDeviceVkImpl.hpp
+index b00a340..625ed41 100644
+--- a/Graphics/GraphicsEngineVulkan/include/RenderDeviceVkImpl.hpp
++++ b/Graphics/GraphicsEngineVulkan/include/RenderDeviceVkImpl.hpp
+@@ -29,7 +29,11 @@
+ 
+ /// \file
+ /// Declaration of Diligent::RenderDeviceVkImpl class
++#include <atomic>
++#include <functional>
+ #include <memory>
++#include <mutex>
++#include <string>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -229,6 +233,44 @@ public:
+     /// Implementation of IRenderDeviceVk::GetDeviceFeaturesVk().
+     virtual void DILIGENT_CALL_TYPE GetDeviceFeaturesVk(DeviceFeaturesVk& FeaturesVk) const override final;
+ 
++    /// Implementation of IRenderDeviceVk::GetMemoryUsage().
++    virtual void DILIGENT_CALL_TYPE GetMemoryUsage(Uint64* pDeviceLocalUsed,
++                                                   Uint64* pDeviceLocalAllocated,
++                                                   Uint64* pHostVisibleUsed,
++                                                   Uint64* pHostVisibleAllocated,
++                                                   Uint32* pPageCount) override final
++    {
++        VkDeviceSize Used[2]      = {};
++        VkDeviceSize Allocated[2] = {};
++        Uint32       PageCount    = 0;
++        m_MemoryMgr.GetUsage(Used, Allocated, PageCount);
++        if (pDeviceLocalUsed != nullptr) *pDeviceLocalUsed = Used[0];
++        if (pDeviceLocalAllocated != nullptr) *pDeviceLocalAllocated = Allocated[0];
++        if (pHostVisibleUsed != nullptr) *pHostVisibleUsed = Used[1];
++        if (pHostVisibleAllocated != nullptr) *pHostVisibleAllocated = Allocated[1];
++        if (pPageCount != nullptr) *pPageCount = PageCount;
++    }
++
++    /// Implementation of IRenderDeviceVk::GetPipelineLibraryStats().
++    virtual void DILIGENT_CALL_TYPE GetPipelineLibraryStats(Uint32* pCounts) const override final
++    {
++        for (Uint32 i = 0; i < 5; ++i)
++            pCounts[i] = m_PipelineLibraryStats[i].load();
++    }
++
++    /// Implementation of IRenderDeviceVk::SetCreateGraphicsPipelineCallback().
++    virtual void DILIGENT_CALL_TYPE SetCreateGraphicsPipelineCallback(CreateGraphicsPipelineCallbackVk Callback) override final
++    {
++        m_LogicalDevice->SetCreateGraphicsPipelineCallback(Callback);
++    }
++
++    // NativeXRenderer's patch (PSO_CREATE_FLAG_VK_LINK_FROM_LIBRARIES): the pipeline library part of `Kind` (0 vertex
++    // input, 1 pre-rasterization shaders, 2 fragment shader, 3 fragment output) with this key, made by `Create` the
++    // first time it is asked for, under the part's own lock (other parts are made meanwhile). VK_NULL_HANDLE if it
++    // could not be made. The parts live as long as the device.
++    VkPipeline GetPipelineLibrary(Uint32 Kind, const std::string& Key, const std::function<VulkanUtilities::PipelineWrapper()>& Create);
++    void       CountPipelineLibraryStat(Uint32 Index) { ++m_PipelineLibraryStats[Index]; }
++
+     /// Implementation of IRenderDeviceVk::GetDXCompiler().
+     virtual IDXCompiler* DILIGENT_CALL_TYPE GetDXCompiler() const override final
+     {
+@@ -312,6 +354,17 @@ private:
+     std::unique_ptr<FramebufferCache> m_FramebufferCache;
+     std::unique_ptr<RenderPassCache>  m_ImplicitRenderPassCache;
+ 
++    // NativeXRenderer's patch: the pipeline library parts, by kind and key (GetPipelineLibrary).
++    struct PipelineLibraryPart
++    {
++        std::mutex                       Mtx;
++        bool                             Tried = false;
++        VulkanUtilities::PipelineWrapper Library;
++    };
++    std::mutex                                                            m_PipelineLibraryMtx[4];
++    std::unordered_map<std::string, std::unique_ptr<PipelineLibraryPart>> m_PipelineLibraries[4];
++    mutable std::atomic<Uint32>                                           m_PipelineLibraryStats[5] = {};
++
+     DescriptorSetAllocator m_DescriptorSetAllocator;
+     DescriptorPoolManager  m_DynamicDescriptorPool;
+ 
+diff --git a/Graphics/GraphicsEngineVulkan/include/SwapChainVkImpl.hpp b/Graphics/GraphicsEngineVulkan/include/SwapChainVkImpl.hpp
+index 3e7ae1b..d64fbbd 100644
+--- a/Graphics/GraphicsEngineVulkan/include/SwapChainVkImpl.hpp
++++ b/Graphics/GraphicsEngineVulkan/include/SwapChainVkImpl.hpp
+@@ -73,9 +73,15 @@ public:
+     /// Implementation of ISwapChainVk::GetVkSwapChain().
+     virtual VkSwapchainKHR DILIGENT_CALL_TYPE GetVkSwapChain() override final { return m_VkSwapChain; }
+ 
++    /// Implementation of ISwapChainVk::SetPresentModes().
++    virtual void DILIGENT_CALL_TYPE SetPresentModes(const VkPresentModeKHR* pModes, Uint32 NumModes) override final;
++
+     /// Implementation of ISwapChain::GetCurrentBackBufferRTV() in Vulkan backend.
+     virtual ITextureViewVk* DILIGENT_CALL_TYPE GetCurrentBackBufferRTV() override final
+     {
++        // The image Present left to acquire is acquired when first needed.
++        if (m_AcquireDeferred)
++            AcquireDeferredImage();
+         VERIFY_EXPR(m_BackBufferIndex < m_SwapChainDesc.BufferCount);
+         return m_pBackBufferRTV[m_BackBufferIndex];
+     }
+@@ -88,6 +94,7 @@ private:
+     void     CreateVulkanSwapChain();
+     void     InitBuffersAndViews();
+     VkResult AcquireNextImage(DeviceContextVkImpl* pDeviceCtxVk);
++    void     AcquireDeferredImage();
+     void     RecreateVulkanSwapchain(DeviceContextVkImpl* pImmediateCtxVk);
+     void     ReleaseSwapChainResources(DeviceContextVkImpl* pImmediateCtxVk, bool DestroyVkSwapChain);
+     void     ThrottleFrameSubmission();
+@@ -127,7 +134,14 @@ private:
+     bool     m_IsMinimized     = false;
+     bool     m_VSyncEnabled    = true;
+     bool     m_ImageAcquired   = false;
++    // Present does not acquire the next image: GetCurrentBackBufferRTV() or the next Present does.
++    bool     m_AcquireDeferred = false;
+     Uint32   m_FrameIndex      = 1;
++
++    // The application's present modes (SetPresentModes), in place of the sync interval's; changed since the swap
++    // chain was created: it is created again at the next Present.
++    std::vector<VkPresentModeKHR> m_PresentModes;
++    bool                          m_PresentModesChanged = false;
+ };
+ 
+ } // namespace Diligent
+diff --git a/Graphics/GraphicsEngineVulkan/include/VulkanUtilities/CommandBuffer.hpp b/Graphics/GraphicsEngineVulkan/include/VulkanUtilities/CommandBuffer.hpp
+index 994750b..1b8b23d 100644
+--- a/Graphics/GraphicsEngineVulkan/include/VulkanUtilities/CommandBuffer.hpp
++++ b/Graphics/GraphicsEngineVulkan/include/VulkanUtilities/CommandBuffer.hpp
+@@ -401,6 +401,16 @@ public:
+         m_ImageBarriers.clear();
+     }
+ 
++    // The cached bindings forgotten, the command buffer and its pending barriers kept: another library recorded into
++    // it, and the next commands bind everything again. The query counts stay, as those queries are still open.
++    __forceinline void InvalidateState()
++    {
++        StateCache State;
++        State.InsidePassQueries  = m_State.InsidePassQueries;
++        State.OutsidePassQueries = m_State.OutsidePassQueries;
++        m_State                  = State;
++    }
++
+     __forceinline void BindComputePipeline(VkPipeline ComputePipeline)
+     {
+         // 9.8
+@@ -412,6 +422,28 @@ public:
+         }
+     }
+ 
++    // NativeXRenderer's patch: the states of a pipeline linked from libraries that are dynamic in it
++    // (PSO_CREATE_FLAG_VK_LINK_FROM_LIBRARIES), after it is bound.
++    __forceinline void SetLinkedPipelineDynamicState(const VkPipelineRasterizationStateCreateInfo& R,
++                                                     const VkPipelineDepthStencilStateCreateInfo&  D)
++    {
++        VERIFY_EXPR(m_VkCmdBuffer != VK_NULL_HANDLE);
++        vkCmdSetCullMode(m_VkCmdBuffer, R.cullMode);
++        vkCmdSetFrontFace(m_VkCmdBuffer, R.frontFace);
++        vkCmdSetDepthBiasEnable(m_VkCmdBuffer, R.depthBiasEnable);
++        vkCmdSetDepthBias(m_VkCmdBuffer, R.depthBiasConstantFactor, R.depthBiasClamp, R.depthBiasSlopeFactor);
++        vkCmdSetDepthTestEnable(m_VkCmdBuffer, D.depthTestEnable);
++        vkCmdSetDepthWriteEnable(m_VkCmdBuffer, D.depthWriteEnable);
++        vkCmdSetDepthCompareOp(m_VkCmdBuffer, D.depthCompareOp);
++        vkCmdSetStencilTestEnable(m_VkCmdBuffer, D.stencilTestEnable);
++        vkCmdSetStencilOp(m_VkCmdBuffer, VK_STENCIL_FACE_FRONT_BIT, D.front.failOp, D.front.passOp, D.front.depthFailOp, D.front.compareOp);
++        vkCmdSetStencilOp(m_VkCmdBuffer, VK_STENCIL_FACE_BACK_BIT, D.back.failOp, D.back.passOp, D.back.depthFailOp, D.back.compareOp);
++        vkCmdSetStencilCompareMask(m_VkCmdBuffer, VK_STENCIL_FACE_FRONT_BIT, D.front.compareMask);
++        vkCmdSetStencilCompareMask(m_VkCmdBuffer, VK_STENCIL_FACE_BACK_BIT, D.back.compareMask);
++        vkCmdSetStencilWriteMask(m_VkCmdBuffer, VK_STENCIL_FACE_FRONT_BIT, D.front.writeMask);
++        vkCmdSetStencilWriteMask(m_VkCmdBuffer, VK_STENCIL_FACE_BACK_BIT, D.back.writeMask);
++    }
++
+     __forceinline void BindGraphicsPipeline(VkPipeline GraphicsPipeline)
+     {
+         // 9.8
+diff --git a/Graphics/GraphicsEngineVulkan/include/VulkanUtilities/LogicalDevice.hpp b/Graphics/GraphicsEngineVulkan/include/VulkanUtilities/LogicalDevice.hpp
+index dddf385..016244e 100644
+--- a/Graphics/GraphicsEngineVulkan/include/VulkanUtilities/LogicalDevice.hpp
++++ b/Graphics/GraphicsEngineVulkan/include/VulkanUtilities/LogicalDevice.hpp
+@@ -27,6 +27,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <memory>
+ #include "PhysicalDevice.hpp"
+ 
+@@ -250,6 +251,11 @@ public:
+     const VkPhysicalDeviceFeatures& GetEnabledFeatures() const { return m_EnabledFeatures; }
+     const ExtensionFeatures&        GetEnabledExtFeatures() const { return m_EnabledExtFeatures; }
+ 
++    // NativeXRenderer's patch: IRenderDeviceVk::SetCreateGraphicsPipelineCallback (CreateGraphicsPipelineCallbackVk).
++    using CreateGraphicsPipelineCallback = VkResult (*)(PFN_vkCreateGraphicsPipelines, VkDevice, VkPipelineCache, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline*, const char*);
++
++    void SetCreateGraphicsPipelineCallback(CreateGraphicsPipelineCallback Callback) { m_CreateGraphicsPipelineCallback.store(Callback); }
++
+ private:
+     LogicalDevice(const CreateInfo& CI);
+ 
+@@ -266,6 +272,9 @@ private:
+     const VkAllocationCallbacks* const m_VkAllocator;
+     const VkPhysicalDeviceFeatures     m_EnabledFeatures;
+     ExtensionFeatures                  m_EnabledExtFeatures = {};
++
++    std::atomic<CreateGraphicsPipelineCallback> m_CreateGraphicsPipelineCallback{nullptr};
++
+     std::vector<VkPipelineStageFlags>  m_SupportedStagesMask;
+     std::vector<VkAccessFlags>         m_SupportedAccessMask;
+ };
+diff --git a/Graphics/GraphicsEngineVulkan/include/VulkanUtilities/MemoryManager.hpp b/Graphics/GraphicsEngineVulkan/include/VulkanUtilities/MemoryManager.hpp
+index 432d81c..6cccd66 100644
+--- a/Graphics/GraphicsEngineVulkan/include/VulkanUtilities/MemoryManager.hpp
++++ b/Graphics/GraphicsEngineVulkan/include/VulkanUtilities/MemoryManager.hpp
+@@ -212,6 +212,10 @@ public:
+     MemoryAllocation Allocate(const VkMemoryRequirements& MemReqs, VkMemoryPropertyFlags MemoryProps, VkMemoryAllocateFlags AllocateFlags);
+     void             ShrinkMemory();
+ 
++    /// The memory the allocations use, and the memory of the pages that hold them, in bytes:
++    /// index 0 for device-local memory, 1 for host-visible memory.
++    void GetUsage(VkDeviceSize Used[2], VkDeviceSize Allocated[2], uint32_t& PageCount);
++
+ protected:
+     friend class MemoryPage;
+ 
+diff --git a/Graphics/GraphicsEngineVulkan/interface/RenderDeviceVk.h b/Graphics/GraphicsEngineVulkan/interface/RenderDeviceVk.h
+index f5fad4a..a2a5f03 100644
+--- a/Graphics/GraphicsEngineVulkan/interface/RenderDeviceVk.h
++++ b/Graphics/GraphicsEngineVulkan/interface/RenderDeviceVk.h
+@@ -34,6 +34,17 @@
+ 
+ DILIGENT_BEGIN_NAMESPACE(Diligent)
+ 
++/// Creates a graphics pipeline in place of the device's own call of vkCreateGraphicsPipelines (`Create`), with its
++/// arguments and the pipeline's name, and returns its result. Called from any thread.
++/// See IRenderDeviceVk::SetCreateGraphicsPipelineCallback().
++typedef VkResult (*CreateGraphicsPipelineCallbackVk)(PFN_vkCreateGraphicsPipelines       Create,
++                                                     VkDevice                            vkDevice,
++                                                     VkPipelineCache                     vkCache,
++                                                     const VkGraphicsPipelineCreateInfo* pCreateInfo,
++                                                     const VkAllocationCallbacks*        pAllocator,
++                                                     VkPipeline*                         pPipeline,
++                                                     const char*                         Name);
++
+ // {AB8CF3A6-D959-41C1-AE00-A58AE9820E6A}
+ static DILIGENT_CONSTEXPR INTERFACE_ID IID_RenderDeviceVk =
+     {0xab8cf3a6, 0xd959, 0x41c1, {0xae, 0x0, 0xa5, 0x8a, 0xe9, 0x82, 0xe, 0x6a}};
+@@ -169,6 +180,38 @@ DILIGENT_BEGIN_INTERFACE(IRenderDeviceVk, IRenderDevice)
+ 
+     /// Returns DX compiler interface, or null if the compiler is not loaded.
+     VIRTUAL struct IDXCompiler* METHOD(GetDXCompiler)(THIS) CONST PURE;
++
++    /// Returns the memory the device's global memory manager has in use and in its pages, in bytes.
++
++    /// \param [out] pDeviceLocalUsed       - device-local memory in use by resources.
++    /// \param [out] pDeviceLocalAllocated  - device-local memory in the manager's pages.
++    /// \param [out] pHostVisibleUsed       - host-visible memory in use by resources.
++    /// \param [out] pHostVisibleAllocated  - host-visible memory in the manager's pages.
++    /// \param [out] pPageCount             - the number of pages.
++    ///
++    /// Memory allocated outside the manager (the swap chain, dynamic heaps, other libraries) is not included.
++    VIRTUAL void METHOD(GetMemoryUsage)(THIS_
++                                        Uint64* pDeviceLocalUsed,
++                                        Uint64* pDeviceLocalAllocated,
++                                        Uint64* pHostVisibleUsed,
++                                        Uint64* pHostVisibleAllocated,
++                                        Uint32* pPageCount) PURE;
++
++    /// Returns the counts of NativeXRenderer's patch for PSO_CREATE_FLAG_VK_LINK_FROM_LIBRARIES (since the device's start).
++
++    /// \param [out] pCounts - five counts: [0] pipeline library parts made, [1] parts reused, [2] pipelines linked
++    ///                        from parts, [3] linked pipelines replaced by their whole pipeline, [4] pipelines that
++    ///                        could not be linked (made whole).
++    VIRTUAL void METHOD(GetPipelineLibraryStats)(THIS_
++                                                 Uint32* pCounts) CONST PURE;
++
++    /// Sets the function that makes the device's graphics pipelines from now on (null: the device itself does).
++
++    /// \param [in] Callback - see CreateGraphicsPipelineCallbackVk.
++    ///
++    /// For an application that must know which pipeline the driver was given when it does not come back.
++    VIRTUAL void METHOD(SetCreateGraphicsPipelineCallback)(THIS_
++                                                           CreateGraphicsPipelineCallbackVk Callback) PURE;
+ };
+ DILIGENT_END_INTERFACE
+ 
+@@ -188,6 +231,9 @@ DILIGENT_END_INTERFACE
+ #    define IRenderDeviceVk_CreateFenceFromVulkanResource(This, ...)  CALL_IFACE_METHOD(RenderDeviceVk, CreateFenceFromVulkanResource,  This, __VA_ARGS__)
+ #    define IRenderDeviceVk_GetDeviceFeaturesVk(This, ...)            CALL_IFACE_METHOD(RenderDeviceVk, GetDeviceFeaturesVk,            This, __VA_ARGS__)
+ #    define IRenderDeviceVk_GetDXCompiler(This)                       CALL_IFACE_METHOD(RenderDeviceVk, GetDXCompiler,                  This)
++#    define IRenderDeviceVk_GetMemoryUsage(This, ...)                 CALL_IFACE_METHOD(RenderDeviceVk, GetMemoryUsage,                 This, __VA_ARGS__)
++#    define IRenderDeviceVk_GetPipelineLibraryStats(This, ...)        CALL_IFACE_METHOD(RenderDeviceVk, GetPipelineLibraryStats,        This, __VA_ARGS__)
++#    define IRenderDeviceVk_SetCreateGraphicsPipelineCallback(This, ...) CALL_IFACE_METHOD(RenderDeviceVk, SetCreateGraphicsPipelineCallback, This, __VA_ARGS__)
+ 
+ // clang-format on
+ 
+diff --git a/Graphics/GraphicsEngineVulkan/interface/SwapChainVk.h b/Graphics/GraphicsEngineVulkan/interface/SwapChainVk.h
+index 57fb6e4..cf7d243 100644
+--- a/Graphics/GraphicsEngineVulkan/interface/SwapChainVk.h
++++ b/Graphics/GraphicsEngineVulkan/interface/SwapChainVk.h
+@@ -54,6 +54,14 @@ DILIGENT_BEGIN_INTERFACE(ISwapChainVk, ISwapChain)
+ 
+     /// Returns a Vulkan handle to the internal swap chain object.
+     VIRTUAL VkSwapchainKHR METHOD(GetVkSwapChain)(THIS) PURE;
++
++    /// Sets the present modes the swap chain tries, in this order, in place of the ones Present's sync
++    /// interval picks (FIFO_RELAXED and FIFO with VSync; MAILBOX, IMMEDIATE and FIFO without). FIFO, which every
++    /// surface supports, is used when the surface supports none of them. An empty list goes back to the sync
++    /// interval's. The swap chain is created again at the next Present when the list changes.
++    VIRTUAL void METHOD(SetPresentModes)(THIS_
++                                         const VkPresentModeKHR* pModes,
++                                         Uint32                  NumModes) PURE;
+ };
+ DILIGENT_END_INTERFACE
+ 
+@@ -63,7 +71,8 @@ DILIGENT_END_INTERFACE
+ 
+ // clang-format off
+ 
+-#    define ISwapChainVk_GetVkSwapChain(This)  CALL_IFACE_METHOD(SwapChainVk, GetVkSwapChain, This)
++#    define ISwapChainVk_GetVkSwapChain(This)       CALL_IFACE_METHOD(SwapChainVk, GetVkSwapChain,  This)
++#    define ISwapChainVk_SetPresentModes(This, ...) CALL_IFACE_METHOD(SwapChainVk, SetPresentModes, This, __VA_ARGS__)
+ 
+ // clang-format on
+ 
+diff --git a/Graphics/GraphicsEngineVulkan/src/DeviceContextVkImpl.cpp b/Graphics/GraphicsEngineVulkan/src/DeviceContextVkImpl.cpp
+index 2b7ffb7..b7577d3 100644
+--- a/Graphics/GraphicsEngineVulkan/src/DeviceContextVkImpl.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/DeviceContextVkImpl.cpp
+@@ -303,6 +303,8 @@ void DeviceContextVkImpl::SetPipelineState(IPipelineState* pPipelineState)
+ 
+     EnsureVkCmdBuffer();
+ 
++    // NativeXRenderer's patch: a pipeline linked from libraries becomes its whole pipeline once that is compiled.
++    m_pPipelineState->PromoteWholePipeline();
+     const VkPipeline         vkPipeline = m_pPipelineState->GetVkPipeline();
+     const PipelineStateDesc& PSODesc    = m_pPipelineState->GetDesc();
+ 
+@@ -314,6 +316,9 @@ void DeviceContextVkImpl::SetPipelineState(IPipelineState* pPipelineState)
+         {
+             const GraphicsPipelineDesc& GraphicsPipeline = m_pPipelineState->GetGraphicsPipelineDesc();
+             m_CommandBuffer.BindGraphicsPipeline(vkPipeline);
++            if (m_pPipelineState->IsLinkedFromLibraries())
++                m_CommandBuffer.SetLinkedPipelineDynamicState(m_pPipelineState->GetLinkedRasterizationState(),
++                                                              m_pPipelineState->GetLinkedDepthStencilState());
+ 
+             if (CommitStates)
+             {
+@@ -1769,18 +1774,20 @@ void DeviceContextVkImpl::SetVertexBuffers(Uint32                         StartS
+ 
+ void DeviceContextVkImpl::InvalidateState()
+ {
+-    if (m_State.NumCommands != 0)
+-        LOG_WARNING_MESSAGE("Invalidating context that has outstanding commands in it. Call Flush() to submit commands for execution");
+-
+     TDeviceContextBase::InvalidateState();
+-    m_State         = {};
+-    m_BindInfo      = {};
+-    m_vkRenderPass  = VK_NULL_HANDLE;
+-    m_vkFramebuffer = VK_NULL_HANDLE;
++    // The commands recorded so far stay in the command buffer, to be submitted with the ones that follow: only what
++    // the context and the command buffer know to be bound is forgotten (another library, such as NGX, recorded into
++    // the command buffer), and the next commands bind everything again.
++    const Uint32 NumCommands = m_State.NumCommands;
++    m_State                  = {};
++    m_State.NumCommands      = NumCommands;
++    m_BindInfo               = {};
++    m_vkRenderPass           = VK_NULL_HANDLE;
++    m_vkFramebuffer          = VK_NULL_HANDLE;
+     m_DynamicRenderingInfo.reset();
+ 
+     VERIFY(!m_CommandBuffer.IsInRenderScope(), "Invalidating context with unfinished render pass");
+-    m_CommandBuffer.Reset();
++    m_CommandBuffer.InvalidateState();
+ }
+ 
+ void DeviceContextVkImpl::SetIndexBuffer(IBuffer* pIndexBuffer, Uint64 ByteOffset, RESOURCE_STATE_TRANSITION_MODE StateTransitionMode)
+diff --git a/Graphics/GraphicsEngineVulkan/src/EngineFactoryVk.cpp b/Graphics/GraphicsEngineVulkan/src/EngineFactoryVk.cpp
+index e553b57..20636e5 100644
+--- a/Graphics/GraphicsEngineVulkan/src/EngineFactoryVk.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/EngineFactoryVk.cpp
+@@ -889,6 +889,13 @@ void EngineFactoryVkImpl::CreateDeviceAndContextsVk(const EngineVkCreateInfo& En
+         vkEnabledFeatures.imageCubeArray                          = vkDeviceFeatures.imageCubeArray;
+         vkEnabledFeatures.samplerAnisotropy                       = vkDeviceFeatures.samplerAnisotropy;
+         vkEnabledFeatures.fullDrawIndexUint32                     = vkDeviceFeatures.fullDrawIndexUint32;
++        // Bounds-checked buffer access: shaders translated from other GPUs' programs (Xbox 360 microcode in
++        // NativeXRenderer) read memory at addresses the application does not control; out-of-range reads must
++        // return zero instead of faulting the device.
++        vkEnabledFeatures.robustBufferAccess = vkDeviceFeatures.robustBufferAccess;
++        // Sample rate shading: translated shaders write a sample mask with it (an Xbox 360 shader's alpha to
++        // coverage in NativeXRenderer).
++        vkEnabledFeatures.sampleRateShading = vkDeviceFeatures.sampleRateShading;
+         vkEnabledFeatures.drawIndirectFirstInstance               = vkDeviceFeatures.drawIndirectFirstInstance;
+         vkEnabledFeatures.shaderStorageImageMultisample           = vkDeviceFeatures.shaderStorageImageMultisample;
+         vkEnabledFeatures.shaderStorageImageReadWithoutFormat     = vkDeviceFeatures.shaderStorageImageReadWithoutFormat;
+diff --git a/Graphics/GraphicsEngineVulkan/src/PipelineStateVkImpl.cpp b/Graphics/GraphicsEngineVulkan/src/PipelineStateVkImpl.cpp
+index 40bcabc..8a422cd 100644
+--- a/Graphics/GraphicsEngineVulkan/src/PipelineStateVkImpl.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/PipelineStateVkImpl.cpp
+@@ -30,6 +30,8 @@
+ #include "PipelineStateVkImpl.hpp"
+ 
+ #include <array>
++#include <memory>
++#include <string>
+ #include <unordered_map>
+ 
+ #include "RenderDeviceVkImpl.hpp"
+@@ -42,6 +44,7 @@
+ #include "VulkanTypeConversions.hpp"
+ #include "EngineMemory.h"
+ #include "StringTools.hpp"
++#include "ThreadPool.hpp"
+ 
+ #if !DILIGENT_NO_HLSL
+ #    include "SPIRVTools.hpp"
+@@ -248,7 +251,8 @@ void CreateGraphicsPipeline(RenderDeviceVkImpl*                           pDevic
+                             const GraphicsPipelineDesc&                   GraphicsPipeline,
+                             VulkanUtilities::PipelineWrapper&             Pipeline,
+                             RefCntAutoPtr<IRenderPass>&                   pRenderPass,
+-                            VkPipelineCache                               vkPSOCache)
++                            VkPipelineCache                               vkPSOCache,
++                            PSO_CREATE_FLAGS                              CreateFlags)
+ {
+     const VulkanUtilities::LogicalDevice&  LogicalDevice  = pDeviceVk->GetLogicalDevice();
+     const VulkanUtilities::PhysicalDevice& PhysicalDevice = pDeviceVk->GetPhysicalDevice();
+@@ -259,6 +263,9 @@ void CreateGraphicsPipeline(RenderDeviceVkImpl*                           pDevic
+ #ifdef DILIGENT_DEBUG
+     PipelineCI.flags = VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+ #endif
++    // NativeXRenderer's patch
++    if ((CreateFlags & PSO_CREATE_FLAG_VK_DISABLE_OPTIMIZATION) != 0)
++        PipelineCI.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+ 
+     VkPipelineRenderingCreateInfoKHR PipelineRenderingCI{};
+     std::vector<VkFormat>            ColorAttachmentFormats;
+@@ -1109,10 +1116,287 @@ void PipelineStateVkImpl::InitializePipeline(const GraphicsPipelineStateCreateIn
+     std::vector<VulkanUtilities::ShaderModuleWrapper> ShaderModules;
+     std::vector<ShaderStageSpecializationData>        SpecDataPerStage;
+ 
+-    InitInternalObjects(CreateInfo, vkShaderStages, ShaderModules, SpecDataPerStage);
++    const TShaderStages ShaderStages = InitInternalObjects(CreateInfo, vkShaderStages, ShaderModules, SpecDataPerStage);
+ 
+     const VkPipelineCache vkSPOCache = CreateInfo.pPSOCache != nullptr ? ClassPtrCast<PipelineStateCacheVkImpl>(CreateInfo.pPSOCache)->GetVkPipelineCache() : VK_NULL_HANDLE;
+-    CreateGraphicsPipeline(m_pDevice, vkShaderStages, m_PipelineLayout, m_Desc, m_pGraphicsPipelineData->Desc, m_Pipeline, GetRenderPassPtr(), vkSPOCache);
++
++    // NativeXRenderer's patch: the pipeline linked from the device's parts, ready now, and the whole pipeline compiled
++    // behind every other task; its stages, modules and specialization data are kept alive by the task.
++    IThreadPool* pThreadPool = m_pDevice->GetShaderCompilationThreadPool();
++    if ((CreateInfo.Flags & PSO_CREATE_FLAG_VK_LINK_FROM_LIBRARIES) != 0 && pThreadPool != nullptr &&
++        GetRenderPassPtr() == nullptr && m_pDevice->GetImplicitRenderPassCache() == nullptr &&
++        LinkGraphicsPipeline(vkShaderStages, ShaderStages, vkSPOCache))
++    {
++        struct WholePipelineData
++        {
++            std::vector<VkPipelineShaderStageCreateInfo>      Stages;
++            std::vector<VulkanUtilities::ShaderModuleWrapper> Modules;
++            std::vector<ShaderStageSpecializationData>        SpecData;
++            std::vector<std::string>                          EntryPoints;
++            RefCntAutoPtr<IPipelineStateCache>                pCache;
++            VkPipelineCache                                   vkCache = VK_NULL_HANDLE;
++            PSO_CREATE_FLAGS                                  Flags   = PSO_CREATE_FLAG_NONE;
++        };
++        auto pData      = std::make_shared<WholePipelineData>();
++        pData->Stages   = std::move(vkShaderStages);
++        pData->Modules  = std::move(ShaderModules);
++        pData->SpecData = std::move(SpecDataPerStage);
++        pData->EntryPoints.reserve(pData->Stages.size());
++        for (VkPipelineShaderStageCreateInfo& Stage : pData->Stages)
++        {
++            pData->EntryPoints.emplace_back(Stage.pName != nullptr ? Stage.pName : "main");
++            Stage.pName = pData->EntryPoints.back().c_str();
++        }
++        pData->pCache  = CreateInfo.pPSOCache;
++        pData->vkCache = vkSPOCache;
++        pData->Flags   = CreateInfo.Flags;
++        m_WholeTask    = EnqueueAsyncWork(
++            pThreadPool,
++            [this, pData](Uint32 ThreadId) {
++                try
++                {
++                    VulkanUtilities::PipelineWrapper Whole;
++                    RefCntAutoPtr<IRenderPass>       pNoRenderPass;
++                    CreateGraphicsPipeline(m_pDevice, pData->Stages, m_PipelineLayout, m_Desc, m_pGraphicsPipelineData->Desc, Whole, pNoRenderPass, pData->vkCache, pData->Flags);
++                    m_WholePipeline = std::move(Whole);
++                    m_WholeReady.store(true, std::memory_order_release);
++                }
++                catch (...)
++                {
++                }
++                return ASYNC_TASK_STATUS_COMPLETE;
++            },
++            -1.f);
++        return;
++    }
++    if ((CreateInfo.Flags & PSO_CREATE_FLAG_VK_LINK_FROM_LIBRARIES) != 0)
++        m_pDevice->CountPipelineLibraryStat(4);
++    CreateGraphicsPipeline(m_pDevice, vkShaderStages, m_PipelineLayout, m_Desc, m_pGraphicsPipelineData->Desc, m_Pipeline, GetRenderPassPtr(), vkSPOCache, CreateInfo.Flags);
++}
++
++bool PipelineStateVkImpl::LinkGraphicsPipeline(const std::vector<VkPipelineShaderStageCreateInfo>& vkShaderStages,
++                                               const TShaderStages&                                ShaderStages,
++                                               VkPipelineCache                                     vkPSOCache)
++{
++    const GraphicsPipelineDesc&           GraphicsPipeline = m_pGraphicsPipelineData->Desc;
++    const VulkanUtilities::LogicalDevice& LogicalDevice    = m_pDevice->GetLogicalDevice();
++    if (m_Desc.PipelineType != PIPELINE_TYPE_GRAPHICS || GraphicsPipeline.InputLayout.NumElements != 0 ||
++        !GraphicsPipeline.RasterizerDesc.ScissorEnable || GraphicsPipeline.ShadingRateFlags != PIPELINE_SHADING_RATE_FLAG_NONE)
++        return false;
++
++    // The vertex and pixel shaders' stages and their SPIR-V (the parts' keys): no other stage.
++    const VkPipelineShaderStageCreateInfo* pVertexStage = nullptr;
++    const VkPipelineShaderStageCreateInfo* pPixelStage  = nullptr;
++    const std::vector<uint32_t>*           pVertexSPIRV = nullptr;
++    const std::vector<uint32_t>*           pPixelSPIRV  = nullptr;
++    size_t                                 StageIndex   = 0;
++    for (const ShaderStageInfo& Stage : ShaderStages)
++    {
++        if (Stage.Items.size() != 1 || StageIndex >= vkShaderStages.size())
++            return false;
++        if (Stage.Type == SHADER_TYPE_VERTEX)
++        {
++            pVertexStage = &vkShaderStages[StageIndex];
++            pVertexSPIRV = &Stage.Items[0].SPIRV;
++        }
++        else if (Stage.Type == SHADER_TYPE_PIXEL)
++        {
++            pPixelStage = &vkShaderStages[StageIndex];
++            pPixelSPIRV = &Stage.Items[0].SPIRV;
++        }
++        else
++        {
++            return false;
++        }
++        ++StageIndex;
++    }
++    if (pVertexStage == nullptr)
++        return false;
++
++    auto Append = [](std::string& Key, const void* pData, size_t Size) {
++        Key.append(static_cast<const char*>(pData), Size);
++    };
++    // The parts with shaders are made with this pipeline's layout; another pipeline's identically defined layout (the
++    // same resource signatures) links them too.
++    std::string LayoutKey;
++    for (Uint32 i = 0; i < m_SignatureCount; ++i)
++    {
++        const void* pSignature = m_Signatures[i].RawPtr();
++        Append(LayoutKey, &pSignature, sizeof(pSignature));
++    }
++
++    std::vector<VkFormat>            ColorFormats;
++    VkPipelineRenderingCreateInfoKHR RenderingCI = GraphicsPipelineDesc_To_VkPipelineRenderingCreateInfo(GraphicsPipeline, ColorFormats);
++
++    VkPipelineVertexInputStateCreateInfo VertexInputCI{};
++    VertexInputCI.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
++
++    VkPipelineInputAssemblyStateCreateInfo InputAssemblyCI{};
++    InputAssemblyCI.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
++    InputAssemblyCI.primitiveRestartEnable =
++        (GraphicsPipeline.PrimitiveTopology == PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
++         GraphicsPipeline.PrimitiveTopology == PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_ADJ ||
++         GraphicsPipeline.PrimitiveTopology == PRIMITIVE_TOPOLOGY_LINE_STRIP ||
++         GraphicsPipeline.PrimitiveTopology == PRIMITIVE_TOPOLOGY_LINE_STRIP_ADJ) ?
++        VK_TRUE :
++        VK_FALSE;
++    uint32_t PatchControlPoints = 0;
++    PrimitiveTopology_To_VkPrimitiveTopologyAndPatchCPCount(GraphicsPipeline.PrimitiveTopology, InputAssemblyCI.topology, PatchControlPoints);
++    if (PatchControlPoints != 0)
++        return false;
++
++    VkPipelineViewportStateCreateInfo ViewportCI{};
++    ViewportCI.sType         = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
++    ViewportCI.viewportCount = GraphicsPipeline.NumViewports;
++    ViewportCI.scissorCount  = GraphicsPipeline.NumViewports;
++
++    const VkPipelineRasterizationStateCreateInfo RasterizationCI = RasterizerStateDesc_To_VkRasterizationStateCI(GraphicsPipeline.RasterizerDesc);
++    const VkPipelineDepthStencilStateCreateInfo  DepthStencilCI  = DepthStencilStateDesc_To_VkDepthStencilStateCI(GraphicsPipeline.DepthStencilDesc);
++
++    VkPipelineMultisampleStateCreateInfo MultisampleCI{};
++    MultisampleCI.sType                 = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
++    MultisampleCI.rasterizationSamples  = static_cast<VkSampleCountFlagBits>(GraphicsPipeline.SmplDesc.Count);
++    uint32_t SampleMask[]               = {GraphicsPipeline.SampleMask, 0};
++    MultisampleCI.pSampleMask           = SampleMask;
++    MultisampleCI.alphaToCoverageEnable = VK_FALSE;
++
++    std::vector<VkPipelineColorBlendAttachmentState> BlendAttachments(RenderingCI.colorAttachmentCount);
++    VkPipelineColorBlendStateCreateInfo              BlendCI{};
++    BlendCI.pAttachments    = !BlendAttachments.empty() ? BlendAttachments.data() : nullptr;
++    BlendCI.attachmentCount = RenderingCI.colorAttachmentCount;
++    BlendStateDesc_To_VkBlendStateCI(GraphicsPipeline.BlendDesc, BlendCI, BlendAttachments);
++
++    auto MakePart = [&](VkGraphicsPipelineLibraryFlagsEXT LibraryFlags, VkGraphicsPipelineCreateInfo PartCI, const VkDynamicState* pDynamicStates, Uint32 DynamicStateCount) {
++        VkGraphicsPipelineLibraryCreateInfoEXT LibraryCI{};
++        LibraryCI.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
++        LibraryCI.pNext = &RenderingCI;
++        LibraryCI.flags = LibraryFlags;
++        VkPipelineDynamicStateCreateInfo DynamicCI{};
++        DynamicCI.sType             = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
++        DynamicCI.dynamicStateCount = DynamicStateCount;
++        DynamicCI.pDynamicStates    = pDynamicStates;
++        PartCI.sType                = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
++        PartCI.pNext                = &LibraryCI;
++        PartCI.flags                = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
++        PartCI.pDynamicState        = DynamicStateCount != 0 ? &DynamicCI : nullptr;
++        PartCI.basePipelineIndex    = -1;
++        return LogicalDevice.CreateGraphicsPipeline(PartCI, vkPSOCache, m_Desc.Name);
++    };
++
++    VkPipeline Parts[4] = {};
++
++    // Vertex input: the topology (no vertex buffers: the vertices are fetched in the shaders).
++    {
++        std::string Key;
++        Append(Key, &InputAssemblyCI.topology, sizeof(InputAssemblyCI.topology));
++        Append(Key, &InputAssemblyCI.primitiveRestartEnable, sizeof(InputAssemblyCI.primitiveRestartEnable));
++        Parts[0] = m_pDevice->GetPipelineLibrary(0, Key, [&]() {
++            VkGraphicsPipelineCreateInfo CI{};
++            CI.pVertexInputState   = &VertexInputCI;
++            CI.pInputAssemblyState = &InputAssemblyCI;
++            return MakePart(VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT, CI, nullptr, 0);
++        });
++    }
++    // Pre-rasterization: the vertex shader, with its cull mode, front face and depth bias dynamic.
++    {
++        std::string Key = LayoutKey;
++        Append(Key, &RasterizationCI.polygonMode, sizeof(RasterizationCI.polygonMode));
++        Append(Key, &RasterizationCI.depthClampEnable, sizeof(RasterizationCI.depthClampEnable));
++        Append(Key, &RasterizationCI.rasterizerDiscardEnable, sizeof(RasterizationCI.rasterizerDiscardEnable));
++        Append(Key, &RasterizationCI.lineWidth, sizeof(RasterizationCI.lineWidth));
++        Append(Key, &ViewportCI.viewportCount, sizeof(ViewportCI.viewportCount));
++        Append(Key, pVertexSPIRV->data(), pVertexSPIRV->size() * sizeof(uint32_t));
++        Parts[1] = m_pDevice->GetPipelineLibrary(1, Key, [&]() {
++            static constexpr VkDynamicState kDynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
++                                                          VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
++                                                          VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_DEPTH_BIAS};
++            VkGraphicsPipelineCreateInfo CI{};
++            CI.stageCount          = 1;
++            CI.pStages             = pVertexStage;
++            CI.layout              = m_PipelineLayout.GetVkPipelineLayout();
++            CI.pViewportState      = &ViewportCI;
++            CI.pRasterizationState = &RasterizationCI;
++            return MakePart(VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT, CI, kDynamic, static_cast<Uint32>(std::size(kDynamic)));
++        });
++    }
++    // Fragment shader: the pixel shader (none for depth only), with its depth and stencil state dynamic.
++    {
++        std::string Key = LayoutKey;
++        if (pPixelSPIRV != nullptr)
++            Append(Key, pPixelSPIRV->data(), pPixelSPIRV->size() * sizeof(uint32_t));
++        Parts[2] = m_pDevice->GetPipelineLibrary(2, Key, [&]() {
++            static constexpr VkDynamicState kDynamic[] = {VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
++                                                          VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
++                                                          VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
++                                                          VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP};
++            VkGraphicsPipelineCreateInfo CI{};
++            CI.stageCount         = pPixelStage != nullptr ? 1 : 0;
++            CI.pStages            = pPixelStage;
++            CI.layout             = m_PipelineLayout.GetVkPipelineLayout();
++            CI.pDepthStencilState = &DepthStencilCI;
++            return MakePart(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT, CI, kDynamic, static_cast<Uint32>(std::size(kDynamic)));
++        });
++    }
++    // Fragment output: the targets' formats, the samples and the blending.
++    {
++        std::string Key;
++        Append(Key, &RenderingCI.colorAttachmentCount, sizeof(RenderingCI.colorAttachmentCount));
++        Append(Key, ColorFormats.data(), ColorFormats.size() * sizeof(VkFormat));
++        Append(Key, &RenderingCI.depthAttachmentFormat, sizeof(RenderingCI.depthAttachmentFormat));
++        Append(Key, &RenderingCI.stencilAttachmentFormat, sizeof(RenderingCI.stencilAttachmentFormat));
++        Append(Key, &MultisampleCI.rasterizationSamples, sizeof(MultisampleCI.rasterizationSamples));
++        Append(Key, SampleMask, sizeof(SampleMask));
++        Append(Key, &BlendCI.logicOpEnable, sizeof(BlendCI.logicOpEnable));
++        Append(Key, &BlendCI.logicOp, sizeof(BlendCI.logicOp));
++        Append(Key, BlendAttachments.data(), BlendAttachments.size() * sizeof(VkPipelineColorBlendAttachmentState));
++        Parts[3] = m_pDevice->GetPipelineLibrary(3, Key, [&]() {
++            static constexpr VkDynamicState kDynamic[] = {VK_DYNAMIC_STATE_BLEND_CONSTANTS};
++            VkGraphicsPipelineCreateInfo CI{};
++            CI.pColorBlendState  = &BlendCI;
++            CI.pMultisampleState = &MultisampleCI;
++            return MakePart(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT, CI, kDynamic, static_cast<Uint32>(std::size(kDynamic)));
++        });
++    }
++    for (VkPipeline Part : Parts)
++    {
++        if (Part == VK_NULL_HANDLE)
++            return false;
++    }
++
++    VkPipelineLibraryCreateInfoKHR LinkCI{};
++    LinkCI.sType        = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR;
++    LinkCI.libraryCount = static_cast<uint32_t>(std::size(Parts));
++    LinkCI.pLibraries   = Parts;
++    VkGraphicsPipelineCreateInfo PipelineCI{};
++    PipelineCI.sType             = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
++    PipelineCI.pNext             = &LinkCI;
++    PipelineCI.layout            = m_PipelineLayout.GetVkPipelineLayout();
++    PipelineCI.basePipelineIndex = -1;
++    try
++    {
++        m_Pipeline = LogicalDevice.CreateGraphicsPipeline(PipelineCI, vkPSOCache, m_Desc.Name);
++    }
++    catch (...)
++    {
++        return false;
++    }
++    if (!m_Pipeline)
++        return false;
++    m_LinkedFromLibraries = true;
++    m_LinkedRasterization = RasterizationCI;
++    m_LinkedDepthStencil  = DepthStencilCI;
++    m_pDevice->CountPipelineLibraryStat(2);
++    return true;
++}
++
++void PipelineStateVkImpl::PromoteWholePipeline()
++{
++    if (!m_LinkedFromLibraries || !m_WholeReady.load(std::memory_order_acquire))
++        return;
++    m_pDevice->SafeReleaseDeviceObject(std::move(m_Pipeline), m_Desc.ImmediateContextMask);
++    m_Pipeline            = std::move(m_WholePipeline);
++    m_LinkedFromLibraries = false;
++    m_pDevice->CountPipelineLibraryStat(3);
+ }
+ 
+ void PipelineStateVkImpl::InitializePipeline(const ComputePipelineStateCreateInfo& CreateInfo)
+@@ -1186,12 +1470,23 @@ PipelineStateVkImpl::~PipelineStateVkImpl()
+     // This needs to be done in the final class before the destruction begins.
+     GetStatus(/*WaitForCompletion =*/true);
+ 
++    // NativeXRenderer's patch: the whole pipeline's task out of the queue, or finished if it runs.
++    if (m_WholeTask)
++    {
++        IThreadPool* pThreadPool = m_pDevice->GetShaderCompilationThreadPool();
++        if (pThreadPool == nullptr || !pThreadPool->RemoveTask(m_WholeTask))
++            m_WholeTask->WaitForCompletion();
++        m_WholeTask.Release();
++    }
++
+     Destruct();
+ }
+ 
+ void PipelineStateVkImpl::Destruct()
+ {
+     m_pDevice->SafeReleaseDeviceObject(std::move(m_Pipeline), m_Desc.ImmediateContextMask);
++    if (m_WholePipeline)
++        m_pDevice->SafeReleaseDeviceObject(std::move(m_WholePipeline), m_Desc.ImmediateContextMask);
+     m_PipelineLayout.Release(m_pDevice, m_Desc.ImmediateContextMask);
+ 
+     TPipelineStateBase::Destruct();
+diff --git a/Graphics/GraphicsEngineVulkan/src/RenderDeviceVkImpl.cpp b/Graphics/GraphicsEngineVulkan/src/RenderDeviceVkImpl.cpp
+index 21e72da..6829f5f 100644
+--- a/Graphics/GraphicsEngineVulkan/src/RenderDeviceVkImpl.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/RenderDeviceVkImpl.cpp
+@@ -207,6 +207,38 @@ RenderDeviceVkImpl::RenderDeviceVkImpl(IReferenceCounters*
+     InitShaderCompilationThreadPool(EngineCI.pAsyncShaderCompilationThreadPool, EngineCI.NumAsyncShaderCompilationThreads);
+ }
+ 
++VkPipeline RenderDeviceVkImpl::GetPipelineLibrary(Uint32 Kind, const std::string& Key, const std::function<VulkanUtilities::PipelineWrapper()>& Create)
++{
++    VERIFY_EXPR(Kind < 4);
++    PipelineLibraryPart* pPart = nullptr;
++    {
++        std::lock_guard<std::mutex> Lock{m_PipelineLibraryMtx[Kind]};
++        std::unique_ptr<PipelineLibraryPart>& pSlot = m_PipelineLibraries[Kind][Key];
++        if (!pSlot)
++            pSlot = std::make_unique<PipelineLibraryPart>();
++        pPart = pSlot.get();
++    }
++    std::lock_guard<std::mutex> Lock{pPart->Mtx};
++    if (!pPart->Tried)
++    {
++        pPart->Tried = true;
++        try
++        {
++            pPart->Library = Create();
++        }
++        catch (...)
++        {
++        }
++        if (pPart->Library)
++            ++m_PipelineLibraryStats[0];
++    }
++    else if (pPart->Library)
++    {
++        ++m_PipelineLibraryStats[1];
++    }
++    return pPart->Library;
++}
++
+ RenderDeviceVkImpl::~RenderDeviceVkImpl()
+ {
+     // Explicitly destroy dynamic heap. This will move resources owned by
+@@ -222,6 +254,10 @@ RenderDeviceVkImpl::~RenderDeviceVkImpl()
+     // Wait for the GPU to complete all its operations
+     IdleGPU();
+ 
++    // NativeXRenderer's patch: the pipeline library parts (no pipeline uses them any more).
++    for (auto& Parts : m_PipelineLibraries)
++        Parts.clear();
++
+     ReleaseStaleResources(true);
+ 
+     DEV_CHECK_ERR(m_DescriptorSetAllocator.GetAllocatedDescriptorSetCounter() == 0, "All allocated descriptor sets must have been released now.");
+diff --git a/Graphics/GraphicsEngineVulkan/src/SwapChainVkImpl.cpp b/Graphics/GraphicsEngineVulkan/src/SwapChainVkImpl.cpp
+index 661db63..3af4b73 100644
+--- a/Graphics/GraphicsEngineVulkan/src/SwapChainVkImpl.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/SwapChainVkImpl.cpp
+@@ -34,9 +34,46 @@
+ #include "EngineMemory.h"
+ #include "GraphicsAccessories.hpp"
+ 
++#include <chrono>
++#include <thread>
++
+ namespace Diligent
+ {
+ 
++namespace
++{
++
++// A short sleep while no swap chain image is free (AcquireNextImage).
++void SleepWhileNoImageIsFree()
++{
++#if defined(VK_USE_PLATFORM_WIN32_KHR)
++#    ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
++#        define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
++#    endif
++    // A high-resolution waitable timer: Sleep has the system timer's steps (up to 15.6 ms).
++    struct Timer
++    {
++        HANDLE Handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
++        ~Timer()
++        {
++            if (Handle != nullptr)
++                CloseHandle(Handle);
++        }
++    };
++    static thread_local Timer t;
++    if (t.Handle != nullptr)
++    {
++        LARGE_INTEGER Due;
++        Due.QuadPart = -2000; // 200 us, relative, in 100 ns units
++        if (SetWaitableTimerEx(t.Handle, &Due, 0, nullptr, nullptr, nullptr, 0) && WaitForSingleObject(t.Handle, INFINITE) == WAIT_OBJECT_0)
++            return;
++    }
++#endif
++    std::this_thread::sleep_for(std::chrono::microseconds{200});
++}
++
++} // namespace
++
+ SwapChainVkImpl::SwapChainVkImpl(IReferenceCounters*  pRefCounters,
+                                  const SwapChainDesc& SCDesc,
+                                  RenderDeviceVkImpl*  pRenderDeviceVk,
+@@ -350,7 +387,12 @@ void SwapChainVkImpl::CreateVulkanSwapChain()
+     VkPresentModeKHR PresentMode = VK_PRESENT_MODE_FIFO_KHR;
+     {
+         std::vector<VkPresentModeKHR> PreferredPresentModes;
+-        if (m_VSyncEnabled)
++        if (!m_PresentModes.empty())
++        {
++            // The application's order (SetPresentModes).
++            PreferredPresentModes = m_PresentModes;
++        }
++        else if (m_VSyncEnabled)
+         {
+             // FIFO relaxed waits for the next VSync, but if the frame is late,
+             // it still shows it even if VSync has already passed, which may
+@@ -644,7 +686,16 @@ VkResult SwapChainVkImpl::AcquireNextImage(DeviceContextVkImpl* pDeviceCtxVk)
+ 
+     RefCntAutoPtr<ManagedSemaphore>& ImageAcquiredSemaphore = m_ImageAcquiredSemaphores[m_SemaphoreIndex];
+ 
+-    VkResult res    = vkAcquireNextImageKHR(LogicalDevice.GetVkDevice(), m_VkSwapChain, UINT64_MAX, ImageAcquiredSemaphore->Get(), VK_NULL_HANDLE, &m_BackBufferIndex);
++    // When no image is free (frames presented as fast as the display shows them: the presentation engine frees one
++    // at the display's next refresh), NVIDIA's driver spins inside vkAcquireNextImageKHR until one is, 2-3.5 ms of
++    // every frame in a borderless full-screen window at 3440x1440 and 160 Hz. The image is asked for without
++    // waiting, and waited for in short sleeps.
++    VkResult res = vkAcquireNextImageKHR(LogicalDevice.GetVkDevice(), m_VkSwapChain, 0, ImageAcquiredSemaphore->Get(), VK_NULL_HANDLE, &m_BackBufferIndex);
++    while (res == VK_NOT_READY || res == VK_TIMEOUT)
++    {
++        SleepWhileNoImageIsFree();
++        res = vkAcquireNextImageKHR(LogicalDevice.GetVkDevice(), m_VkSwapChain, 0, ImageAcquiredSemaphore->Get(), VK_NULL_HANDLE, &m_BackBufferIndex);
++    }
+     m_ImageAcquired = (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR);
+ #if PLATFORM_APPLE
+     if (res == VK_SUBOPTIMAL_KHR)
+@@ -676,6 +727,35 @@ VkResult SwapChainVkImpl::AcquireNextImage(DeviceContextVkImpl* pDeviceCtxVk)
+     return res;
+ }
+ 
++void SwapChainVkImpl::AcquireDeferredImage()
++{
++    m_AcquireDeferred = false;
++    RefCntAutoPtr<IDeviceContext> pDeviceContext = m_wpDeviceContext.Lock();
++    if (!pDeviceContext)
++        return;
++    DeviceContextVkImpl* pImmediateCtxVk = pDeviceContext.RawPtr<DeviceContextVkImpl>();
++
++    VkResult res = AcquireNextImage(pImmediateCtxVk);
++    if (res == VK_SUBOPTIMAL_KHR || res == VK_ERROR_OUT_OF_DATE_KHR)
++    {
++        RecreateVulkanSwapchain(pImmediateCtxVk);
++        m_SemaphoreIndex = m_SwapChainDesc.BufferCount - 1; // To start with 0 index when acquire next image
++        AcquireNextImage(pImmediateCtxVk);
++    }
++}
++
++void SwapChainVkImpl::SetPresentModes(const VkPresentModeKHR* pModes, Uint32 NumModes)
++{
++    std::vector<VkPresentModeKHR> Modes;
++    if (pModes != nullptr)
++        Modes.assign(pModes, pModes + NumModes);
++    if (Modes != m_PresentModes)
++    {
++        m_PresentModes        = std::move(Modes);
++        m_PresentModesChanged = true;
++    }
++}
++
+ void SwapChainVkImpl::Present(Uint32 SyncInterval)
+ {
+     if (SyncInterval != 0 && SyncInterval != 1)
+@@ -691,6 +771,10 @@ void SwapChainVkImpl::Present(Uint32 SyncInterval)
+     DeviceContextVkImpl* pImmediateCtxVk = pDeviceContext.RawPtr<DeviceContextVkImpl>();
+     RenderDeviceVkImpl*  pDeviceVk       = m_pRenderDevice.RawPtr<RenderDeviceVkImpl>();
+ 
++    // Nothing asked for the back buffer since the last Present: acquire it now.
++    if (m_AcquireDeferred)
++        AcquireDeferredImage();
++
+     ITexture* pBackBuffer = GetCurrentBackBufferRTV()->GetTexture();
+     pImmediateCtxVk->UnbindTextureFromFramebuffer(ClassPtrCast<TextureVkImpl>(pBackBuffer), false);
+ 
+@@ -761,10 +845,19 @@ void SwapChainVkImpl::Present(Uint32 SyncInterval)
+ 
+         bool EnableVSync = SyncInterval != 0;
+ 
+-        VkResult res = (m_VSyncEnabled == EnableVSync) ? AcquireNextImage(pImmediateCtxVk) : VK_ERROR_OUT_OF_DATE_KHR;
++        // The next image is acquired when the back buffer is first needed (GetCurrentBackBufferRTV), or at the next
++        // Present: when frames are presented as fast as the display shows them, vkAcquireNextImageKHR waits for the
++        // display's next refresh to free an image, and an application that draws its frame into images of its own
++        // uses the back buffer only at the end of the next one, by when one is often free.
++        VkResult res = VK_SUCCESS;
++        if (m_VSyncEnabled == EnableVSync && !m_PresentModesChanged)
++            m_AcquireDeferred = true;
++        else
++            res = VK_ERROR_OUT_OF_DATE_KHR;
+         if (res == VK_SUBOPTIMAL_KHR || res == VK_ERROR_OUT_OF_DATE_KHR)
+         {
+-            m_VSyncEnabled = EnableVSync;
++            m_VSyncEnabled        = EnableVSync;
++            m_PresentModesChanged = false;
+             RecreateVulkanSwapchain(pImmediateCtxVk);
+             m_SemaphoreIndex = m_SwapChainDesc.BufferCount - 1; // To start with 0 index when acquire next image
+ 
+@@ -959,6 +1052,7 @@ void SwapChainVkImpl::Resize(Uint32 NewWidth, Uint32 NewHeight, SURFACE_TRANSFOR
+             {
+                 DeviceContextVkImpl* pImmediateCtxVk = pDeviceContext.RawPtr<DeviceContextVkImpl>();
+                 // RecreateVulkanSwapchain() unbinds default FB
++                m_AcquireDeferred = false;
+                 RecreateVulkanSwapchain(pImmediateCtxVk);
+ 
+                 AcquireNextImage(pImmediateCtxVk);
+@@ -971,6 +1065,11 @@ void SwapChainVkImpl::Resize(Uint32 NewWidth, Uint32 NewHeight, SURFACE_TRANSFOR
+         }
+     }
+ 
++    // A minimized swap chain acquires no image at Present: the image Present left to acquire is acquired now, as
++    // Present would have.
++    if (NewWidth == 0 && NewHeight == 0 && m_AcquireDeferred)
++        AcquireDeferredImage();
++
+     m_IsMinimized = (NewWidth == 0 && NewHeight == 0);
+ }
+ 
+diff --git a/Graphics/GraphicsEngineVulkan/src/TextureVkImpl.cpp b/Graphics/GraphicsEngineVulkan/src/TextureVkImpl.cpp
+index 3fbba03..7067c38 100644
+--- a/Graphics/GraphicsEngineVulkan/src/TextureVkImpl.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/TextureVkImpl.cpp
+@@ -851,6 +851,13 @@ VulkanUtilities::ImageViewWrapper TextureVkImpl::CreateImageView(TextureViewDesc
+         ImageViewCI.subresourceRange.baseArrayLayer = ViewDesc.FirstArraySlice;
+         ImageViewCI.subresourceRange.layerCount     = ViewDesc.NumArraySlices;
+     }
++    else if (m_Desc.Is3D() && ImageViewCI.viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY)
++    {
++        // A render target or depth-stencil view of a 3D texture is a 2D array view of the image
++        // (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT), whose layers are its depth slices.
++        ImageViewCI.subresourceRange.baseArrayLayer = ViewDesc.FirstDepthSlice;
++        ImageViewCI.subresourceRange.layerCount     = ViewDesc.NumDepthSlices;
++    }
+     else
+     {
+         ImageViewCI.subresourceRange.baseArrayLayer = 0;
+diff --git a/Graphics/GraphicsEngineVulkan/src/VulkanTypeConversions.cpp b/Graphics/GraphicsEngineVulkan/src/VulkanTypeConversions.cpp
+index dcab4e9..d20daa2 100644
+--- a/Graphics/GraphicsEngineVulkan/src/VulkanTypeConversions.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/VulkanTypeConversions.cpp
+@@ -135,9 +135,11 @@ public:
+ 
+         // http://www.g-truc.net/post-0335.html
+         // http://renderingpipeline.com/2012/07/texture-compression/
+-        m_FmtToVkFmtMap[TEX_FORMAT_BC1_TYPELESS]   = VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+-        m_FmtToVkFmtMap[TEX_FORMAT_BC1_UNORM]      = VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+-        m_FmtToVkFmtMap[TEX_FORMAT_BC1_UNORM_SRGB] = VK_FORMAT_BC1_RGB_SRGB_BLOCK;
++        // BC1 as in Direct3D (DXGI_FORMAT_BC1_*): blocks whose first color is not greater than the second
++        // have a transparent fourth color, which Vulkan's BC1_RGB formats decode as opaque black.
++        m_FmtToVkFmtMap[TEX_FORMAT_BC1_TYPELESS]   = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
++        m_FmtToVkFmtMap[TEX_FORMAT_BC1_UNORM]      = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
++        m_FmtToVkFmtMap[TEX_FORMAT_BC1_UNORM_SRGB] = VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+         m_FmtToVkFmtMap[TEX_FORMAT_BC2_TYPELESS]   = VK_FORMAT_BC2_UNORM_BLOCK;
+         m_FmtToVkFmtMap[TEX_FORMAT_BC2_UNORM]      = VK_FORMAT_BC2_UNORM_BLOCK;
+         m_FmtToVkFmtMap[TEX_FORMAT_BC2_UNORM_SRGB] = VK_FORMAT_BC2_SRGB_BLOCK;
+@@ -151,7 +153,10 @@ public:
+         m_FmtToVkFmtMap[TEX_FORMAT_BC5_UNORM]      = VK_FORMAT_BC5_UNORM_BLOCK;
+         m_FmtToVkFmtMap[TEX_FORMAT_BC5_SNORM]      = VK_FORMAT_BC5_SNORM_BLOCK;
+         m_FmtToVkFmtMap[TEX_FORMAT_B5G6R5_UNORM]   = VK_FORMAT_B5G6R5_UNORM_PACK16;
+-        m_FmtToVkFmtMap[TEX_FORMAT_B5G5R5A1_UNORM] = VK_FORMAT_B5G5R5A1_UNORM_PACK16;
++        // B5G5R5A1 as in Direct3D (DXGI_FORMAT_B5G5R5A1_UNORM: blue in bits 0-4, green 5-9, red 10-14, alpha 15),
++        // which is Vulkan's A1R5G5B5_UNORM_PACK16 (also a format every device samples); B5G5R5A1_UNORM_PACK16 has
++        // alpha in bit 0 and blue in the top bits.
++        m_FmtToVkFmtMap[TEX_FORMAT_B5G5R5A1_UNORM] = VK_FORMAT_A1R5G5B5_UNORM_PACK16;
+         m_FmtToVkFmtMap[TEX_FORMAT_BGRA8_UNORM]    = VK_FORMAT_B8G8R8A8_UNORM;
+         m_FmtToVkFmtMap[TEX_FORMAT_BGRX8_UNORM]    = VK_FORMAT_B8G8R8A8_UNORM;
+         m_FmtToVkFmtMap[TEX_FORMAT_R10G10B10_XR_BIAS_A2_UNORM] = VK_FORMAT_UNDEFINED;
+@@ -205,8 +210,8 @@ public:
+         m_VkFmtToTexFmtMap[VK_FORMAT_R5G6B5_UNORM_PACK16]       = TEX_FORMAT_UNKNOWN;
+         m_VkFmtToTexFmtMap[VK_FORMAT_B5G6R5_UNORM_PACK16]       = TEX_FORMAT_B5G6R5_UNORM;
+         m_VkFmtToTexFmtMap[VK_FORMAT_R5G5B5A1_UNORM_PACK16]     = TEX_FORMAT_UNKNOWN;
+-        m_VkFmtToTexFmtMap[VK_FORMAT_B5G5R5A1_UNORM_PACK16]     = TEX_FORMAT_B5G5R5A1_UNORM;
+-        m_VkFmtToTexFmtMap[VK_FORMAT_A1R5G5B5_UNORM_PACK16]     = TEX_FORMAT_UNKNOWN;
++        m_VkFmtToTexFmtMap[VK_FORMAT_B5G5R5A1_UNORM_PACK16]     = TEX_FORMAT_UNKNOWN;
++        m_VkFmtToTexFmtMap[VK_FORMAT_A1R5G5B5_UNORM_PACK16]     = TEX_FORMAT_B5G5R5A1_UNORM;
+ 
+         m_VkFmtToTexFmtMap[VK_FORMAT_R8_UNORM]                  = TEX_FORMAT_R8_UNORM;
+         m_VkFmtToTexFmtMap[VK_FORMAT_R8_SNORM]                  = TEX_FORMAT_R8_SNORM;
+@@ -352,8 +357,8 @@ public:
+ 
+         m_VkFmtToTexFmtMap[VK_FORMAT_BC1_RGB_UNORM_BLOCK]       = TEX_FORMAT_BC1_UNORM;
+         m_VkFmtToTexFmtMap[VK_FORMAT_BC1_RGB_SRGB_BLOCK]        = TEX_FORMAT_BC1_UNORM_SRGB;
+-        m_VkFmtToTexFmtMap[VK_FORMAT_BC1_RGBA_UNORM_BLOCK]      = TEX_FORMAT_UNKNOWN;
+-        m_VkFmtToTexFmtMap[VK_FORMAT_BC1_RGBA_SRGB_BLOCK]       = TEX_FORMAT_UNKNOWN;
++        m_VkFmtToTexFmtMap[VK_FORMAT_BC1_RGBA_UNORM_BLOCK]      = TEX_FORMAT_BC1_UNORM;
++        m_VkFmtToTexFmtMap[VK_FORMAT_BC1_RGBA_SRGB_BLOCK]       = TEX_FORMAT_BC1_UNORM_SRGB;
+         m_VkFmtToTexFmtMap[VK_FORMAT_BC2_UNORM_BLOCK]           = TEX_FORMAT_BC2_UNORM;
+         m_VkFmtToTexFmtMap[VK_FORMAT_BC2_SRGB_BLOCK]            = TEX_FORMAT_BC2_UNORM_SRGB;
+         m_VkFmtToTexFmtMap[VK_FORMAT_BC3_UNORM_BLOCK]           = TEX_FORMAT_BC3_UNORM;
+diff --git a/Graphics/GraphicsEngineVulkan/src/VulkanUtilities/LogicalDevice.cpp b/Graphics/GraphicsEngineVulkan/src/VulkanUtilities/LogicalDevice.cpp
+index 9d3a7a8..3f30ff3 100644
+--- a/Graphics/GraphicsEngineVulkan/src/VulkanUtilities/LogicalDevice.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/VulkanUtilities/LogicalDevice.cpp
+@@ -292,7 +292,11 @@ PipelineWrapper LogicalDevice::CreateGraphicsPipeline(const VkGraphicsPipelineCr
+ 
+     VkPipeline vkPipeline = VK_NULL_HANDLE;
+ 
+-    VkResult err = vkCreateGraphicsPipelines(m_VkDevice, cache, 1, &PipelineCI, m_VkAllocator, &vkPipeline);
++    const CreateGraphicsPipelineCallback Callback = m_CreateGraphicsPipelineCallback.load();
++
++    VkResult err = Callback != nullptr ?
++        Callback(vkCreateGraphicsPipelines, m_VkDevice, cache, &PipelineCI, m_VkAllocator, &vkPipeline, DebugName) :
++        vkCreateGraphicsPipelines(m_VkDevice, cache, 1, &PipelineCI, m_VkAllocator, &vkPipeline);
+     CHECK_VK_ERROR_AND_THROW(err, "Failed to create graphics pipeline '", DebugName, '\'');
+ 
+     if (*DebugName != 0)
+diff --git a/Graphics/GraphicsEngineVulkan/src/VulkanUtilities/MemoryManager.cpp b/Graphics/GraphicsEngineVulkan/src/VulkanUtilities/MemoryManager.cpp
+index edd4ed9..4cea59c 100644
+--- a/Graphics/GraphicsEngineVulkan/src/VulkanUtilities/MemoryManager.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/VulkanUtilities/MemoryManager.cpp
+@@ -239,6 +239,17 @@ void MemoryManager::ShrinkMemory()
+     }
+ }
+ 
++void MemoryManager::GetUsage(VkDeviceSize Used[2], VkDeviceSize Allocated[2], uint32_t& PageCount)
++{
++    std::lock_guard<std::mutex> Lock{m_PagesMtx};
++    for (size_t i = 0; i < 2; ++i)
++    {
++        Used[i]      = static_cast<VkDeviceSize>(std::max<int64_t>(m_CurrUsedSize[i].load(), 0));
++        Allocated[i] = m_CurrAllocatedSize[i];
++    }
++    PageCount = static_cast<uint32_t>(m_Pages.size());
++}
++
+ void MemoryManager::OnFreeAllocation(VkDeviceSize Size, bool IsHostVisible)
+ {
+     m_CurrUsedSize[IsHostVisible ? 1 : 0].fetch_add(-static_cast<int64_t>(Size));
+diff --git a/Graphics/SuperResolution/include/SuperResolutionDLSS.hpp b/Graphics/SuperResolution/include/SuperResolutionDLSS.hpp
+index 5d3d552..81ae9b5 100644
+--- a/Graphics/SuperResolution/include/SuperResolutionDLSS.hpp
++++ b/Graphics/SuperResolution/include/SuperResolutionDLSS.hpp
+@@ -105,6 +105,23 @@ protected:
+         DLSSCreateParams.Feature.InTargetWidth  = m_Desc.OutputWidth;
+         DLSSCreateParams.Feature.InTargetHeight = m_Desc.OutputHeight;
+         DLSSCreateParams.InFeatureCreateFlags   = DLSSCreateFeatureFlags;
++        // NGX picks the model (render preset) by the quality value. At the output resolution DLSS is DLAA,
++        // and 0 (MaxPerf) would select the one meant for upscaling from half the resolution; when
++        // upscaling, the quality mode the input resolution was chosen for.
++        if (m_Desc.InputWidth == m_Desc.OutputWidth && m_Desc.InputHeight == m_Desc.OutputHeight)
++            DLSSCreateParams.Feature.InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_DLAA;
++        else
++            DLSSCreateParams.Feature.InPerfQualityValue = OptimizationTypeToNGXPerfQuality(m_Desc.OptimizationType);
++        // The model asked for, as NGX's render preset hint for every quality mode (0: NVIDIA's default for the
++        // mode). The parameter object is the provider's, shared by every feature it creates: all six are set
++        // each time, 0 included, so a preset given to an earlier feature does not stay.
++        for (const char* PresetHint : {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
++                                       NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
++                                       NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,
++                                       NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
++                                       NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance,
++                                       NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality})
++            NVSDK_NGX_Parameter_SetUI(m_pNGXParams, PresetHint, m_Desc.DLSSRenderPreset);
+ 
+         NVSDK_NGX_Handle* pFeature = nullptr;
+         NVSDK_NGX_Result  Result   = CreateFeature(Attribs.pContext, m_pNGXParams, DLSSCreateParams, &pFeature);
+diff --git a/Graphics/SuperResolution/interface/SuperResolution.h b/Graphics/SuperResolution/interface/SuperResolution.h
+index a384aff..dc0c7b0 100644
+--- a/Graphics/SuperResolution/interface/SuperResolution.h
++++ b/Graphics/SuperResolution/interface/SuperResolution.h
+@@ -60,6 +60,29 @@ DILIGENT_TYPED_ENUM(SUPER_RESOLUTION_FLAGS, Uint32)
+ DEFINE_FLAG_ENUM_OPERATORS(SUPER_RESOLUTION_FLAGS)
+ 
+ 
++/// Super resolution optimization type.
++/// Defines the quality/performance trade-off for super resolution upscaling.
++DILIGENT_TYPED_ENUM(SUPER_RESOLUTION_OPTIMIZATION_TYPE, Uint8)
++{
++    /// Maximum quality, lowest performance.
++    SUPER_RESOLUTION_OPTIMIZATION_TYPE_MAX_QUALITY = 0u,
++
++    /// Favor quality over performance.
++    SUPER_RESOLUTION_OPTIMIZATION_TYPE_HIGH_QUALITY,
++
++    /// Balanced quality/performance trade-off.
++    SUPER_RESOLUTION_OPTIMIZATION_TYPE_BALANCED,
++
++    /// Favor performance over quality.
++    SUPER_RESOLUTION_OPTIMIZATION_TYPE_HIGH_PERFORMANCE,
++
++    /// Maximum performance, lowest quality.
++    SUPER_RESOLUTION_OPTIMIZATION_TYPE_MAX_PERFORMANCE,
++
++    SUPER_RESOLUTION_OPTIMIZATION_TYPE_COUNT
++};
++
++
+ /// This structure describes the super resolution upscaler object and is part of the creation
+ /// parameters given to ISuperResolutionFactory::CreateSuperResolution().
+ struct SuperResolutionDesc
+@@ -119,6 +142,21 @@ struct SuperResolutionDesc
+     /// Engine creation flags controlling the super resolution upscaler behavior.
+     /// See SUPER_RESOLUTION_FLAGS.
+     SUPER_RESOLUTION_FLAGS Flags DEFAULT_INITIALIZER(SUPER_RESOLUTION_FLAG_NONE);
++
++    /// The optimization type the input resolution was chosen for
++    /// (see ISuperResolutionFactory::GetSourceSettings()).
++    ///
++    /// Upscalers that select their model by quality mode use it: DLSS passes it to NGX, which
++    /// picks the render preset by it. Ignored when the input resolution equals the output one.
++    SUPER_RESOLUTION_OPTIMIZATION_TYPE OptimizationType DEFAULT_INITIALIZER(SUPER_RESOLUTION_OPTIMIZATION_TYPE_BALANCED);
++
++    /// The DLSS model asked for: NGX's render preset hint (NVSDK_NGX_DLSS_Hint_Render_Preset),
++    /// given for every quality mode, DLAA's included.
++    ///
++    /// 0 is NVIDIA's default for the quality mode. NGX uses the default when the preset is not
++    /// in its DLSS runtime, and a driver override (the NVIDIA App's) wins over the hint.
++    /// Other upscalers ignore it.
++    Uint8 DLSSRenderPreset DEFAULT_INITIALIZER(0);
+ };
+ typedef struct SuperResolutionDesc SuperResolutionDesc;
+ 
+diff --git a/Graphics/SuperResolution/interface/SuperResolutionFactory.h b/Graphics/SuperResolution/interface/SuperResolutionFactory.h
+index b73bfc6..427f26a 100644
+--- a/Graphics/SuperResolution/interface/SuperResolutionFactory.h
++++ b/Graphics/SuperResolution/interface/SuperResolutionFactory.h
+@@ -68,6 +68,11 @@ struct SuperResolutionFactoryCreateInfo
+ 
+     /// Optional FSR implementation creation attributes.
+     const SuperResolutionFSRCreateInfo* pFSRCreateInfo DEFAULT_INITIALIZER(nullptr);
++
++    /// DLSS on Vulkan: NGX's own messages at its verbose level, to Diligent's log only (the DLSS
++    /// runtime it loaded, the render preset it used), whatever NVIDIA's registry settings say.
++    /// False: NGX logs only when those settings turn its logging on.
++    Bool DLSSVerboseLog DEFAULT_INITIALIZER(False);
+ };
+ typedef struct SuperResolutionFactoryCreateInfo SuperResolutionFactoryCreateInfo;
+ 
+@@ -198,29 +203,6 @@ struct SuperResolutionSourceSettings
+ typedef struct SuperResolutionSourceSettings SuperResolutionSourceSettings;
+ 
+ 
+-/// Super resolution optimization type.
+-/// Defines the quality/performance trade-off for super resolution upscaling.
+-DILIGENT_TYPED_ENUM(SUPER_RESOLUTION_OPTIMIZATION_TYPE, Uint8)
+-{
+-    /// Maximum quality, lowest performance.
+-    SUPER_RESOLUTION_OPTIMIZATION_TYPE_MAX_QUALITY = 0u,
+-
+-    /// Favor quality over performance.
+-    SUPER_RESOLUTION_OPTIMIZATION_TYPE_HIGH_QUALITY,
+-
+-    /// Balanced quality/performance trade-off.
+-    SUPER_RESOLUTION_OPTIMIZATION_TYPE_BALANCED,
+-
+-    /// Favor performance over quality.
+-    SUPER_RESOLUTION_OPTIMIZATION_TYPE_HIGH_PERFORMANCE,
+-
+-    /// Maximum performance, lowest quality.
+-    SUPER_RESOLUTION_OPTIMIZATION_TYPE_MAX_PERFORMANCE,
+-
+-    SUPER_RESOLUTION_OPTIMIZATION_TYPE_COUNT
+-};
+-
+-
+ /// Attributes for querying the optimal source (input) settings for super resolution upscaling.
+ ///
+ /// This structure is used by ISuperResolutionFactory::GetSourceSettings().
+diff --git a/Graphics/SuperResolution/src/DLSSProviderVk.cpp b/Graphics/SuperResolution/src/DLSSProviderVk.cpp
+index dc915e6..f6260f9 100644
+--- a/Graphics/SuperResolution/src/DLSSProviderVk.cpp
++++ b/Graphics/SuperResolution/src/DLSSProviderVk.cpp
+@@ -41,6 +41,8 @@
+ #include "TextureViewVk.h"
+ #include "EngineMemory.h"
+ 
++#include <string>
++
+ namespace Diligent
+ {
+ 
+@@ -141,7 +143,7 @@ public:
+ class DLSSProviderVk final : public DLSSProviderBase
+ {
+ public:
+-    DLSSProviderVk(IRenderDevice* pDevice) :
++    DLSSProviderVk(IRenderDevice* pDevice, bool VerboseLog) :
+         m_pDevice{pDevice, IID_RenderDeviceVk}
+     {
+         if (!m_pDevice)
+@@ -156,7 +158,27 @@ public:
+         VkPhysicalDevice vkPhysDevice = m_pDevice->GetVkPhysicalDevice();
+         VkDevice         vkDevice     = m_pDevice->GetVkDevice();
+ 
+-        NVSDK_NGX_Result Result = NVSDK_NGX_VULKAN_Init_with_ProjectID(DLSSProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "0", DLSSAppDataPath, vkInstance, vkPhysDevice, vkDevice);
++        // NGX's own messages (warnings about the inputs, the model it picked) go to Diligent's log when NGX
++        // logging is on (NVIDIA's registry settings): at ON or above NGX also writes log files to the
++        // application data path, so the minimum level is left off here.
++        NVSDK_NGX_FeatureCommonInfo FeatureCommonInfo{};
++        FeatureCommonInfo.LoggingInfo.LoggingCallback     = [](const char* Message, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {
++            std::string Text{Message != nullptr ? Message : ""};
++            while (!Text.empty() && (Text.back() == '\n' || Text.back() == '\r'))
++                Text.pop_back();
++            LOG_INFO_MESSAGE("NGX: ", Text);
++        };
++        FeatureCommonInfo.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_OFF;
++        // Asked for (SuperResolutionFactoryCreateInfo::DLSSVerboseLog): every message at the verbose level, through
++        // the callback only, so that no log file is written.
++        if (VerboseLog)
++        {
++            FeatureCommonInfo.LoggingInfo.MinimumLoggingLevel      = NVSDK_NGX_LOGGING_LEVEL_VERBOSE;
++            FeatureCommonInfo.LoggingInfo.DisableOtherLoggingSinks = true;
++        }
++
++        NVSDK_NGX_Result Result = NVSDK_NGX_VULKAN_Init_with_ProjectID(DLSSProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "0", DLSSAppDataPath, vkInstance, vkPhysDevice, vkDevice,
++                                                                       nullptr, nullptr, &FeatureCommonInfo);
+ 
+         {
+             Uint32                         ExtCount    = 0;
+@@ -219,10 +241,10 @@ private:
+ 
+ } // anonymous namespace
+ 
+-std::unique_ptr<SuperResolutionProvider> CreateDLSSProviderVk(IRenderDevice* pDevice)
++std::unique_ptr<SuperResolutionProvider> CreateDLSSProviderVk(IRenderDevice* pDevice, bool VerboseLog)
+ {
+     return pDevice->GetDeviceInfo().Type == RENDER_DEVICE_TYPE_VULKAN ?
+-        std::make_unique<DLSSProviderVk>(pDevice) :
++        std::make_unique<DLSSProviderVk>(pDevice, VerboseLog) :
+         nullptr;
+ }
+ 
+diff --git a/Graphics/SuperResolution/src/SuperResolutionFactory.cpp b/Graphics/SuperResolution/src/SuperResolutionFactory.cpp
+index 589ea2d..1ebd553 100644
+--- a/Graphics/SuperResolution/src/SuperResolutionFactory.cpp
++++ b/Graphics/SuperResolution/src/SuperResolutionFactory.cpp
+@@ -45,7 +45,7 @@ std::unique_ptr<SuperResolutionProvider> CreateDLSSProviderD3D12(IRenderDevice*
+ #endif
+ 
+ #if DILIGENT_DLSS_VK_SUPPORTED
+-std::unique_ptr<SuperResolutionProvider> CreateDLSSProviderVk(IRenderDevice* pDevice);
++std::unique_ptr<SuperResolutionProvider> CreateDLSSProviderVk(IRenderDevice* pDevice, bool VerboseLog);
+ #endif
+ 
+ #if DILIGENT_DSR_D3D12_SUPPORTED
+@@ -99,7 +99,7 @@ public:
+         AddProvider([&]() { return CreateDLSSProviderD3D12(CI.pDevice); }, "DLSS D3D12");
+ #endif
+ #ifdef DILIGENT_DLSS_VK_SUPPORTED
+-        AddProvider([&]() { return CreateDLSSProviderVk(CI.pDevice); }, "DLSS Vulkan");
++        AddProvider([&]() { return CreateDLSSProviderVk(CI.pDevice, CI.DLSSVerboseLog); }, "DLSS Vulkan");
+ #endif
+ #ifdef DILIGENT_DSR_D3D12_SUPPORTED
+         AddProvider([&]() { return CreateDSRProviderD3D12(CI.pDevice); }, "DirectSR D3D12");

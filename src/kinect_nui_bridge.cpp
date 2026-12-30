@@ -1,0 +1,1391 @@
+#include "kinect_nui_bridge.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <rex/kernel/object/event_object.h>
+#include <rex/kernel/object/notification_broadcaster.h>
+#include <rex/kernel/object/object_table.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/logging/log_category.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace applehead::nui {
+
+namespace {
+
+#ifdef _WIN32
+using FnNuiGetSensorCount = HRESULT(__stdcall*)(int* pCount);
+using FnNuiInitialize = HRESULT(__stdcall*)(DWORD dwFlags);
+using FnNuiShutdown = void(__stdcall*)();
+using FnNuiSkeletonTrackingEnable = HRESULT(__stdcall*)(HANDLE hNextFrameEvent, DWORD dwFlags);
+using FnNuiSkeletonSetTrackedSkeletons = HRESULT(__stdcall*)(DWORD* pTrackingIDs);
+using FnNuiSkeletonGetNextFrame = HRESULT(__stdcall*)(DWORD dwMillisecondsToWait,
+                                                      WinNuiSkeletonFrame* pSkeletonFrame);
+using FnNuiTransformSmooth = HRESULT(__stdcall*)(WinNuiSkeletonFrame* pSkeletonFrame,
+                                                 const void* pSmoothingParams);
+using FnNuiCameraElevationGetAngle = HRESULT(__stdcall*)(LONG* plAngleDegrees);
+using FnNuiCameraElevationSetAngle = HRESULT(__stdcall*)(LONG lAngleDegrees);
+
+constexpr DWORD kWinNuiUsesSkeleton = 0x00000008u;
+#endif
+
+enum class NuiMode {
+  kUninitialized = 0,
+  kRealKinectV1,
+  kVirtualFallback,
+};
+
+struct MenuButtonEntry {
+  rex::u32 btn = 0u;
+  bool is_right = false;
+  float elev_deg = 0.0f;
+  float half_span_deg = 0.0f;
+  float reach_m = 0.66f;
+  bool state5 = false;
+  bool hovered = false;
+  std::chrono::steady_clock::time_point seen{};
+  bool valid = false;
+};
+
+struct ActiveMenuSnapshot {
+  std::vector<MenuButtonEntry> left_buttons;
+  std::vector<MenuButtonEntry> right_buttons;
+  bool any_hovered = false;
+};
+
+struct BridgeState {
+  std::mutex mutex;
+  NuiMode mode = NuiMode::kUninitialized;
+  bool skeleton_enabled = false;
+  rex::u32 skeleton_flags = 0x2u;
+  std::array<rex::u32, 2> tracked_ids{0u, 0u};
+  rex::i64 last_hotplug_check_ms = 0;
+  int consecutive_real_errors = 0;
+  bool logged_real_tracked = false;
+  std::chrono::steady_clock::time_point init_time{};
+  std::chrono::steady_clock::time_point last_virtual_frame{};
+  rex::u32 frame_number = 0;
+
+  // Settings (written by TitleApp config callbacks, read without taking mutex)
+  std::atomic<bool> using_virtual{true};
+  std::atomic<bool> force_virtual_kinect{false};
+  std::atomic<bool> auto_skip_intro{true};
+  std::atomic<bool> auto_start_title{false};
+  std::atomic<bool> mouse_cursor_control{true};
+  std::atomic<bool> log_menu_buttons{false};
+  std::atomic<rex::i64> last_menu_log_ms{-5000};
+  std::atomic<bool> auto_skip_fired{false};
+  std::atomic<bool> auto_start_fired{false};
+  std::atomic<bool> auto_guide_fired{false};
+  std::atomic<bool> auto_settings_fired{false};
+  std::atomic<bool> f2_was_down{false};
+  std::atomic<bool> back_was_down{false};
+  std::atomic<bool> hud_pointer_captured{false};
+  std::atomic<bool> manual_wave_consume{false};
+  std::atomic<bool> manual_wave_anim{false};
+  std::atomic<rex::i64> manual_wave_end_ms{-5000};
+  std::atomic<rex::i64> init_epoch_ms{0};
+  std::atomic<rex::i64> last_wave_trigger_ms{-5000};
+  std::atomic<rex::i64> last_guide_trigger_ms{-5000};
+  std::atomic<rex::i64> last_overlay_open_ms{-5000};
+
+  // UI callbacks (leaf lock; copied out before invoking)
+  std::mutex ui_cb_mutex;
+  std::function<void()> open_settings_cb;
+  std::function<bool()> is_overlay_open_cb;
+
+  // Active radial menu telemetry (leaf lock; updated by sub_82DFFC00 hook)
+  std::mutex menu_mutex;
+  std::array<MenuButtonEntry, 32> menu_buttons{};
+
+  // HUD state (leaf lock; read on UI thread)
+  std::mutex hud_mutex;
+  VirtualHudState hud_state{};
+
+  // Dedicated 30 Hz NuiSetFrameEndEvent ticker
+  std::mutex ticker_mutex;
+  std::condition_variable ticker_cv;
+  std::atomic<bool> ticker_running{false};
+  std::atomic<rex::u32> frame_end_event_handle{0};
+  std::thread ticker_thread;
+
+#ifdef _WIN32
+  HMODULE kinect_dll = nullptr;
+  bool dll_loaded_attempted = false;
+  FnNuiGetSensorCount fn_get_sensor_count = nullptr;
+  FnNuiInitialize fn_initialize = nullptr;
+  FnNuiShutdown fn_shutdown = nullptr;
+  FnNuiSkeletonTrackingEnable fn_skeleton_enable = nullptr;
+  FnNuiSkeletonSetTrackedSkeletons fn_set_tracked_skeletons = nullptr;
+  FnNuiSkeletonGetNextFrame fn_skeleton_get_next_frame = nullptr;
+  FnNuiTransformSmooth fn_transform_smooth = nullptr;
+  FnNuiCameraElevationGetAngle fn_get_angle = nullptr;
+  FnNuiCameraElevationSetAngle fn_set_angle = nullptr;
+#endif
+};
+
+BridgeState& State() {
+  static BridgeState state;
+  return state;
+}
+
+void YetiRangeToElevDeg(bool is_right, float a, float b, float& out_elev, float& out_half_span) {
+  if (!is_right) {
+    while (a < 0.0f) a += 360.0f;
+    while (a >= 360.0f) a -= 360.0f;
+    while (b < 0.0f) b += 360.0f;
+    while (b >= 360.0f) b -= 360.0f;
+    if (std::fabs(b - a) > 180.0f) {
+      if (a < b) {
+        a += 360.0f;
+      } else {
+        b += 360.0f;
+      }
+    }
+    const float mid = 0.5f * (a + b);
+    // Yeti left-side radial angles increase downward across 180 deg (+elev above, -elev below).
+    float elev = mid - 180.0f;
+    while (elev > 180.0f) elev -= 360.0f;
+    while (elev <= -180.0f) elev += 360.0f;
+    out_elev = elev;
+    out_half_span = 0.5f * std::fabs(b - a);
+  } else {
+    while (a >= 180.0f) a -= 360.0f;
+    while (a < -180.0f) a += 360.0f;
+    while (b >= 180.0f) b -= 360.0f;
+    while (b < -180.0f) b += 360.0f;
+    if (std::fabs(b - a) > 180.0f) {
+      if (a < b) {
+        a += 360.0f;
+      } else {
+        b += 360.0f;
+      }
+    }
+    const float mid = 0.5f * (a + b);
+    // Yeti right-side radial angles map negative angles upward (+elev) and positive angles down.
+    out_elev = -mid;
+    out_half_span = 0.5f * std::fabs(b - a);
+  }
+}
+
+void DedupeAndSortButtons(std::vector<MenuButtonEntry>& buttons) {
+  std::vector<MenuButtonEntry> unique;
+  unique.reserve(buttons.size());
+  for (const auto& candidate : buttons) {
+    bool merged = false;
+    for (auto& existing : unique) {
+      if (std::fabs(existing.elev_deg - candidate.elev_deg) <= 6.0f) {
+        const float max_span = std::max(existing.half_span_deg, candidate.half_span_deg);
+        if ((candidate.hovered && !existing.hovered) ||
+            (candidate.hovered == existing.hovered && !candidate.state5 && existing.state5)) {
+          existing = candidate;
+        }
+        existing.half_span_deg = max_span;
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) {
+      unique.push_back(candidate);
+    }
+  }
+  // Sort descending by elevation angle: front() is top button, back() is bottom button.
+  std::sort(unique.begin(), unique.end(),
+            [](const MenuButtonEntry& a, const MenuButtonEntry& b) {
+              return a.elev_deg > b.elev_deg;
+            });
+  buttons = std::move(unique);
+}
+
+ActiveMenuSnapshot QueryActiveButtons(BridgeState& st, std::chrono::steady_clock::time_point now) {
+  ActiveMenuSnapshot snap;
+  std::lock_guard<std::mutex> lock(st.menu_mutex);
+  for (auto& e : st.menu_buttons) {
+    if (!e.valid) {
+      continue;
+    }
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - e.seen).count() > 350) {
+      e.valid = false;
+      continue;
+    }
+    if (e.hovered) {
+      snap.any_hovered = true;
+    }
+    if (e.is_right) {
+      snap.right_buttons.push_back(e);
+    } else {
+      snap.left_buttons.push_back(e);
+    }
+  }
+  DedupeAndSortButtons(snap.left_buttons);
+  DedupeAndSortButtons(snap.right_buttons);
+  return snap;
+}
+
+bool IsOverlayOpen(BridgeState& st) {
+  std::function<bool()> query;
+  {
+    std::lock_guard<std::mutex> lock(st.ui_cb_mutex);
+    query = st.is_overlay_open_cb;
+  }
+  return query ? query() : false;
+}
+
+void StartTickerIfNeeded(BridgeState& st) {
+  std::thread old_thread;
+  {
+    std::lock_guard<std::mutex> lock(st.ticker_mutex);
+    if (st.ticker_running.load(std::memory_order_acquire)) {
+      return;
+    }
+    if (st.ticker_thread.joinable()) {
+      old_thread = std::move(st.ticker_thread);
+    }
+    st.ticker_running.store(true, std::memory_order_release);
+    st.ticker_thread = std::thread([&st]() {
+      while (st.ticker_running.load(std::memory_order_acquire)) {
+        {
+          std::unique_lock<std::mutex> wait_lock(st.ticker_mutex);
+          st.ticker_cv.wait_for(wait_lock, std::chrono::milliseconds(33), [&st]() {
+            return !st.ticker_running.load(std::memory_order_acquire);
+          });
+        }
+        if (!st.ticker_running.load(std::memory_order_acquire)) {
+          break;
+        }
+        const rex::u32 handle = st.frame_end_event_handle.load(std::memory_order_acquire);
+        if (handle == 0u) {
+          continue;
+        }
+        if (auto* rt = REX_RUNTIME(); rt && rt->IsRunning()) {
+          if (auto ev = rt->GetObjectTable().Get<rex::kernel::EventObject>(handle)) {
+            ev->Set();
+          }
+        }
+      }
+    });
+  }
+  if (old_thread.joinable()) {
+    old_thread.join();
+  }
+}
+
+#ifdef _WIN32
+template <typename Fn>
+Fn ResolveExport(HMODULE mod, const char* name) {
+  return reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(mod, name)));
+}
+
+void EnsureKinectDllLoaded(BridgeState& st) {
+  if (st.dll_loaded_attempted) {
+    return;
+  }
+  st.dll_loaded_attempted = true;
+  st.kinect_dll = LoadLibraryW(L"Kinect10.dll");
+  if (!st.kinect_dll) {
+    REXLOG_INFO("Kinect10.dll not found in system PATH; Virtual Kinect fallback ready");
+    return;
+  }
+
+  st.fn_get_sensor_count = ResolveExport<FnNuiGetSensorCount>(st.kinect_dll, "NuiGetSensorCount");
+  st.fn_initialize = ResolveExport<FnNuiInitialize>(st.kinect_dll, "NuiInitialize");
+  st.fn_shutdown = ResolveExport<FnNuiShutdown>(st.kinect_dll, "NuiShutdown");
+  st.fn_skeleton_enable =
+      ResolveExport<FnNuiSkeletonTrackingEnable>(st.kinect_dll, "NuiSkeletonTrackingEnable");
+  st.fn_set_tracked_skeletons = ResolveExport<FnNuiSkeletonSetTrackedSkeletons>(
+      st.kinect_dll, "NuiSkeletonSetTrackedSkeletons");
+  st.fn_skeleton_get_next_frame =
+      ResolveExport<FnNuiSkeletonGetNextFrame>(st.kinect_dll, "NuiSkeletonGetNextFrame");
+  st.fn_transform_smooth =
+      ResolveExport<FnNuiTransformSmooth>(st.kinect_dll, "NuiTransformSmooth");
+  st.fn_get_angle =
+      ResolveExport<FnNuiCameraElevationGetAngle>(st.kinect_dll, "NuiCameraElevationGetAngle");
+  st.fn_set_angle =
+      ResolveExport<FnNuiCameraElevationSetAngle>(st.kinect_dll, "NuiCameraElevationSetAngle");
+
+  if (!st.fn_get_sensor_count || !st.fn_initialize || !st.fn_shutdown ||
+      !st.fn_skeleton_enable || !st.fn_skeleton_get_next_frame) {
+    REXLOG_WARN("Kinect10.dll loaded but missing required Nui* exports; using Virtual fallback");
+    FreeLibrary(st.kinect_dll);
+    st.kinect_dll = nullptr;
+  }
+}
+
+bool TryActivateRealKinectLocked(BridgeState& st, rex::u32 guest_flags, bool enable_skeleton) {
+  EnsureKinectDllLoaded(st);
+  if (st.force_virtual_kinect.load(std::memory_order_relaxed) || !st.kinect_dll ||
+      !st.fn_get_sensor_count || !st.fn_initialize) {
+    return false;
+  }
+  int count = 0;
+  const HRESULT hr_count = st.fn_get_sensor_count(&count);
+  if (FAILED(hr_count) || count <= 0) {
+    return false;
+  }
+  const HRESULT hr_init = st.fn_initialize(kWinNuiUsesSkeleton);
+  if (FAILED(hr_init)) {
+    REXLOG_WARN("Kinect v1 NuiInitialize failed ({:#x}); falling back to Virtual Kinect",
+                static_cast<rex::u32>(hr_init));
+    return false;
+  }
+  if (enable_skeleton && st.skeleton_enabled && st.fn_skeleton_enable) {
+    const HRESULT hr_skel = st.fn_skeleton_enable(nullptr, static_cast<DWORD>(st.skeleton_flags));
+    if (FAILED(hr_skel)) {
+      REXLOG_WARN(
+          "Real NuiSkeletonTrackingEnable({:#x}) failed on hot-plug ({:#x}); keeping Virtual "
+          "fallback",
+          st.skeleton_flags, static_cast<rex::u32>(hr_skel));
+      if (st.fn_shutdown) {
+        st.fn_shutdown();
+      }
+      return false;
+    }
+    if (st.fn_set_tracked_skeletons && (st.tracked_ids[0] != 0u || st.tracked_ids[1] != 0u)) {
+      DWORD ids[2] = {st.tracked_ids[0], st.tracked_ids[1]};
+      const HRESULT hr_track = st.fn_set_tracked_skeletons(ids);
+      if (FAILED(hr_track)) {
+        REXLOG_WARN("Real NuiSkeletonSetTrackedSkeletons({:#x}, {:#x}) failed ({:#x})", ids[0],
+                    ids[1], static_cast<rex::u32>(hr_track));
+      }
+    }
+  }
+  st.mode = NuiMode::kRealKinectV1;
+  st.using_virtual.store(false, std::memory_order_release);
+  st.consecutive_real_errors = 0;
+  st.logged_real_tracked = false;
+  REXLOG_INFO("Kinect v1 sensor active (Kinect10.dll), sensorCount={}, guestFlags={:#x}{}",
+              count, guest_flags, enable_skeleton ? " [hot-plug]" : "");
+  return true;
+}
+
+HWND GetForegroundGameWindow() {
+  HWND fg = GetForegroundWindow();
+  if (!fg) {
+    return nullptr;
+  }
+  DWORD pid = 0;
+  GetWindowThreadProcessId(fg, &pid);
+  if (pid != GetCurrentProcessId()) {
+    return nullptr;
+  }
+  return fg;
+}
+#endif
+
+bool IsUserWaveKeyHeld() {
+#ifdef _WIN32
+  if (!GetForegroundGameWindow()) {
+    return false;
+  }
+  return (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0 ||
+         (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0 ||
+         (GetAsyncKeyState('W') & 0x8000) != 0;
+#else
+  return false;
+#endif
+}
+
+bool IsUserWavingInput(bool allow_left_click) {
+#ifdef _WIN32
+  if (!GetForegroundGameWindow()) {
+    return false;
+  }
+  if (IsUserWaveKeyHeld()) {
+    return true;
+  }
+  return allow_left_click && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+#else
+  (void)allow_left_click;
+  return false;
+#endif
+}
+
+inline void SetVec4(XboxNuiVector4& dst, float x, float y, float z, float w = 1.0f) {
+  dst.x = x;
+  dst.y = y;
+  dst.z = z;
+  dst.w = w;
+}
+
+void ExtendVirtualArm(XboxNuiSkeletonData& skel, bool is_right, float ux, float uy, float reach) {
+  const float sx = is_right ? 0.20f : -0.20f;
+  const float sy = 0.38f;
+  const float sz = 2.53f;
+  const float cy = 0.17f;  // Yeti radial menu vertical pivot in Kinect Y-up meters
+  const float wrist_r = std::clamp(reach, 0.56f, 0.72f);
+  const float hand_r = wrist_r + 0.09f;
+
+  // Keep the active arm on its own side of the torso so radial angles stay well-defined.
+  const float side_ux = is_right ? std::max(ux, 0.25f) : std::min(ux, -0.25f);
+  const float norm = std::hypot(side_ux, uy);
+  const float nx = (norm > 0.001f) ? (side_ux / norm) : (is_right ? 1.0f : -1.0f);
+  const float ny = (norm > 0.001f) ? (uy / norm) : 0.0f;
+
+  const float wx = nx * wrist_r;
+  const float wy = cy + ny * wrist_r;
+  // Compensate Yeti's ~22.6 deg sensor pitch (tan(22.6 deg) ~= 0.416) so pDist stays near 0 mm.
+  const float wz = sz + (wy - cy) * 0.416f;
+
+  const float hx = nx * hand_r;
+  const float hy = cy + ny * hand_r;
+  const float hz = sz + (hy - cy) * 0.416f;
+
+  const float ex = 0.5f * (sx + wx);
+  const float ey = 0.5f * (sy + wy);
+  const float ez = 0.5f * (sz + wz);
+
+  const int elbow = is_right ? 9 : 5;
+  const int wrist = is_right ? 10 : 6;
+  const int hand = is_right ? 11 : 7;
+
+  SetVec4(skel.SkeletonPositions[elbow], ex, ey, ez);
+  SetVec4(skel.SkeletonPositions[wrist], wx, wy, wz);
+  SetVec4(skel.SkeletonPositions[hand], hx, hy, hz);
+}
+
+void ConvertWinFrameToXbox(const WinNuiSkeletonFrame& src, XboxNuiSkeletonFrame& dst,
+                           rex::i64 fallback_ms, rex::u32 fallback_frame_num) {
+  dst = {};
+  dst.liTimeStamp = (src.liTimeStamp > 0) ? src.liTimeStamp : fallback_ms;
+  dst.dwFrameNumber = (src.dwFrameNumber != 0) ? src.dwFrameNumber : fallback_frame_num;
+  dst.dwFlags = src.dwFlags;
+  SetVec4(dst.vFloorClipPlane, src.vFloorClipPlane.x, src.vFloorClipPlane.y, src.vFloorClipPlane.z,
+          src.vFloorClipPlane.w);
+  SetVec4(dst.vNormalToGravity, src.vNormalToGravity.x, src.vNormalToGravity.y,
+          src.vNormalToGravity.z, src.vNormalToGravity.w);
+
+  for (int i = 0; i < 6; ++i) {
+    const WinNuiSkeletonData& s = src.SkeletonData[i];
+    XboxNuiSkeletonData& d = dst.SkeletonData[i];
+    d.eTrackingState = s.eTrackingState;
+    d.dwTrackingID = s.dwTrackingID;
+    if (s.eTrackingState != 0u) {
+      d.dwEnrollmentIndex = (s.dwEnrollmentIndex < 8u) ? s.dwEnrollmentIndex : 0u;
+      d.dwUserIndex = (s.dwUserIndex < 4u) ? s.dwUserIndex : 0u;
+    } else {
+      d.dwEnrollmentIndex = s.dwEnrollmentIndex;
+      d.dwUserIndex = s.dwUserIndex;
+    }
+    SetVec4(d.Position, s.Position.x, s.Position.y, s.Position.z, s.Position.w);
+    for (int j = 0; j < 20; ++j) {
+      SetVec4(d.SkeletonPositions[j], s.SkeletonPositions[j].x, s.SkeletonPositions[j].y,
+              s.SkeletonPositions[j].z, s.SkeletonPositions[j].w);
+      d.eSkeletonPositionTrackingState[j] = s.eSkeletonPositionTrackingState[j];
+    }
+    d.dwQualityFlags = s.dwQualityFlags;
+  }
+}
+
+void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, rex::i64 elapsed_ms,
+                                  std::chrono::steady_clock::time_point now) {
+  dst = {};
+  dst.liTimeStamp = elapsed_ms + 1000;
+  dst.dwFrameNumber = ++st.frame_number;
+  dst.dwFlags = 0;
+  SetVec4(dst.vFloorClipPlane, 0.0f, 1.0f, 0.0f, 1.05f);
+  SetVec4(dst.vNormalToGravity, 0.0f, 1.0f, 0.0f, 0.0f);
+
+  // Player 0 standing centered ~2.55 m in front of the sensor.
+  XboxNuiSkeletonData& skel = dst.SkeletonData[0];
+  skel.eTrackingState = 2u;  // NUI_SKELETON_TRACKED
+  skel.dwTrackingID = 1u;
+  skel.dwEnrollmentIndex = 0u;
+  skel.dwUserIndex = 0u;
+  SetVec4(skel.Position, 0.0f, 0.0f, 2.55f, 1.0f);
+
+  // Neutral upright pose (joint indices 0..19 match NUI_SKELETON_POSITION_INDEX).
+  SetVec4(skel.SkeletonPositions[0], 0.00f, -0.10f, 2.55f);   // HIP_CENTER
+  SetVec4(skel.SkeletonPositions[1], 0.00f, 0.08f, 2.55f);    // SPINE
+  SetVec4(skel.SkeletonPositions[2], 0.00f, 0.42f, 2.53f);    // SHOULDER_CENTER
+  SetVec4(skel.SkeletonPositions[3], 0.00f, 0.65f, 2.51f);    // HEAD
+
+  SetVec4(skel.SkeletonPositions[4], -0.20f, 0.38f, 2.53f);   // SHOULDER_LEFT
+  SetVec4(skel.SkeletonPositions[5], -0.28f, 0.12f, 2.50f);   // ELBOW_LEFT
+  SetVec4(skel.SkeletonPositions[6], -0.32f, -0.12f, 2.45f);  // WRIST_LEFT
+  SetVec4(skel.SkeletonPositions[7], -0.34f, -0.20f, 2.43f);  // HAND_LEFT
+
+  SetVec4(skel.SkeletonPositions[8], 0.20f, 0.38f, 2.53f);    // SHOULDER_RIGHT
+  SetVec4(skel.SkeletonPositions[9], 0.28f, 0.16f, 2.47f);    // ELBOW_RIGHT
+  SetVec4(skel.SkeletonPositions[10], 0.32f, -0.04f, 2.41f);  // WRIST_RIGHT
+  SetVec4(skel.SkeletonPositions[11], 0.34f, -0.12f, 2.39f);  // HAND_RIGHT
+
+  SetVec4(skel.SkeletonPositions[12], -0.11f, -0.15f, 2.55f);  // HIP_LEFT
+  SetVec4(skel.SkeletonPositions[13], -0.12f, -0.52f, 2.57f);  // KNEE_LEFT
+  SetVec4(skel.SkeletonPositions[14], -0.13f, -0.88f, 2.59f);  // ANKLE_LEFT
+  SetVec4(skel.SkeletonPositions[15], -0.14f, -0.96f, 2.51f);  // FOOT_LEFT
+
+  SetVec4(skel.SkeletonPositions[16], 0.11f, -0.15f, 2.55f);   // HIP_RIGHT
+  SetVec4(skel.SkeletonPositions[17], 0.12f, -0.52f, 2.57f);   // KNEE_RIGHT
+  SetVec4(skel.SkeletonPositions[18], 0.13f, -0.88f, 2.59f);   // ANKLE_RIGHT
+  SetVec4(skel.SkeletonPositions[19], 0.14f, -0.96f, 2.51f);   // FOOT_RIGHT
+
+  const ActiveMenuSnapshot menu = QueryActiveButtons(st, now);
+  const bool has_left = !menu.left_buttons.empty();
+  const bool has_right = !menu.right_buttons.empty();
+  const bool has_menu_buttons = has_left || has_right;
+
+  if (st.manual_wave_anim.exchange(false, std::memory_order_acq_rel)) {
+    st.manual_wave_end_ms.store(elapsed_ms + 1200, std::memory_order_relaxed);
+  }
+  const bool hud_wave_anim = (elapsed_ms <= st.manual_wave_end_ms.load(std::memory_order_relaxed));
+  const bool auto_skip_anim = st.auto_skip_intro.load(std::memory_order_relaxed) &&
+                              (elapsed_ms >= 15500 && elapsed_ms <= 20500);
+  const bool auto_start_anim = st.auto_start_title.load(std::memory_order_relaxed) &&
+                               (elapsed_ms >= 33500 && elapsed_ms <= 36500);
+  bool waving = hud_wave_anim || auto_skip_anim || auto_start_anim;
+  bool back_gesture = false;
+  bool user_back_pressed = false;
+  bool aim_mouse = false;
+  bool mouse_is_right = true;
+  bool confirm_glove_ready = false;
+  float cursor_nx = 0.5f;
+  float cursor_ny = 0.5f;
+  float mouse_ux = 0.0f;
+  float mouse_uy = 0.0f;
+  float mouse_reach = 0.66f;
+  float key_dx = 0.0f;
+  float key_dy = 0.0f;
+
+  const bool overlay_open = IsOverlayOpen(st);
+  const bool hud_captured = st.hud_pointer_captured.load(std::memory_order_relaxed);
+  bool k_left = false;
+  bool k_right = false;
+  bool k_up = false;
+  bool k_down = false;
+
+#ifdef _WIN32
+  HWND fg = GetForegroundGameWindow();
+  if (overlay_open) {
+    st.last_overlay_open_ms.store(elapsed_ms, std::memory_order_relaxed);
+    st.f2_was_down.store(true, std::memory_order_relaxed);
+    st.back_was_down.store(true, std::memory_order_relaxed);
+  } else if (fg) {
+    const bool post_overlay_cooldown =
+        (elapsed_ms - st.last_overlay_open_ms.load(std::memory_order_relaxed) < 500);
+
+    const bool f2_down = (GetAsyncKeyState(VK_F2) & 0x8000) != 0;
+    const bool f2_prev = st.f2_was_down.exchange(f2_down, std::memory_order_relaxed);
+    if (!post_overlay_cooldown && f2_down && !f2_prev) {
+      OpenSettingsMenu();
+    }
+
+    const bool back_down =
+        (!hud_captured && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
+        (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0 ||
+        (GetAsyncKeyState(VK_BACK) & 0x8000) != 0 ||
+        (GetAsyncKeyState('P') & 0x8000) != 0;
+    const bool back_prev = st.back_was_down.exchange(back_down, std::memory_order_relaxed);
+
+    if (!post_overlay_cooldown) {
+      back_gesture = back_down;
+      user_back_pressed = (back_down && !back_prev);
+
+      if (!hud_captured && st.mouse_cursor_control.load(std::memory_order_relaxed)) {
+        RECT rc{};
+        POINT pt{};
+        if (GetClientRect(fg, &rc) && GetCursorPos(&pt) && ScreenToClient(fg, &pt)) {
+          const int w = rc.right - rc.left;
+          const int h = rc.bottom - rc.top;
+          if (w > 0 && h > 0 && pt.x >= 0 && pt.x <= w && pt.y >= 0 && pt.y <= h) {
+            cursor_nx = static_cast<float>(pt.x) / static_cast<float>(w);
+            cursor_ny = static_cast<float>(pt.y) / static_cast<float>(h);
+
+            if (has_left && !has_right) {
+              mouse_is_right = false;
+              aim_mouse = true;
+            } else if (has_right && !has_left) {
+              mouse_is_right = true;
+              aim_mouse = true;
+            } else if (std::fabs(cursor_nx - 0.50f) >= 0.04f) {
+              mouse_is_right = (cursor_nx >= 0.50f);
+              aim_mouse = true;
+            }
+
+            if (aim_mouse) {
+              const auto& side_btns = mouse_is_right ? menu.right_buttons : menu.left_buttons;
+              const MenuButtonEntry* closest = nullptr;
+              float best_diff = 1e9f;
+              size_t narrow_count = 0;
+              for (const auto& candidate : side_btns) {
+                if (candidate.half_span_deg <= 16.0f) {
+                  ++narrow_count;
+                }
+              }
+              // Wide radial lists (e.g. 0.0±47.0 3-bar mode select) sit visually higher on screen
+              // than discrete main-menu stars; anchor center_ny so visual hover matches 1:1.
+              const float center_ny =
+                  (narrow_count == 0u && !side_btns.empty()) ? 0.28f : 0.40f;
+              const float raw_elev =
+                  std::clamp((center_ny - cursor_ny) * 115.0f, -55.0f, 55.0f);
+              float target_elev = raw_elev;
+              float target_reach = 0.66f;
+
+              if (!side_btns.empty()) {
+                for (const auto& candidate : side_btns) {
+                  if (candidate.half_span_deg > 16.0f) {
+                    continue;
+                  }
+                  const float diff = std::fabs(candidate.elev_deg - raw_elev);
+                  if (diff < best_diff) {
+                    best_diff = diff;
+                    closest = &candidate;
+                  }
+                }
+
+                if (closest != nullptr) {
+                  const float snap_tol =
+                      (narrow_count == 1u) ? 16.0f : std::min(closest->half_span_deg + 3.0f, 10.0f);
+                  if (best_diff <= snap_tol) {
+                    target_elev = closest->elev_deg;
+                    target_reach = closest->reach_m;
+                  }
+                }
+              }
+
+              if (st.log_menu_buttons.load(std::memory_order_relaxed) && has_menu_buttons) {
+                const rex::i64 last_log = st.last_menu_log_ms.load(std::memory_order_relaxed);
+                if (elapsed_ms - last_log >= 500) {
+                  st.last_menu_log_ms.store(elapsed_ms, std::memory_order_relaxed);
+                  std::string desc;
+                  for (size_t idx = 0; idx < side_btns.size(); ++idx) {
+                    char buf[64];
+                    std::snprintf(buf, sizeof(buf), "%s(%.1f±%.1f,h=%d,s5=%d)",
+                                  idx == 0 ? "" : ",", side_btns[idx].elev_deg,
+                                  side_btns[idx].half_span_deg, side_btns[idx].hovered ? 1 : 0,
+                                  side_btns[idx].state5 ? 1 : 0);
+                    desc += buf;
+                  }
+                  REXLOG_INFO(
+                      "DiagMenuBtn side={} cursor=({:.2f},{:.2f}) raw={:.1f} target={:.1f} "
+                      "n={} [{}]",
+                      mouse_is_right ? "R" : "L", cursor_nx, cursor_ny, raw_elev, target_elev,
+                      side_btns.size(), desc);
+                }
+              }
+
+              const float rad = target_elev * (3.14159265f / 180.0f);
+              mouse_ux = (mouse_is_right ? 1.0f : -1.0f) * std::cos(rad);
+              mouse_uy = std::sin(rad);
+              mouse_reach = target_reach;
+            }
+          }
+        }
+      }
+
+      if (IsUserWavingInput(/*allow_left_click=*/!hud_captured && !has_menu_buttons &&
+                            !aim_mouse)) {
+        waving = true;
+      }
+
+      k_left =
+          (GetAsyncKeyState(VK_LEFT) & 0x8000) != 0 || (GetAsyncKeyState('A') & 0x8000) != 0;
+      k_right =
+          (GetAsyncKeyState(VK_RIGHT) & 0x8000) != 0 || (GetAsyncKeyState('D') & 0x8000) != 0;
+      k_up = (GetAsyncKeyState(VK_UP) & 0x8000) != 0;
+      k_down = (GetAsyncKeyState(VK_DOWN) & 0x8000) != 0;
+
+      // Quick test dance poses (keys 1-4, Q, E)
+      if ((GetAsyncKeyState('1') & 0x8000) != 0) {
+        // Arms raised V-pose
+        SetVec4(skel.SkeletonPositions[5], -0.34f, 0.54f, 2.39f);
+        SetVec4(skel.SkeletonPositions[6], -0.44f, 0.72f, 2.29f);
+        SetVec4(skel.SkeletonPositions[7], -0.48f, 0.82f, 2.25f);
+        SetVec4(skel.SkeletonPositions[9], 0.34f, 0.54f, 2.39f);
+        SetVec4(skel.SkeletonPositions[10], 0.44f, 0.72f, 2.29f);
+        SetVec4(skel.SkeletonPositions[11], 0.48f, 0.82f, 2.25f);
+      } else if ((GetAsyncKeyState('2') & 0x8000) != 0) {
+        // Fedora lean / right hand to head, left arm out
+        SetVec4(skel.SkeletonPositions[1], -0.05f, 0.08f, 2.55f);
+        SetVec4(skel.SkeletonPositions[2], -0.08f, 0.41f, 2.53f);
+        SetVec4(skel.SkeletonPositions[3], -0.08f, 0.64f, 2.50f);
+        SetVec4(skel.SkeletonPositions[9], 0.24f, 0.56f, 2.37f);
+        SetVec4(skel.SkeletonPositions[10], 0.08f, 0.68f, 2.40f);
+        SetVec4(skel.SkeletonPositions[11], 0.02f, 0.70f, 2.43f);
+        SetVec4(skel.SkeletonPositions[5], -0.40f, 0.32f, 2.47f);
+        SetVec4(skel.SkeletonPositions[6], -0.56f, 0.24f, 2.41f);
+        SetVec4(skel.SkeletonPositions[7], -0.64f, 0.20f, 2.37f);
+      } else if ((GetAsyncKeyState('3') & 0x8000) != 0) {
+        // Point skyward right, left hand on hip
+        SetVec4(skel.SkeletonPositions[9], 0.30f, 0.58f, 2.40f);
+        SetVec4(skel.SkeletonPositions[10], 0.42f, 0.84f, 2.31f);
+        SetVec4(skel.SkeletonPositions[11], 0.46f, 0.94f, 2.27f);
+        SetVec4(skel.SkeletonPositions[5], -0.32f, 0.14f, 2.51f);
+        SetVec4(skel.SkeletonPositions[6], -0.18f, -0.06f, 2.49f);
+        SetVec4(skel.SkeletonPositions[7], -0.14f, -0.10f, 2.51f);
+      } else if ((GetAsyncKeyState('4') & 0x8000) != 0) {
+        // Wide power stance + knee bend
+        SetVec4(skel.SkeletonPositions[0], 0.00f, -0.18f, 2.55f);
+        SetVec4(skel.SkeletonPositions[13], -0.22f, -0.56f, 2.51f);
+        SetVec4(skel.SkeletonPositions[14], -0.28f, -0.90f, 2.59f);
+        SetVec4(skel.SkeletonPositions[15], -0.30f, -0.98f, 2.51f);
+        SetVec4(skel.SkeletonPositions[17], 0.22f, -0.56f, 2.51f);
+        SetVec4(skel.SkeletonPositions[18], 0.28f, -0.90f, 2.59f);
+        SetVec4(skel.SkeletonPositions[19], 0.30f, -0.98f, 2.51f);
+      } else if ((GetAsyncKeyState('Q') & 0x8000) != 0) {
+        // Left hip/arm groove
+        SetVec4(skel.SkeletonPositions[0], -0.12f, -0.10f, 2.55f);
+        SetVec4(skel.SkeletonPositions[5], -0.36f, 0.46f, 2.37f);
+        SetVec4(skel.SkeletonPositions[6], -0.44f, 0.56f, 2.27f);
+        SetVec4(skel.SkeletonPositions[7], -0.48f, 0.62f, 2.23f);
+      } else if ((GetAsyncKeyState('E') & 0x8000) != 0) {
+        // Right hip/arm groove
+        SetVec4(skel.SkeletonPositions[0], 0.12f, -0.10f, 2.55f);
+        SetVec4(skel.SkeletonPositions[9], 0.36f, 0.46f, 2.37f);
+        SetVec4(skel.SkeletonPositions[10], 0.44f, 0.56f, 2.27f);
+        SetVec4(skel.SkeletonPositions[11], 0.48f, 0.62f, 2.23f);
+      }
+    }
+  } else {
+    st.f2_was_down.store(false, std::memory_order_relaxed);
+    st.back_was_down.store(false, std::memory_order_relaxed);
+  }
+#endif
+
+  if (k_left || k_right || k_up || k_down) {
+    key_dx = (k_right ? 1.0f : 0.0f) - (k_left ? 1.0f : 0.0f);
+    if (k_left || k_right) {
+      if (k_up && !k_down) {
+        key_dy = 0.44f;
+      } else if (k_down && !k_up) {
+        key_dy = -0.44f;
+      } else {
+        key_dy = 0.0f;
+      }
+    } else {
+      key_dx = (has_left && !has_right) ? -1.0f : 1.0f;
+      key_dy = k_up ? 0.44f : -0.44f;
+    }
+  }
+
+  const bool auto_guide_anim =
+      st.auto_start_title.load(std::memory_order_relaxed) &&
+      (elapsed_ms >= 43500 && elapsed_ms <= 45000);
+  if (auto_guide_anim) {
+    back_gesture = true;
+  }
+  const bool auto_guide_trigger =
+      st.auto_start_title.load(std::memory_order_relaxed) && elapsed_ms >= 44000 &&
+      !st.auto_guide_fired.exchange(true, std::memory_order_acq_rel);
+  if (user_back_pressed || auto_guide_trigger) {
+    const rex::i64 last_guide = st.last_guide_trigger_ms.load(std::memory_order_relaxed);
+    if (auto_guide_trigger || (elapsed_ms - last_guide >= 1500)) {
+      st.last_guide_trigger_ms.store(elapsed_ms, std::memory_order_relaxed);
+      if (auto* rt = REX_RUNTIME()) {
+        rt->GetNotificationBroadcaster().BroadcastNotification(0x0006001Au, 0u);
+        REXLOG_INFO(
+            "Virtual Kinect: triggered Guide/Pause gesture (XN_SYS_NUIPAUSE 0x0006001a)");
+      }
+    }
+  }
+
+  if (back_gesture) {
+    // Xbox 360 Kinect standard Back/Pause gesture: left arm extended 45 deg down-left.
+    SetVec4(skel.SkeletonPositions[5], -0.42f, 0.22f, 2.49f);
+    SetVec4(skel.SkeletonPositions[6], -0.60f, 0.08f, 2.45f);
+    SetVec4(skel.SkeletonPositions[7], -0.68f, 0.02f, 2.43f);
+  }
+
+  const float key_mag = std::hypot(key_dx, key_dy);
+  if (waving) {
+    const float phase = static_cast<float>(elapsed_ms) * 0.0138f;  // ~2.2 Hz wave
+    const float swing = std::sin(phase);
+    SetVec4(skel.SkeletonPositions[9], 0.26f + 0.14f * swing, 0.38f, 2.31f);   // ELBOW_RIGHT
+    SetVec4(skel.SkeletonPositions[10], 0.22f + 0.35f * swing, 0.48f, 2.15f);  // WRIST_RIGHT
+    SetVec4(skel.SkeletonPositions[11], 0.20f + 0.45f * swing, 0.52f, 2.07f);  // HAND_RIGHT
+  } else if (key_mag > 0.01f) {
+    const float ux = key_dx / key_mag;
+    const float uy = key_dy / key_mag;
+    ExtendVirtualArm(skel, key_dx >= 0.0f, ux, uy, 0.66f);
+  } else if (aim_mouse) {
+    ExtendVirtualArm(skel, mouse_is_right, mouse_ux, mouse_uy, mouse_reach);
+  } else if (!back_gesture && st.auto_start_title.load(std::memory_order_relaxed)) {
+    if (elapsed_ms >= 46500 && elapsed_ms <= 63000) {
+      if (elapsed_ms < 49500) {
+        ExtendVirtualArm(skel, /*is_right=*/false, -0.927f, 0.375f, 0.66f);
+      } else if (elapsed_ms < 53500) {
+        ExtendVirtualArm(skel, /*is_right=*/false, -0.997f, 0.080f, 0.66f);
+      } else if (elapsed_ms >= 54500 && elapsed_ms < 58000) {
+        ExtendVirtualArm(skel, /*is_right=*/true, 0.914f, 0.407f, 0.66f);
+      } else if (elapsed_ms >= 58000) {
+        ExtendVirtualArm(skel, /*is_right=*/true, 0.997f, 0.080f, 0.66f);
+      }
+    } else if (elapsed_ms >= 76000 && elapsed_ms <= 83500) {
+      if (elapsed_ms < 79500) {
+        ExtendVirtualArm(skel, /*is_right=*/true, 0.914f, 0.407f, 0.66f);
+      } else {
+        ExtendVirtualArm(skel, /*is_right=*/true, 0.997f, 0.080f, 0.66f);
+      }
+    }
+    if (elapsed_ms >= 90000 &&
+        !st.auto_settings_fired.exchange(true, std::memory_order_acq_rel)) {
+      OpenSettingsMenu();
+    }
+  }
+
+  for (int j = 0; j < 20; ++j) {
+    skel.eSkeletonPositionTrackingState[j] = 2u;  // NUI_SKELETON_POSITION_TRACKED
+  }
+  skel.dwQualityFlags = 0u;
+
+  VirtualHudState hud{};
+  hud.active_virtual = !overlay_open;
+  hud.has_menu_buttons = has_menu_buttons;
+  hud.aiming = aim_mouse || (key_mag > 0.01f);
+  hud.hovered = menu.any_hovered;
+  hud.is_right_arm = (key_mag > 0.01f) ? (key_dx >= 0.0f) : mouse_is_right;
+  hud.confirm_glove_ready = confirm_glove_ready;
+  hud.cursor_nx = cursor_nx;
+  hud.cursor_ny = cursor_ny;
+  hud.active_left_count = static_cast<int>(menu.left_buttons.size());
+  hud.active_right_count = static_cast<int>(menu.right_buttons.size());
+  {
+    std::lock_guard<std::mutex> hud_lock(st.hud_mutex);
+    st.hud_state = hud;
+  }
+}
+
+}  // namespace
+
+rex::u32 Initialize(rex::u32 flags) {
+  auto& st = State();
+  std::lock_guard<std::mutex> lock(st.mutex);
+
+  st.init_time = std::chrono::steady_clock::now();
+  st.last_virtual_frame = st.init_time - std::chrono::milliseconds(50);
+  st.frame_number = 0;
+  st.skeleton_flags = 0x2u;
+  st.tracked_ids = {0u, 0u};
+  st.last_hotplug_check_ms = 0;
+  st.consecutive_real_errors = 0;
+  st.logged_real_tracked = false;
+  st.auto_skip_fired.store(false, std::memory_order_relaxed);
+  st.auto_start_fired.store(false, std::memory_order_relaxed);
+  st.auto_guide_fired.store(false, std::memory_order_relaxed);
+  st.auto_settings_fired.store(false, std::memory_order_relaxed);
+  st.f2_was_down.store(false, std::memory_order_relaxed);
+  st.back_was_down.store(false, std::memory_order_relaxed);
+  st.hud_pointer_captured.store(false, std::memory_order_relaxed);
+  st.manual_wave_consume.store(false, std::memory_order_relaxed);
+  st.manual_wave_anim.store(false, std::memory_order_relaxed);
+  st.manual_wave_end_ms.store(-5000, std::memory_order_relaxed);
+  st.last_wave_trigger_ms.store(-5000, std::memory_order_relaxed);
+  st.last_guide_trigger_ms.store(-5000, std::memory_order_relaxed);
+  st.last_overlay_open_ms.store(-5000, std::memory_order_relaxed);
+  st.init_epoch_ms.store(
+      std::chrono::duration_cast<std::chrono::milliseconds>(st.init_time.time_since_epoch())
+          .count(),
+      std::memory_order_release);
+
+  {
+    std::lock_guard<std::mutex> menu_lock(st.menu_mutex);
+    st.menu_buttons = {};
+  }
+  st.last_menu_log_ms.store(-5000, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> hud_lock(st.hud_mutex);
+    st.hud_state = {};
+  }
+
+#ifdef _WIN32
+  if (TryActivateRealKinectLocked(st, flags, /*enable_skeleton=*/false)) {
+    return 0u;
+  }
+#endif
+
+  st.mode = NuiMode::kVirtualFallback;
+  st.using_virtual.store(true, std::memory_order_release);
+  REXLOG_INFO("No physical Kinect v1 detected; running Virtual Kinect fallback (guestFlags={:#x})",
+              flags);
+  return 0u;
+}
+
+void StopTicker() {
+  auto& st = State();
+  st.frame_end_event_handle.store(0u, std::memory_order_release);
+  std::thread thread_to_join;
+  {
+    std::lock_guard<std::mutex> lock(st.ticker_mutex);
+    st.ticker_running.store(false, std::memory_order_release);
+    thread_to_join = std::move(st.ticker_thread);
+  }
+  st.ticker_cv.notify_all();
+  if (thread_to_join.joinable()) {
+    thread_to_join.join();
+  }
+}
+
+void Shutdown() {
+  StopTicker();
+  auto& st = State();
+  {
+    std::lock_guard<std::mutex> ui_lock(st.ui_cb_mutex);
+    st.open_settings_cb = {};
+    st.is_overlay_open_cb = {};
+  }
+  std::lock_guard<std::mutex> lock(st.mutex);
+
+#ifdef _WIN32
+  if (st.mode == NuiMode::kRealKinectV1 && st.fn_shutdown) {
+    st.fn_shutdown();
+  }
+#endif
+  st.skeleton_enabled = false;
+  st.mode = NuiMode::kUninitialized;
+  st.using_virtual.store(true, std::memory_order_release);
+  st.hud_pointer_captured.store(false, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> hud_lock(st.hud_mutex);
+    st.hud_state = {};
+  }
+  REXLOG_INFO("Kinect NUI bridge shut down");
+}
+
+rex::u32 SetFrameEndEvent(rex::u32 event_handle, [[maybe_unused]] rex::u32 flags) {
+  auto& st = State();
+  bool valid = false;
+  if (event_handle != 0u) {
+    if (auto* rt = REX_RUNTIME()) {
+      if (auto ev = rt->GetObjectTable().Get<rex::kernel::EventObject>(event_handle)) {
+        valid = true;
+        ev->Set();
+      }
+    }
+  }
+  st.frame_end_event_handle.store(event_handle, std::memory_order_release);
+  if (event_handle != 0u) {
+    StartTickerIfNeeded(st);
+  } else {
+    StopTicker();
+  }
+
+  static std::atomic_flag logged;
+  if (!logged.test_and_set()) {
+    REXLOG_INFO("NuiSetFrameEndEvent registered (handle={:#x}, valid={})", event_handle, valid);
+  }
+  return 0u;
+}
+
+rex::u32 OpenImageStream(rex::u32 image_type, rex::u32 resolution, rex::u32 flags,
+                         rex::u32 frame_limit, rex::be_u32* out_handle) {
+  static std::atomic<rex::u32> next_stream_id{0x4B494E01u};
+  if (out_handle) {
+    rex::u32 handle = 0x4B494E00u;
+    if (image_type == 1u) {
+      handle = 0x4B494E01u;
+    } else if (image_type == 4u) {
+      handle = 0x4B494E02u;
+    } else {
+      handle = next_stream_id.fetch_add(1u);
+    }
+    *out_handle = handle;
+  }
+  REXLOG_INFO("NuiImageStreamOpen(type={}, res={}, flags={:#x}, limit={})", image_type, resolution,
+              flags, frame_limit);
+  return 0u;
+}
+
+rex::u32 EnableSkeletonTracking(rex::u32 flags) {
+  auto& st = State();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  st.skeleton_flags = flags;
+
+#ifdef _WIN32
+  if (st.mode == NuiMode::kRealKinectV1 && st.fn_skeleton_enable) {
+    const HRESULT hr = st.fn_skeleton_enable(nullptr, static_cast<DWORD>(flags));
+    if (FAILED(hr)) {
+      REXLOG_WARN("Real NuiSkeletonTrackingEnable({:#x}) failed ({:#x}); keeping Virtual fallback",
+                  flags, static_cast<rex::u32>(hr));
+      st.mode = NuiMode::kVirtualFallback;
+      st.using_virtual.store(true, std::memory_order_release);
+    }
+  }
+#endif
+  st.skeleton_enabled = true;
+  REXLOG_INFO("NuiSkeletonTrackingEnable(flags={:#x}) ready", flags);
+  return 0u;
+}
+
+rex::u32 SetTrackedSkeletons(const rex::be_u32* tracking_ids) {
+  auto& st = State();
+  std::lock_guard<std::mutex> lock(st.mutex);
+
+  rex::u32 id0 = 0u;
+  rex::u32 id1 = 0u;
+  if (tracking_ids != nullptr) {
+    id0 = tracking_ids[0];
+    id1 = tracking_ids[1];
+  }
+  st.tracked_ids = {id0, id1};
+
+#ifdef _WIN32
+  if (st.mode == NuiMode::kRealKinectV1 && st.fn_set_tracked_skeletons) {
+    DWORD ids[2] = {id0, id1};
+    const HRESULT hr = st.fn_set_tracked_skeletons(ids);
+    if (FAILED(hr)) {
+      REXLOG_WARN("NuiSkeletonSetTrackedSkeletons({:#x}, {:#x}) failed ({:#x})", id0, id1,
+                  static_cast<rex::u32>(hr));
+    } else if (id0 != 0u || id1 != 0u) {
+      static std::atomic_flag logged_nonzero;
+      if (!logged_nonzero.test_and_set()) {
+        REXLOG_INFO("NuiSkeletonSetTrackedSkeletons({:#x}, {:#x}) forwarded to Kinect10.dll", id0,
+                    id1);
+      }
+    }
+  }
+#endif
+  return 0u;
+}
+
+rex::u32 GetNextSkeletonFrame([[maybe_unused]] rex::u32 wait_ms, XboxNuiSkeletonFrame* out_frame) {
+  if (!out_frame) {
+    return 0x80070057u;  // E_INVALIDARG
+  }
+
+  auto& st = State();
+  std::lock_guard<std::mutex> lock(st.mutex);
+
+  if (st.mode == NuiMode::kUninitialized) {
+    return kNuiErrFrameNoData;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(now - st.init_time).count();
+
+#ifdef _WIN32
+  if (st.mode == NuiMode::kVirtualFallback &&
+      !st.force_virtual_kinect.load(std::memory_order_relaxed) &&
+      elapsed_ms - st.last_hotplug_check_ms >= 2000) {
+    st.last_hotplug_check_ms = elapsed_ms;
+    TryActivateRealKinectLocked(st, 0u, /*enable_skeleton=*/true);
+  }
+#endif
+
+  const bool use_virtual = st.force_virtual_kinect.load(std::memory_order_relaxed) ||
+                           st.mode != NuiMode::kRealKinectV1;
+
+#ifdef _WIN32
+  if (!use_virtual && st.fn_skeleton_get_next_frame) {
+    WinNuiSkeletonFrame win_frame{};
+    const HRESULT hr = st.fn_skeleton_get_next_frame(0, &win_frame);
+    if (FAILED(hr)) {
+      if (hr == static_cast<HRESULT>(kNuiErrFrameNoData)) {
+        return kNuiErrFrameNoData;
+      }
+      const rex::u32 hru = static_cast<rex::u32>(hr);
+      const bool device_lost =
+          (hru == 0x83010005u || hru == 0x83010006u || hru == 0x83010007u) ||
+          (++st.consecutive_real_errors >= 60);
+      if (!device_lost) {
+        return kNuiErrFrameNoData;
+      }
+      REXLOG_WARN("Real Kinect v1 stream lost ({:#x}); switching to Virtual Kinect fallback", hru);
+      if (st.fn_shutdown) {
+        st.fn_shutdown();
+      }
+      st.mode = NuiMode::kVirtualFallback;
+      st.using_virtual.store(true, std::memory_order_release);
+      st.consecutive_real_errors = 0;
+      st.logged_real_tracked = false;
+      {
+        std::lock_guard<std::mutex> hud_lock(st.hud_mutex);
+        st.hud_state = {};
+      }
+    } else {
+      st.consecutive_real_errors = 0;
+      if (st.fn_transform_smooth) {
+        (void)st.fn_transform_smooth(&win_frame, nullptr);
+      }
+      int detected = 0;
+      int tracked = 0;
+      for (int i = 0; i < 6; ++i) {
+        const rex::u32 ts = win_frame.SkeletonData[i].eTrackingState;
+        if (ts >= 1u) {
+          ++detected;
+        }
+        if (ts == 2u) {
+          ++tracked;
+        }
+      }
+      if (tracked > 0 && !st.logged_real_tracked) {
+        st.logged_real_tracked = true;
+        REXLOG_INFO("Real Kinect v1 tracking player skeleton(s): tracked={}, detected={}", tracked,
+                    detected);
+      }
+      ConvertWinFrameToXbox(win_frame, *out_frame, elapsed_ms, ++st.frame_number);
+      {
+        std::lock_guard<std::mutex> hud_lock(st.hud_mutex);
+        st.hud_state = {};
+        st.hud_state.active_virtual = false;
+        st.hud_state.real_kinect_connected = true;
+        st.hud_state.real_detected_count = detected;
+        st.hud_state.real_tracked_count = tracked;
+      }
+      static std::atomic_flag delivered_real;
+      if (!delivered_real.test_and_set()) {
+        REXLOG_INFO("First NuiSkeletonGetNextFrame delivered to guest (mode=RealKinectV1)");
+      }
+      return 0u;
+    }
+  }
+#endif
+
+  if (now - st.last_virtual_frame < std::chrono::milliseconds(25)) {
+    return kNuiErrFrameNoData;
+  }
+  st.last_virtual_frame = now;
+  *out_frame = {};
+  PopulateVirtualSkeletonFrame(st, *out_frame, elapsed_ms, now);
+  static std::atomic_flag delivered_virtual;
+  if (!delivered_virtual.test_and_set()) {
+    REXLOG_INFO("First NuiSkeletonGetNextFrame delivered to guest (mode=VirtualFallback)");
+  }
+  return 0u;
+}
+
+rex::u32 GetColorPixelCoordinatesFromDepthPixel(rex::u32 color_resolution,
+                                                const rex::be_u32* view_area,
+                                                rex::i32 depth_x, rex::i32 depth_y,
+                                                [[maybe_unused]] rex::u32 depth_value,
+                                                rex::be_i32* out_color_x,
+                                                rex::be_i32* out_color_y) {
+  if (!out_color_x || !out_color_y || color_resolution != 2u) {
+    return 0x80070057u;  // E_INVALIDARG
+  }
+  if (view_area) {
+    const rex::u32 zoom = *view_area;
+    if (zoom != 0u && zoom != 1u) {
+      return 0x80070057u;
+    }
+  }
+  *out_color_x = std::clamp(depth_x * 2, 0, 639);
+  *out_color_y = std::clamp(depth_y * 2, 0, 479);
+  return 0u;
+}
+
+rex::u32 GetElevationAngle(rex::be_i32* out_angle, rex::be_u32* out_flags) {
+  rex::i32 angle = 0;
+
+#ifdef _WIN32
+  auto& st = State();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  if (!st.force_virtual_kinect.load(std::memory_order_relaxed) &&
+      st.mode == NuiMode::kRealKinectV1 && st.fn_get_angle) {
+    LONG win_angle = 0;
+    if (SUCCEEDED(st.fn_get_angle(&win_angle))) {
+      angle = static_cast<rex::i32>(win_angle);
+    }
+  }
+#endif
+
+  if (out_angle) {
+    *out_angle = angle;
+  }
+  if (out_flags) {
+    *out_flags = 0u;
+  }
+  return 0u;
+}
+
+bool IsReady() {
+  return true;
+}
+
+bool IsUsingVirtualKinect() {
+  auto& st = State();
+  return st.force_virtual_kinect.load(std::memory_order_relaxed) ||
+         st.using_virtual.load(std::memory_order_acquire);
+}
+
+bool ConsumeVirtualWaveTrigger() {
+  auto& st = State();
+  if (!IsUsingVirtualKinect() || IsOverlayOpen(st)) {
+    return false;
+  }
+  const rex::i64 init_ms = st.init_epoch_ms.load(std::memory_order_acquire);
+  if (init_ms <= 0) {
+    return false;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  const rex::i64 now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+  const rex::i64 elapsed_ms = now_ms - init_ms;
+  if (st.manual_wave_consume.exchange(false, std::memory_order_acq_rel)) {
+    st.last_wave_trigger_ms.store(elapsed_ms, std::memory_order_relaxed);
+    return true;
+  }
+  if (elapsed_ms - st.last_overlay_open_ms.load(std::memory_order_relaxed) < 500) {
+    return false;
+  }
+  const rex::i64 last_ms = st.last_wave_trigger_ms.load(std::memory_order_relaxed);
+  if (elapsed_ms - last_ms < 2500) {
+    return false;
+  }
+
+  const ActiveMenuSnapshot menu = QueryActiveButtons(st, now);
+  const bool has_menu_buttons = !menu.left_buttons.empty() || !menu.right_buttons.empty();
+  const bool hud_captured = st.hud_pointer_captured.load(std::memory_order_relaxed);
+  if (IsUserWavingInput(/*allow_left_click=*/!hud_captured && !has_menu_buttons)) {
+    st.last_wave_trigger_ms.store(elapsed_ms, std::memory_order_relaxed);
+    return true;
+  }
+  if (st.auto_skip_intro.load(std::memory_order_relaxed) && elapsed_ms >= 15500 &&
+      !st.auto_skip_fired.exchange(true, std::memory_order_acq_rel)) {
+    st.last_wave_trigger_ms.store(elapsed_ms, std::memory_order_relaxed);
+    return true;
+  }
+  if (st.auto_start_title.load(std::memory_order_relaxed) && elapsed_ms >= 34000 &&
+      !st.auto_start_fired.exchange(true, std::memory_order_acq_rel)) {
+    st.last_wave_trigger_ms.store(elapsed_ms, std::memory_order_relaxed);
+    return true;
+  }
+  return false;
+}
+
+void SetForceVirtualKinect(bool enabled) {
+  State().force_virtual_kinect.store(enabled, std::memory_order_relaxed);
+}
+
+void SetAutoSkipIntro(bool enabled) {
+  State().auto_skip_intro.store(enabled, std::memory_order_relaxed);
+}
+
+void SetAutoStartTitle(bool enabled) {
+  State().auto_start_title.store(enabled, std::memory_order_relaxed);
+}
+
+void SetMouseCursorControl(bool enabled) {
+  State().mouse_cursor_control.store(enabled, std::memory_order_relaxed);
+}
+
+void SetLogMenuButtons(bool enabled) {
+  State().log_menu_buttons.store(enabled, std::memory_order_relaxed);
+}
+
+bool GetLogMenuButtons() {
+  return State().log_menu_buttons.load(std::memory_order_relaxed);
+}
+
+void SetOpenSettingsCallback(std::function<void()> callback) {
+  auto& st = State();
+  std::lock_guard<std::mutex> lock(st.ui_cb_mutex);
+  st.open_settings_cb = std::move(callback);
+}
+
+void SetOverlayOpenQuery(std::function<bool()> query) {
+  auto& st = State();
+  std::lock_guard<std::mutex> lock(st.ui_cb_mutex);
+  st.is_overlay_open_cb = std::move(query);
+}
+
+void OpenSettingsMenu() {
+  auto& st = State();
+  std::function<void()> cb;
+  {
+    std::lock_guard<std::mutex> lock(st.ui_cb_mutex);
+    cb = st.open_settings_cb;
+  }
+  if (cb) {
+    cb();
+  }
+}
+
+void SetHudPointerCaptured(bool captured) {
+  State().hud_pointer_captured.store(captured, std::memory_order_relaxed);
+}
+
+void TriggerVirtualWaveNow() {
+  auto& st = State();
+  st.manual_wave_consume.store(true, std::memory_order_release);
+  st.manual_wave_anim.store(true, std::memory_order_release);
+  REXLOG_INFO("HUD button: triggered Virtual Wave gesture");
+}
+
+void TriggerGuidePauseNow() {
+  auto& st = State();
+  const rex::i64 init_ms = st.init_epoch_ms.load(std::memory_order_acquire);
+  const rex::i64 now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  const rex::i64 elapsed_ms = (init_ms > 0) ? (now_ms - init_ms) : now_ms;
+  const rex::i64 last_guide = st.last_guide_trigger_ms.load(std::memory_order_relaxed);
+  if (elapsed_ms - last_guide < 400) {
+    return;
+  }
+  st.last_guide_trigger_ms.store(elapsed_ms, std::memory_order_relaxed);
+  if (auto* rt = REX_RUNTIME()) {
+    rt->GetNotificationBroadcaster().BroadcastNotification(0x0006001Au, 0u);
+    REXLOG_INFO("HUD button: triggered Guide/Pause gesture (XN_SYS_NUIPAUSE 0x0006001a)");
+  }
+}
+
+void ReportMenuButtonSample(rex::u32 btn_addr, bool is_right, float start_ang, float end_ang,
+                            float min_r, float max_r, bool state5, bool hovered) {
+  auto& st = State();
+  float elev_deg = 0.0f;
+  float half_span_deg = 0.0f;
+  YetiRangeToElevDeg(is_right, start_ang, end_ang, elev_deg, half_span_deg);
+  if (half_span_deg < 0.5f || half_span_deg > 85.0f) {
+    return;
+  }
+  const float reach_m = std::clamp(0.5f * (min_r + max_r) * 0.001f, 0.58f, 0.70f);
+  const auto now = std::chrono::steady_clock::now();
+
+  std::lock_guard<std::mutex> lock(st.menu_mutex);
+  MenuButtonEntry* target = nullptr;
+  MenuButtonEntry* oldest = nullptr;
+  for (auto& e : st.menu_buttons) {
+    if (e.valid && e.btn == btn_addr) {
+      target = &e;
+      break;
+    }
+    if (!e.valid && !target) {
+      target = &e;
+    }
+    if (!oldest || e.seen < oldest->seen) {
+      oldest = &e;
+    }
+  }
+  if (!target) {
+    target = oldest;
+  }
+  if (target) {
+    target->btn = btn_addr;
+    target->is_right = is_right;
+    target->elev_deg = elev_deg;
+    target->half_span_deg = half_span_deg;
+    target->reach_m = reach_m;
+    target->state5 = state5;
+    target->hovered = hovered;
+    target->seen = now;
+    target->valid = true;
+  }
+}
+
+VirtualHudState GetVirtualHudState() {
+  auto& st = State();
+  std::lock_guard<std::mutex> lock(st.hud_mutex);
+  return st.hud_state;
+}
+
+}  // namespace applehead::nui
