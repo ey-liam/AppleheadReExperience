@@ -652,6 +652,58 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
 
     applehead::nui::SetHudPointerCaptured(toolbar_hovered);
 
+    // "OPCIONES ◆" in the empty slot of the Main Menu (below ESCUELA MJ), styled like the
+    // native menu entries. Main Menu signature in the Yeti radial telemetry: one active
+    // left button (ESCUELA MJ) + two right buttons (UN JUGADOR / GRUPO). Works with mouse
+    // (click) in both Virtual and real Kinect modes; a real hand can also just point there
+    // and press Y via the native "LANZAR EL CONFIGURADOR" entry.
+    const bool on_main_menu = hud.has_menu_buttons && hud.active_left_count == 1 &&
+                              hud.active_right_count == 2;
+    if (on_main_menu) {
+      const bool es = settings_->game_language.Get() != 1;
+      const char* label = es ? "OPCIONES" : "OPTIONS";
+      ImGui::SetNextWindowPos(ImVec2(0.295f * w, 0.545f * h), ImGuiCond_Always,
+                              ImVec2(0.5f, 0.5f));
+      ImGui::SetNextWindowBgAlpha(0.0f);
+      bool opciones_hovered = false;
+      if (ImGui::Begin("##AppleheadOpcionesMainMenu", nullptr,
+                       ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                           ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                           ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove |
+                           ImGuiWindowFlags_NoBackground)) {
+        if (ImGui::InvisibleButton("##OpcionesMainMenuBtn", ImVec2(250.0f * scale, 46.0f * scale))) {
+          ui_->OpenSettingsMenu(0u);
+        }
+        opciones_hovered = ImGui::IsItemHovered();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImVec2 btn_min = ImGui::GetItemRectMin();
+        const ImVec2 btn_max = ImGui::GetItemRectMax();
+        const float font_size = 30.0f * scale;
+        const ImVec2 text_size =
+            ui_font ? ui_font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, label)
+                    : ImGui::CalcTextSize(label);
+        const ImVec2 text_pos((btn_min.x + btn_max.x - text_size.x) * 0.5f,
+                              (btn_min.y + btn_max.y - text_size.y) * 0.5f);
+        const ImU32 col = opciones_hovered ? IM_COL32(255, 240, 190, 255)
+                                           : IM_COL32(245, 249, 253, 235);
+        const ImVec2 diamond_pos(text_pos.x + text_size.x + 10.0f * scale, text_pos.y);
+        if (dl && ui_font) {
+          dl->AddText(ui_font, font_size, ImVec2(text_pos.x + 1.5f, text_pos.y + 1.5f),
+                      IM_COL32(10, 18, 30, 200), label);
+          dl->AddText(ui_font, font_size, text_pos, col, label);
+          dl->AddText(ui_font, font_size * 0.8f, diamond_pos, col, "◆");
+        }
+        if (opciones_hovered) {
+          const float r = 4.0f * scale;
+          dl->AddRect(btn_min, btn_max, IM_COL32(205, 231, 255, 160), r, 0, 1.5f);
+        }
+      }
+      ImGui::End();
+      if (opciones_hovered) {
+        applehead::nui::SetHudPointerCaptured(true);
+      }
+    }
+
     // Virtual hand aiming reticle (only while pointer is on the game canvas, not over toolbar).
     if (hud.active_virtual && !toolbar_hovered && hud.aiming) {
       ImDrawList* dl = ImGui::GetForegroundDrawList();
@@ -2039,6 +2091,11 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
             }
           },
           .default_index = 0,
+          .help = es ? "Media: la oclusión se calcula a mitad de resolución (casi igual de bien, "
+                       "mucho más barata). Completa: detalle fino en esquinas y ropa, solo si te "
+                       "sobran FPS."
+                     : "Half: AO computed at half resolution (nearly identical look, far cheaper). "
+                       "Full: fine crevice detail, only if you have spare FPS.",
           .when = when_next_launch,
       });
       effects.rows.push_back({
@@ -2063,6 +2120,10 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
             }
           },
           .default_index = 1,
+          .help = es ? "Qué tan oscuras se ven las sombras de contacto. Normal (1.0x) es el "
+                       "balance correcto; sube solo si la escena se ve lavada."
+                     : "How dark contact shadows look. Normal (1.0x) is the sweet spot; raise "
+                       "only if the scene looks washed out.",
           .when = when_next_launch,
       });
       effects.rows.push_back({
@@ -2197,6 +2258,10 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
             }
           },
           .default_index = 0,
+          .help = es ? "Techo de memoria GPU para tus packs HD. Auto deja que el renderizador "
+                       "decida; baja el límite si otro juego/programa también usa la GPU."
+                     : "GPU memory ceiling for your HD packs. Auto lets the renderer decide; "
+                       "lower it if other apps also need VRAM.",
           .when = when_next_launch,
       });
       textures.rows.push_back({
@@ -2242,6 +2307,11 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
             }
           },
           .default_index = 0,
+          .help = es ? "Registra en logs/ el hash de 16 dígitos de cada textura cargada. "
+                       "Necesario solo si vas a crear packs: con el hash sabes qué archivo "
+                       "poner en textures/ para reemplazar esa textura."
+                     : "Logs the 16-hex hash of every loaded texture. Only needed when "
+                       "authoring packs: the hash tells you which file to drop in textures/.",
           .when = when_next_launch,
       });
       textures.rows.push_back({
@@ -2461,6 +2531,13 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
             }
           },
           .default_index = 1,
+          .help = es ? "El juego solo ve un micrófono USB de Xbox 360: este selector elige qué "
+                       "dispositivo real de Windows se mapea a él (el de tu laptop, uno USB o "
+                       "el arreglo del Kinect). 'Predeterminado' sigue al de Windows. El cambio "
+                       "se aplica al reiniciar (botón 'Reiniciar ahora')."
+                     : "The game only sees one Xbox 360 USB microphone: this picks which real "
+                       "Windows device maps to it (laptop, USB, or the Kinect array). 'Windows "
+                       "Default' follows your OS default. Applies after restart.",
           .when = when_next_launch,
       });
       audio.rows.push_back({
@@ -2488,6 +2565,12 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
             }
           },
           .default_index = 2,
+          .help = es ? "Ajuste digital en decibeles sobre tu micrófono. Si el juego apenas te "
+                       "escucha, sube a +6/+12 dB; si satura o distorsiona, baja a -6/-12 dB. "
+                       "Se aplica al reiniciar."
+                     : "Digital gain in decibels over your microphone. If the game barely "
+                       "hears you, raise to +6/+12 dB; if it clips, lower to -6/-12 dB. "
+                       "Applies after restart.",
           .when = when_next_launch,
       });
       audio.rows.push_back({
@@ -2503,6 +2586,12 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
             }
           },
           .default_index = 1,
+          .help = es ? "Sin filtros: la voz llega cruda al juego (útil para afinar la "
+                       "puntuación de canto). Con filtros, Windows aplica reducción de ruido/"
+                       "AGC que puede suavizar tu voz. Se aplica al reiniciar."
+                     : "Unfiltered: your voice reaches the game raw (helps singing pitch "
+                       "scoring). With filters, Windows noise reduction/AGC may soften it. "
+                       "Applies after restart.",
           .when = when_next_launch,
       });
       audio.rows.push_back(make_restart_row());
@@ -2735,4 +2824,144 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
   bool pending_restart_ = false;
 };
 
-REX_TITLE_APP(AppleheadreexperienceApp)
+// ---- RecompLauncher headless modes (--prepare / --play) -------------------------------
+// RecompLauncher calls `<exe> --prepare --game={input:game}` once (no window) and then
+// `<exe> --play --game={input:game}`. --prepare validates the user's own copy and writes
+// {data}/prepared.toml; --play forwards the copy as title.game_root. Stdout progress lines
+// are the contract: `progress <0..1> <text>` and `wrong-input game <reason>` on bad input.
+
+std::filesystem::path RecompLauncherDataDir() {
+  if (const char* env = std::getenv("RECOMPLAUNCHER_DATA"); env && *env) {
+    return std::filesystem::path(env);
+  }
+  return GetExecutableDir() / "data";
+}
+
+std::string TomlEscapeSingleQuoted(std::string_view value) {
+  std::string out;
+  for (const char c : value) {
+    if (c == '\'') {
+      out += "''";
+    } else {
+      out += c;
+    }
+  }
+  return out;
+}
+
+int RunRecompLauncherPrepare(const rex::CLIArgList& args) {
+  const auto game_opt = args.Get("game");
+  if (!game_opt || game_opt->empty()) {
+    std::printf("wrong-input game missing --game=<path to your copy>\n");
+    return 2;
+  }
+  std::printf("progress 0.1 Checking your copy...\n");
+  std::fflush(stdout);
+
+  std::error_code ec;
+  const std::filesystem::path game_path(*game_opt);
+  const auto exe_dir = GetExecutableDir();
+  const auto data_dir = RecompLauncherDataDir();
+  const auto prepared_path = data_dir / "prepared.toml";
+
+  std::filesystem::path game_root;
+  if (std::filesystem::is_directory(game_path, ec)) {
+    if (std::filesystem::exists(game_path / "Default.xex", ec)) {
+      game_root = game_path;
+      // Point {install}/assets at the extracted folder (junction, no 5 GB copy).
+      const auto assets_dir = exe_dir / "assets";
+      const auto assets_real = std::filesystem::weakly_canonical(assets_dir, ec);
+      const auto game_real = std::filesystem::weakly_canonical(game_path, ec);
+      if (assets_real != game_real && !std::filesystem::exists(assets_dir / "Default.xex", ec)) {
+        std::filesystem::remove_all(assets_dir, ec);
+        const std::wstring cmd = L"mklink /J \"" + assets_dir.wstring() + L"\" \"" +
+                                 game_real.wstring() + L"\" >nul 2>&1";
+        if (_wsystem(cmd.c_str()) != 0) {
+          std::printf("progress 0.5 Copying link skipped (assets not linked); game_root saved\n");
+        }
+      }
+    } else if (std::filesystem::is_directory(game_path / "55530851" / "00007000", ec)) {
+      game_root = game_path;  // GOD/SVOD package root; ReXGlue mounts it directly.
+    } else {
+      std::printf("wrong-input game folder has no Default.xex; pick the extracted game folder\n");
+      return 2;
+    }
+  } else if (std::filesystem::is_regular_file(game_path, ec)) {
+    std::string ext = game_path.extension().string();
+    for (char& c : ext) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (ext != ".iso") {
+      std::printf("wrong-input game expected a disc image (.iso) or an extracted folder\n");
+      return 2;
+    }
+    game_root = game_path;  // ReXGlue mounts GDFX images directly.
+  } else {
+    std::printf("wrong-input game path does not exist\n");
+    return 2;
+  }
+
+  std::printf("progress 0.5 Preparing...\n");
+  std::fflush(stdout);
+
+  const std::string game_root_utf8 = rex::string::PathToUTF8(game_root);
+  std::filesystem::create_directories(data_dir, ec);
+  std::ofstream out(prepared_path);
+  if (!out.is_open()) {
+    std::printf("wrong-input game could not write prepared.toml in the data folder\n");
+    return 2;
+  }
+  out << "# Written by Applehead Re-Experience --prepare (RecompLauncher)\n";
+  out << "game_root = '" << TomlEscapeSingleQuoted(game_root_utf8) << "'\n";
+  out << "title_id = '55530851'\n";
+  out.close();
+
+  std::printf("progress 1 Already built\n");
+  std::fflush(stdout);
+  return 0;
+}
+
+rex::CLIArgList RewriteRecompLauncherPlayArgs(const rex::CLIArgList& args) {
+  if (!args.Has("play")) {
+    return args;
+  }
+  std::vector<std::string> tokens;
+  std::string game_value;
+  bool has_game_root = false;
+  const auto all = args.GetAll();
+  for (size_t i = 0; i < all.size(); ++i) {
+    const std::string& tok = all[i];
+    if (tok == "--play") {
+      continue;
+    }
+    if (tok == "--game" && i + 1 < all.size()) {
+      game_value = all[++i];
+      continue;
+    }
+    if (tok.starts_with("--game=")) {
+      game_value = tok.substr(7);
+      continue;
+    }
+    if (tok.starts_with("--title.game_root")) {
+      has_game_root = true;
+    }
+    tokens.push_back(tok);
+  }
+  if (!game_value.empty() && !has_game_root) {
+    tokens.push_back("--title.game_root=" + game_value);
+  }
+  return rex::CLIArgList::Parse(std::span<const std::string>(tokens));
+}
+
+static int AppleheadEntry(AppleheadreexperienceApp& app, const rex::CLIArgList& args) {
+  if (args.Has("prepare")) {
+    return RunRecompLauncherPrepare(args);
+  }
+  const auto play_args = RewriteRecompLauncherPlayArgs(args);
+  if (app.Init(play_args) && app.LaunchTitle()) {
+    app.Run();
+  }
+  return app.Shutdown();
+}
+
+REX_TITLE_APP_MAIN(AppleheadreexperienceApp, AppleheadEntry)

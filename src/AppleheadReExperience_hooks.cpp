@@ -220,14 +220,12 @@ REX_HOOK_RAW(sub_82F8FA10) {
   }
 }
 
-// In real Kinect mode the original depth refinement must run (it consumes the delivered
-// depth frames via CamTools); only Virtual Kinect (no depth buffer) takes the stub.
-REX_DETOUR(sub_82F622F0, rex::u32, (rex::u32 self, rex::u32 player_idx, rex::f32 unused)) {
-  if (applehead::nui::IsUsingVirtualKinect()) {
-    return 0u;
-  }
-  return original(self, player_idx, unused);
-}
+// NOTE(alpha.8): reactivating the original in real mode (alpha.7) crashed the CamTools
+// thread with a tracked player (guest read 0x2A at lr=82F62480, log _025) because it
+// dereferences depth/skeleton globals our synthesized frames don't fully populate.
+// The skeleton-based crown hook (sub_82F8FA10) already covers this refinement, so the
+// stub stays in all modes.
+REX_HOOK(sub_82F622F0, Hook_CamToolsDepthRefine);
 
 // Play Space & gesture detours for Virtual Kinect (passes through untouched for real Kinect)
 REX_DETOUR(sub_82F5C000, rex::u32, (rex::u32 self, rex::be_f32* pos)) {
@@ -359,9 +357,8 @@ REX_HOOK_RAW(sub_82DFFC00) {
   const rex::u32 btn = ctx.r3.u32;
   const rex::u32 jidx = ctx.r4.u32;
   __imp__sub_82DFFC00(ctx, base);
-  if (!applehead::nui::IsUsingVirtualKinect()) {
-    return;
-  }
+  // Report in both modes: HUD (OPCIONES button on the main menu) needs the button counts
+  // with a real sensor too; virtual aiming simply ignores them when real Kinect drives.
   if (btn < 0x00010000u || btn >= 0xF0000000u || (btn & 3u) != 0u) {
     return;
   }

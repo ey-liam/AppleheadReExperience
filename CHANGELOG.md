@@ -4,6 +4,20 @@ Todas las compilaciones actuales corresponden a fase **Alpha temprana** (enfoque
 
 ---
 
+## `[0.1.0-alpha.8]` — 2026-12-30
+
+### Crash de CamTools corregido, streams en hot-plug, foto de fin de canción, botón OPCIONES, ayudas de menú, RecompLauncher y README nuevo
+
+- **Crash con jugador rastreado (`log _025`, hilo CamTools `lr=82F62480`):** reactivar el `CamToolsDepthRefine` original en Alpha.7 provocaba `ACCESS_VIOLATION` (lectura guest `0x2A`) al entrar el jugador en cámara. Vuelve el stub en todos los modos (la corona por esqueleto `sub_82F8FA10` ya cubre ese refinamiento). Verificado en vivo 40 s con jugador rastreado (`tracked=1`, hasta 62k píxeles de jugador en el stream de profundidad), 0 crashes.
+- **Streams de imagen en hot-plug:** los streams abiertos mientras el Kinect estaba en modo virtual nunca se armaban. `ArmImageStreamLocked` centraliza la apertura host + asignación guest y se invoca también al activar el sensor real (Initialize y hot-plug); al perder el sensor se invalidan los handles host tras `NuiShutdown`.
+- **Foto rayada de fin de canción:** `GetLevelDesc` no rellenaba el formato (`UNKNOWN=0`) y el guest subía el buffer de color con el pitch equivocado. Ahora se reporta `D3DFMT_G8R8_G8B8/YUY2 (29)` para color y `L16 (81)` para profundidad, con tamaño y pitch en la descripción.
+- **Botón OPCIONES ◆ en el menú principal:** entrada en el hueco bajo ESCUELA MJ, con el estilo de las opciones nativas, clicable con mouse; se muestra solo en el menú principal (firma de telemetría radial: 1 botón izquierdo + 2 derechos). La telemetría de botones ahora también fluye en modo real para detectarlo con sensor físico.
+- **Ayudas de menú completadas:** textos `help` (panel derecho) para resolución/intensidad XeGTAO, presupuesto VRAM de packs, hashes de texturas y las tres opciones del micrófono (dispositivo, ganancia y audio puro), explicando qué hace cada cosa y cuándo aplica.
+- **RecompLauncher (`recomplauncher.json` + modos headless):** entrada personalizada `REX_TITLE_APP_MAIN` con `--prepare --game=<ruta>` (valida la copia: carpeta extraída, paquete GOD o `.iso`; enlaza `assets/` por junction si hace falta; escribe `{data}/prepared.toml`; imprime `progress …` / `wrong-input game …`) y `--play --game=<ruta>` (reescribe a `--title.game_root`). `recomplauncher.json` actualizado al formato vigente (`repo: ey-liam/AppleheadReExperience`, `check.ids: ["55530851"]`).
+- **README reescrito** con la estructura de GHWoR Ultimate Edition (badges, pasos de inicio, funciones, tabla de pestañas, controles sin Kinect, build, tips, known issues, créditos).
+
+---
+
 ## `[0.1.0-alpha.7]` — 2026-12-29
 
 ### Kinect real: frames de profundidad/color al juego (Player Projection) y micrófono USB por defecto

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "repo": "ey-liam/AppleheadReExperience",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your disc image (.iso), extracted folder, or GOD package (TitleID 55530851) of Michael Jackson: The Experience for Xbox 360.",
+      "formats": [
+        { "type": "file", "extensions": ["iso"] },
+        { "type": "folder" }
+      ],
+      "check": { "ids": ["55530851"] }
+    }
+  ],
+  "prepare": {
+    "program": ["Applehead Re-Experience.exe"],
+    "args": ["--prepare", "--game={input:game}"],
+    "label": "Validates your copy and prepares Applehead Re-Experience",
+    "done": ["{data}/prepared.toml"],
+    "keeps_copy": true
+  },
+  "start": {
+    "program": ["Applehead Re-Experience.exe"],
+    "args": ["--play", "--game={input:game}"],
+    "opens": "game"
+  }
+}

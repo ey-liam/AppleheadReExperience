@@ -232,6 +232,8 @@ BridgeState& State() {
   return state;
 }
 
+void ArmImageStreamLocked(ImageStreamState& stream);
+
 void YetiRangeToElevDeg(bool is_right, float a, float b, float& out_elev, float& out_half_span) {
   if (!is_right) {
     while (a < 0.0f) a += 360.0f;
@@ -460,6 +462,10 @@ bool TryActivateRealKinectLocked(BridgeState& st, rex::u32 guest_flags, bool ena
   }
   st.mode = NuiMode::kRealKinectV1;
   st.using_virtual.store(false, std::memory_order_release);
+  // Streams opened while virtual (sensor plugged in later) arm now that the sensor is live.
+  for (auto& entry : st.image_streams) {
+    ArmImageStreamLocked(entry.second);
+  }
   st.consecutive_real_errors = 0;
   st.logged_real_tracked = false;
   REXLOG_INFO("Kinect v1 sensor active (Kinect10.dll), sensorCount={}, guestFlags={:#x}{}",
@@ -1030,8 +1036,11 @@ void GuestTextureGetLevelDesc(PPCContext& ctx, u8* base) {
   if (desc != 0) {
     auto* dst = GuestAt<rex::u8>(base, desc);
     std::memset(dst, 0, 48);
-    GuestWriteU32(base, desc + 0, GuestReadU32(base, self + 8));
-    GuestWriteU32(base, desc + 4, GuestReadU32(base, self + 12));
+    GuestWriteU32(base, desc + 0, GuestReadU32(base, self + 8));    // Width
+    GuestWriteU32(base, desc + 4, GuestReadU32(base, self + 12));   // Height
+    GuestWriteU32(base, desc + 8, GuestReadU32(base, self + 36));   // Format (D3DFMT)
+    GuestWriteU32(base, desc + 16, GuestReadU32(base, self + 20));  // Size
+    GuestWriteU32(base, desc + 20, GuestReadU32(base, self + 16));  // Pitch
   }
   ctx.r3.u64 = 0;
 }
@@ -1062,6 +1071,68 @@ void ZeroGuestRange(rex::u8* base, rex::u32 guest_addr, rex::u32 size) {
   if (guest_addr != 0 && size != 0) {
     std::memset(GuestAt<rex::u8>(base, guest_addr), 0, size);
   }
+}
+
+// Opens the host stream and (once) allocates the guest objects for one guest stream.
+// Called with st.mutex held, both from OpenImageStream and from real-Kinect activation
+// (streams opened while virtual must arm when the sensor hot-plugs in).
+void ArmImageStreamLocked(ImageStreamState& stream) {
+#ifdef _WIN32
+  BridgeState& st = State();
+  if (stream.host_handle != nullptr && stream.guest_frame != 0) {
+    return;
+  }
+  if (st.mode != NuiMode::kRealKinectV1 || !st.fn_image_open || !st.fn_image_get_next) {
+    return;
+  }
+  if (stream.host_handle == nullptr) {
+    const int32_t host_type = (stream.guest_type == 4u) ? 1 : 0;  // COLOR / DEPTH_AND_PLAYER_INDEX
+    const int32_t host_res = (stream.guest_type == 4u) ? 2 : 1;   // 640x480 / 320x240
+    HANDLE host_stream = nullptr;
+    const HRESULT hr = st.fn_image_open(host_type, host_res, 0, 2, nullptr, &host_stream);
+    if (FAILED(hr) || host_stream == nullptr) {
+      REXLOG_WARN("Host NuiImageStreamOpen(type={}, res={}) failed ({:#x}); stream stays NO_DATA",
+                  host_type, host_res, static_cast<rex::u32>(hr));
+      return;
+    }
+    stream.host_handle = host_stream;
+  }
+  if (stream.guest_frame != 0) {
+    return;  // host re-opened after a shutdown; guest objects already allocated
+  }
+  rex::u8* base = GuestBase();
+  if (base == nullptr) {
+    return;
+  }
+  stream.guest_frame = GuestAlloc(48);
+  stream.guest_texture = GuestAlloc(64, 64);
+  const rex::u32 vtable = AllocateGuestTextureVtable();
+  stream.guest_pixels[0] = GuestAlloc(stream.buffer_size, 64);
+  stream.guest_pixels[1] = GuestAlloc(stream.buffer_size, 64);
+  if (stream.guest_frame == 0 || stream.guest_texture == 0 || vtable == 0 ||
+      stream.guest_pixels[0] == 0 || stream.guest_pixels[1] == 0) {
+    REXLOG_WARN("Guest image allocations failed for stream type={}; staying NO_DATA",
+                stream.guest_type);
+    stream.guest_frame = 0;
+    stream.guest_texture = 0;
+    return;
+  }
+  ZeroGuestRange(base, stream.guest_frame, 48);
+  ZeroGuestRange(base, stream.guest_texture, 64);
+  GuestWriteU32(base, stream.guest_texture + 0, vtable);
+  GuestWriteU32(base, stream.guest_texture + 4, 1);
+  GuestWriteU32(base, stream.guest_texture + 8, stream.width);
+  GuestWriteU32(base, stream.guest_texture + 12, stream.height);
+  GuestWriteU32(base, stream.guest_texture + 16, stream.pitch);
+  GuestWriteU32(base, stream.guest_texture + 20, stream.buffer_size);
+  GuestWriteU32(base, stream.guest_texture + 24, stream.guest_pixels[0]);
+  GuestWriteU32(base, stream.guest_texture + 28, 0);
+  // D3DFMT: YUY2 (G8R8_G8B8=29) for color, L16 (81) for depth. Reporting UNKNOWN (0) made
+  // the guest upload the color buffer with the wrong pitch (striped photo glitch).
+  GuestWriteU32(base, stream.guest_texture + 36, stream.guest_type == 4u ? 29u : 81u);
+  REXLOG_INFO("Image stream {} armed (host=open, guest {}x{} @ {:#x})", stream.guest_type,
+              stream.width, stream.height, stream.guest_texture);
+#endif
 }
 
 }  // namespace
@@ -1225,56 +1296,8 @@ rex::u32 OpenImageStream(rex::u32 image_type, rex::u32 resolution, rex::u32 flag
   }
   stream.buffer_size = stream.pitch * stream.height;
 
-#ifdef _WIN32
-  if (st.mode == NuiMode::kRealKinectV1 && st.fn_image_open && st.fn_image_get_next) {
-    // Host mapping: depth+player-index 320x240 (upscaled to guest 640x480) / color 640x480
-    // (downscaled to guest 320x240 YUY2). Opened lazily here because the game opens streams
-    // after NuiInitialize on the real sensor.
-    const int32_t host_type = (image_type == 4u) ? 1 : 0;   // COLOR / DEPTH_AND_PLAYER_INDEX
-    const int32_t host_res = (image_type == 4u) ? 2 : 1;    // 640x480 / 320x240
-    HANDLE host_stream = nullptr;
-    const HRESULT hr = st.fn_image_open(host_type, host_res, flags, frame_limit ? frame_limit : 2,
-                                        nullptr, &host_stream);
-    if (SUCCEEDED(hr) && host_stream != nullptr) {
-      stream.host_handle = host_stream;
-    } else {
-      REXLOG_WARN("Host NuiImageStreamOpen(type={}, res={}) failed ({:#x}); stream stays NO_DATA",
-                  host_type, host_res, static_cast<rex::u32>(hr));
-    }
-  }
-#endif
-
-  // Allocate the synthesized guest objects (frame struct, texture, double pixel buffers).
-  rex::u8* base = GuestBase();
-  if (base != nullptr && stream.host_handle != nullptr) {
-    stream.guest_frame = GuestAlloc(48);
-    stream.guest_texture = GuestAlloc(64, 64);
-    const rex::u32 vtable = AllocateGuestTextureVtable();
-    stream.guest_pixels[0] = GuestAlloc(stream.buffer_size, 64);
-    stream.guest_pixels[1] = GuestAlloc(stream.buffer_size, 64);
-    if (stream.guest_frame != 0 && stream.guest_texture != 0 && vtable != 0 &&
-        stream.guest_pixels[0] != 0 && stream.guest_pixels[1] != 0) {
-      ZeroGuestRange(base, stream.guest_frame, 48);
-      ZeroGuestRange(base, stream.guest_texture, 64);
-      GuestWriteU32(base, stream.guest_texture + 0, vtable);
-      GuestWriteU32(base, stream.guest_texture + 4, 1);
-      GuestWriteU32(base, stream.guest_texture + 8, stream.width);
-      GuestWriteU32(base, stream.guest_texture + 12, stream.height);
-      GuestWriteU32(base, stream.guest_texture + 16, stream.pitch);
-      GuestWriteU32(base, stream.guest_texture + 20, stream.buffer_size);
-      GuestWriteU32(base, stream.guest_texture + 24, stream.guest_pixels[0]);
-      GuestWriteU32(base, stream.guest_texture + 28, 0);
-    } else {
-      REXLOG_WARN("Guest image allocations failed for stream type={}; staying NO_DATA", image_type);
-      stream.guest_frame = 0;
-      stream.guest_texture = 0;
-    }
-    REXLOG_INFO("Image stream {} armed (host={}, guest {}x{} @ {:#x})", image_type,
-                stream.host_handle != nullptr ? "open" : "none", stream.width, stream.height,
-                stream.guest_texture);
-  }
-
   st.image_streams[handle] = stream;
+  ArmImageStreamLocked(st.image_streams[handle]);
   return 0u;
 }
 
@@ -1520,6 +1543,9 @@ rex::u32 GetNextSkeletonFrame([[maybe_unused]] rex::u32 wait_ms, XboxNuiSkeleton
       if (st.fn_shutdown) {
         st.fn_shutdown();
       }
+      for (auto& entry : st.image_streams) {
+        entry.second.host_handle = nullptr;  // invalid after NuiShutdown; re-armed on hot-plug
+      }
       st.mode = NuiMode::kVirtualFallback;
       st.using_virtual.store(true, std::memory_order_release);
       st.consecutive_real_errors = 0;
@@ -1550,6 +1576,7 @@ rex::u32 GetNextSkeletonFrame([[maybe_unused]] rex::u32 wait_ms, XboxNuiSkeleton
                     detected);
       }
       ConvertWinFrameToXbox(win_frame, *out_frame, elapsed_ms, ++st.frame_number);
+      const ActiveMenuSnapshot menu = QueryActiveButtons(st, now);
       {
         std::lock_guard<std::mutex> hud_lock(st.hud_mutex);
         st.hud_state = {};
@@ -1557,6 +1584,9 @@ rex::u32 GetNextSkeletonFrame([[maybe_unused]] rex::u32 wait_ms, XboxNuiSkeleton
         st.hud_state.real_kinect_connected = true;
         st.hud_state.real_detected_count = detected;
         st.hud_state.real_tracked_count = tracked;
+        st.hud_state.has_menu_buttons = !menu.left_buttons.empty() || !menu.right_buttons.empty();
+        st.hud_state.active_left_count = static_cast<int>(menu.left_buttons.size());
+        st.hud_state.active_right_count = static_cast<int>(menu.right_buttons.size());
       }
       static std::atomic_flag delivered_real;
       if (!delivered_real.test_and_set()) {
