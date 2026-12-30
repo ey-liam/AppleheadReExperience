@@ -161,6 +161,9 @@ struct BridgeState {
   rex::i64 last_hotplug_check_ms = 0;
   int consecutive_real_errors = 0;
   bool logged_real_tracked = false;
+  bool sensor_initialized = false;
+  std::chrono::steady_clock::time_point last_init_attempt{};
+  std::chrono::steady_clock::time_point last_init_fail_log{}
   std::chrono::steady_clock::time_point init_time{};
   std::chrono::steady_clock::time_point last_virtual_frame{};
   rex::u32 frame_number = 0;
@@ -450,11 +453,29 @@ bool TryActivateRealKinectLocked(BridgeState& st, rex::u32 guest_flags, bool ena
   if (FAILED(hr_count) || count <= 0) {
     return false;
   }
-  const HRESULT hr_init = st.fn_initialize(kWinNuiInitFlags);
-  if (FAILED(hr_init)) {
-    REXLOG_WARN("Kinect v1 NuiInitialize failed ({:#x}); falling back to Virtual Kinect",
-                static_cast<rex::u32>(hr_init));
-    return false;
+  if (!st.sensor_initialized) {
+    // Back off failed initializations: hammering a wedged/absent sensor every 2 s keeps
+    // its USB camera in Error state (measured: PID_02AE Error, hr=0x83010007 forever).
+    const auto now = std::chrono::steady_clock::now();
+    if (st.last_init_attempt.time_since_epoch().count() != 0 &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_init_attempt)
+                .count() < 10000) {
+      return false;
+    }
+    st.last_init_attempt = now;
+    const HRESULT hr_init = st.fn_initialize(kWinNuiInitFlags);
+    if (FAILED(hr_init)) {
+      if (std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_init_fail_log)
+                  .count() >= 30000) {
+        st.last_init_fail_log = now;
+        REXLOG_WARN(
+            "Kinect v1 NuiInitialize failed ({:#x}); Virtual fallback (retry in 10 s). "
+            "If this persists, unplug/replug the Kinect USB.",
+            static_cast<rex::u32>(hr_init));
+      }
+      return false;
+    }
+    st.sensor_initialized = true;
   }
   if (enable_skeleton && st.skeleton_enabled && st.fn_skeleton_enable) {
     const HRESULT hr_skel = st.fn_skeleton_enable(nullptr, static_cast<DWORD>(st.skeleton_flags));
@@ -466,6 +487,7 @@ bool TryActivateRealKinectLocked(BridgeState& st, rex::u32 guest_flags, bool ena
       if (st.fn_shutdown) {
         st.fn_shutdown();
       }
+      st.sensor_initialized = false;
       return false;
     }
     if (st.fn_set_tracked_skeletons && (st.tracked_ids[0] != 0u || st.tracked_ids[1] != 0u)) {
@@ -1134,8 +1156,8 @@ void ArmImageStreamLocked(ImageStreamState& stream) {
     return;
   }
   if (stream.host_handle == nullptr) {
-    const int32_t host_type = (stream.guest_type == 4u) ? 1 : 0;  // COLOR / DEPTH_AND_PLAYER_INDEX
-    const int32_t host_res = (stream.guest_type == 4u) ? 2 : 1;   // 640x480 / 320x240
+    const int32_t host_type = (stream.guest_type == 1u) ? 1 : 0;  // COLOR / DEPTH_AND_PLAYER_INDEX
+    const int32_t host_res = (stream.guest_type == 1u) ? 2 : 1;   // 640x480 / 320x240
     HANDLE host_stream = nullptr;
     const HRESULT hr = st.fn_image_open(host_type, host_res, 0, 2, nullptr, &host_stream);
     if (FAILED(hr) || host_stream == nullptr) {
@@ -1175,9 +1197,9 @@ void ArmImageStreamLocked(ImageStreamState& stream) {
   GuestWriteU32(base, stream.guest_texture + 20, stream.buffer_size);
   GuestWriteU32(base, stream.guest_texture + 24, stream.guest_pixels[0]);
   GuestWriteU32(base, stream.guest_texture + 28, 0);
-  // D3DFMT: YUY2 (G8R8_G8B8=29) for color, L16 (81) for depth. Reporting UNKNOWN (0) made
+  // D3DFMT: X8R8G8B8 (22) for color, L16 (81) for depth. Reporting UNKNOWN (0) made
   // the guest upload the color buffer with the wrong pitch (striped photo glitch).
-  GuestWriteU32(base, stream.guest_texture + 36, stream.guest_type == 4u ? 29u : 81u);
+  GuestWriteU32(base, stream.guest_texture + 36, stream.guest_type == 1u ? 22u : 81u);
   REXLOG_INFO("Image stream {} armed (host=open, guest {}x{} @ {:#x})", stream.guest_type,
               stream.width, stream.height, stream.guest_texture);
 #endif
@@ -1268,6 +1290,7 @@ void Shutdown() {
   if (st.mode == NuiMode::kRealKinectV1 && st.fn_shutdown) {
     st.fn_shutdown();
   }
+  st.sensor_initialized = false;
 #endif
   st.skeleton_enabled = false;
   st.mode = NuiMode::kUninitialized;
@@ -1328,15 +1351,17 @@ rex::u32 OpenImageStream(rex::u32 image_type, rex::u32 resolution, rex::u32 flag
   stream.guest_handle = handle;
   stream.guest_type = image_type;
   stream.guest_res = resolution;
-  // Guest geometry: type 1 = depth 640x480 (res 2), type 4 = color 320x240 (res 1).
+  // Guest geometry (MJ's CamTools opens): type 1 = COLOR 640x480 (res 2),
+  // type 4 = DEPTH 320x240 (res 1) — same numbering as the SDK enums. Alpha.7/8 had
+  // them swapped, which is why the end-of-song photo was striped and no silhouette showed.
   if (image_type == 1u) {
     stream.width = 640;
     stream.height = 480;
-    stream.pitch = 640 * 2;
+    stream.pitch = 640 * 4;  // X8R8G8B8
   } else if (image_type == 4u) {
     stream.width = 320;
     stream.height = 240;
-    stream.pitch = 320 * 2;  // YUY2
+    stream.pitch = 320 * 2;  // u16 depth+player
   } else {
     stream.width = 320;
     stream.height = 240;
@@ -1388,56 +1413,34 @@ rex::u32 GetNextImageFrame(rex::u32 guest_handle, rex::u32 /*wait_ms*/, rex::be_
   uint8_t* dst = rex::memory::GuestPtr<uint8_t*>(base, dst_addr);
   rex::u32 player_pixels = 0;
 
-  if (stream.guest_type == 1u) {
-    // Host depth+player-index 320x240 (u16 LE: depth_mm<<3 | player) -> guest 640x480
-    // Xbox format (depth_mm<<5 | playerIndex), big-endian u16, nearest-neighbour 2x upscale.
+  if (stream.guest_type == 4u) {
+    // DEPTH 320x240: host depth+player-index packed u16 (depth_mm<<3 | player) delivered
+    // as the sensor gave it, byte-swapped to guest big-endian (Free-Riders does the same;
+    // MJ's DepthRefine masks player index with &7 and depth with >>3 on the guest side).
     const uint16_t* src = reinterpret_cast<const uint16_t*>(locked.p_bits);
     const uint32_t src_pitch_px = locked.pitch / 2;
     for (uint32_t y = 0; y < stream.height; ++y) {
-      const uint32_t sy = y / 2;
       uint16_t* row = reinterpret_cast<uint16_t*>(dst + y * stream.pitch);
       for (uint32_t x = 0; x < stream.width; ++x) {
-        const uint16_t packed = src[sy * src_pitch_px + x / 2];
-        const uint32_t depth_mm = packed >> 3;
-        const uint32_t player = packed & 7u;
-        if (player != 0 && depth_mm != 0) {
+        const uint16_t packed = src[y * src_pitch_px + x];
+        if ((packed & 7u) != 0 && (packed >> 3) != 0) {
           ++player_pixels;
         }
-        const uint16_t guest = static_cast<uint16_t>((depth_mm << 5) | player);
-        row[x] = static_cast<uint16_t>(__builtin_bswap16(guest));
+        row[x] = static_cast<uint16_t>(__builtin_bswap16(packed));
       }
     }
   } else {
-    // Host color 640x480 RGB32 (B,G,R,X) -> guest 320x240 YUY2, 2x2-ish downsample.
+    // COLOR 640x480: host RGB32 (B,G,R,X) -> guest X8R8G8B8 big-endian u32, as Free-Riders.
     const uint8_t* src = locked.p_bits;
     const uint32_t src_pitch = static_cast<uint32_t>(locked.pitch);
-    auto sample = [&](uint32_t sx, uint32_t sy, uint8_t& r, uint8_t& g, uint8_t& b) {
-      const uint8_t* p = src + sy * src_pitch + sx * 4;
-      b = p[0];
-      g = p[1];
-      r = p[2];
-    };
-    auto to_y = [](int32_t r, int32_t g, int32_t b) {
-      return std::clamp((77 * r + 150 * g + 29 * b) >> 8, 0, 255);
-    };
-    auto to_u = [](int32_t r, int32_t g, int32_t b) {
-      return std::clamp(((-43 * r - 85 * g + 128 * b) >> 8) + 128, 0, 255);
-    };
-    auto to_v = [](int32_t r, int32_t g, int32_t b) {
-      return std::clamp(((128 * r - 107 * g - 21 * b) >> 8) + 128, 0, 255);
-    };
     for (uint32_t y = 0; y < stream.height; ++y) {
-      uint8_t* row = dst + y * stream.pitch;
-      for (uint32_t x = 0; x + 1 < stream.width; x += 2) {
-        uint8_t r0, g0, b0, r1, g1, b1;
-        sample(x * 2, y * 2, r0, g0, b0);
-        sample(x * 2 + 2, y * 2, r1, g1, b1);
-        row[x * 2 + 0] = static_cast<uint8_t>(to_y(r0, g0, b0));
-        row[x * 2 + 1] = static_cast<uint8_t>(
-            (to_u(r0, g0, b0) + to_u(r1, g1, b1)) / 2);
-        row[x * 2 + 2] = static_cast<uint8_t>(to_y(r1, g1, b1));
-        row[x * 2 + 3] = static_cast<uint8_t>(
-            (to_v(r0, g0, b0) + to_v(r1, g1, b1)) / 2);
+      const uint8_t* srow = src + y * src_pitch;
+      uint32_t* row = reinterpret_cast<uint32_t*>(dst + y * stream.pitch);
+      for (uint32_t x = 0; x < stream.width; ++x) {
+        const uint8_t* p = srow + x * 4;
+        const uint32_t argb = 0xFF000000u | (static_cast<uint32_t>(p[2]) << 16) |
+                              (static_cast<uint32_t>(p[1]) << 8) | p[0];
+        row[x] = __builtin_bswap32(argb);
       }
     }
   }
@@ -1453,7 +1456,7 @@ rex::u32 GetNextImageFrame(rex::u32 guest_handle, rex::u32 /*wait_ms*/, rex::be_
   ++stream.frame_number;
   stream.pixel_swap ^= 1;
   stream.last_player_pixels = player_pixels;
-  if (stream.guest_type == 1u) {
+  if (stream.guest_type == 4u) {
     st.current_depth_pixels.store(dst_addr, std::memory_order_release);
     st.current_depth_width.store(stream.width, std::memory_order_release);
   }
@@ -1479,7 +1482,7 @@ rex::u32 GetNextImageFrame(rex::u32 guest_handle, rex::u32 /*wait_ms*/, rex::be_
     REXLOG_INFO("First image frame delivered to guest (type={}, {}x{}, frame={})",
                 stream.guest_type, stream.width, stream.height, stream.frame_number);
   }
-  if (stream.guest_type == 1u && player_pixels > 0 &&
+  if (stream.guest_type == 4u && player_pixels > 0 &&
       elapsed_ms - stream.last_player_log_ms >= 5000) {
     stream.last_player_log_ms = elapsed_ms;
     REXLOG_INFO("Depth stream sees player pixels: {} (frame {})", player_pixels,
@@ -1603,6 +1606,7 @@ rex::u32 GetNextSkeletonFrame([[maybe_unused]] rex::u32 wait_ms, XboxNuiSkeleton
       if (st.fn_shutdown) {
         st.fn_shutdown();
       }
+      st.sensor_initialized = false;
       for (auto& entry : st.image_streams) {
         entry.second.host_handle = nullptr;  // invalid after NuiShutdown; re-armed on hot-plug
       }

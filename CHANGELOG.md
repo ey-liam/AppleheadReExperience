@@ -4,6 +4,18 @@ Todas las compilaciones actuales corresponden a fase **Alpha temprana** (enfoque
 
 ---
 
+## `[0.1.0-alpha.13]` — 2026-12-30
+
+### Streams con el mapeo correcto (color/depth intercambiados) y backoff de inicialización
+
+- **Tipos de stream corregidos (comparado con Free-Riders-Recompiled y Xenia `nui.md`):** MJ abre tipo 1 = **COLOR 640×480** y tipo 4 = **DEPTH 320×240** (enumeraciones del SDK). Alpha.7–12 los tenía cruzados (profundidad 640×480 con `depth<<5` para el tipo 1 y YUY2 320×240 para el tipo 4): por eso la foto de fin de canción salía rayada y la silueta nunca se componía. Ahora: tipo 1 entrega X8R8G8B8 big-endian 640×480 tal cual el host; tipo 4 entrega el packed del sensor (`depth<<3|player`) big-endian sin escalar ni reempaquetar, y `DepthRefine` recibe ese buffer real (320 de ancho).
+- **Revierte el lock sostenido durante la rutina del micrófono (Alpha.12):** causó el crash del hilo `MicThread` del juego (`SimpList` llena, lectura guest `0x0`, log `_042`) al bloquear los *polls* de estado de su hilo de audio. Se mantienen las guardas (bloque válido, `count≤64`, rutina en rango y contexto mapeado/no nulo) sin sostener el lock durante la ejecución guest.
+- **Backoff de `NuiInitialize`:** tras fallos repetidos (sensor ausente o cámara USB en estado Error), se reintenta como máximo cada 10 s y el aviso se throttlea a 30 s, en vez de martillar el dispositivo cada 2 s. Se recuerda si el sensor ya quedó inicializado para no re-inicializar en cada intento de hot-plug.
+
+> ⚠️ Nota de hardware (sesión de diagnóstico 2026-12-30): la cámara del Kinect quedó en estado **Error** en el Administrador de dispositivos (`USB\VID_045E&PID_02AE`, `NuiInitialize=0x83010007` con cualquier flag). Si te pasa, desconecta el cable USB/alimentación del Kinect 10 s y vuelve a conectarlo para que se re-enumere; ningún código puede recuperarla por software sin elevación.
+
+---
+
 ## `[0.1.0-alpha.12]` — 2026-12-30
 
 ### Crash del worker de micrófono por carrera con el bloque compartido del juego (SDK)
