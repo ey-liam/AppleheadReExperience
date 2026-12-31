@@ -249,48 +249,68 @@ REX_HOOK_RAW(sub_82F622F0) {
   __imp__sub_82F622F0(ctx, base);
 }
 
-// Play Space & gesture detours for Virtual Kinect (passes through untouched for real Kinect)
+// Play Space & gesture detours: Virtual Kinect accepts its synthetic player, and a real
+// player seen by the sensor is accepted the same way. The game's own checks depend on
+// internal tracker state that is not populated in emulation (they return 0 even for the
+// clean upright virtual pose), so without this a real host-tracked player was rejected
+// and the game never selected it, never showed "Mueve la mano para EMPEZAR" and never
+// armed the wave / menu gestures. PlaySpace only needs a detected body; the upright and
+// facing checks need a fully tracked skeleton.
 REX_DETOUR(sub_82F5C000, rex::u32, (rex::u32 self, rex::be_f32* pos)) {
   const rex::f32 in_x = pos ? static_cast<rex::f32>(pos[0]) : 0.0f;
   const rex::f32 in_y = pos ? static_cast<rex::f32>(pos[1]) : 0.0f;
   const rex::f32 in_z = pos ? static_cast<rex::f32>(pos[2]) : 0.0f;
   const rex::u32 res = original(self, pos);
-  static std::atomic_flag logged;
-  if (!logged.test_and_set()) {
+  const bool virtual_mode = applehead::nui::IsUsingVirtualKinect();
+  const bool force_pass = virtual_mode || applehead::nui::HasRealDetectedSkeleton();
+  static std::atomic<int> calls{0};
+  const int call = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (call <= 4) {
     const rex::f32 out_x = pos ? static_cast<rex::f32>(pos[0]) : 0.0f;
     const rex::f32 out_y = pos ? static_cast<rex::f32>(pos[1]) : 0.0f;
     const rex::f32 out_z = pos ? static_cast<rex::f32>(pos[2]) : 0.0f;
     REXLOG_INFO(
-        "PlaySpace check (sub_82F5C000): orig={}, in=({:.1f},{:.1f},{:.1f}), "
-        "transformed=({:.1f},{:.1f},{:.1f}), virtual={}",
-        res, in_x, in_y, in_z, out_x, out_y, out_z, applehead::nui::IsUsingVirtualKinect());
+        "PlaySpace check #{} (sub_82F5C000): orig={}, in=({:.1f},{:.1f},{:.1f}), "
+        "transformed=({:.1f},{:.1f},{:.1f}), virtual={}, forced={}",
+        call, res, in_x, in_y, in_z, out_x, out_y, out_z, virtual_mode, force_pass);
   }
-  return applehead::nui::IsUsingVirtualKinect() ? 1u : res;
+  return force_pass ? 1u : res;
 }
 
 REX_DETOUR(sub_82F61B30, rex::u32, (rex::u32 tracker)) {
   const rex::u32 res = original(tracker);
-  static std::atomic_flag logged;
-  if (!logged.test_and_set()) {
-    REXLOG_INFO("Pose upright check (sub_82F61B30): orig={}, virtual={}", res,
-                applehead::nui::IsUsingVirtualKinect());
+  const bool virtual_mode = applehead::nui::IsUsingVirtualKinect();
+  const bool force_pass = virtual_mode || applehead::nui::HasRealTrackedSkeleton();
+  static std::atomic<int> calls{0};
+  const int call = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (call <= 3) {
+    REXLOG_INFO("Pose upright check #{} (sub_82F61B30): orig={}, virtual={}, forced={}", call, res,
+                virtual_mode, force_pass);
   }
-  return applehead::nui::IsUsingVirtualKinect() ? 1u : res;
+  return force_pass ? 1u : res;
 }
 
 REX_DETOUR(sub_82F61EC8, rex::u32, (rex::u32 tracker)) {
   const rex::u32 res = original(tracker);
-  static std::atomic_flag logged;
-  if (!logged.test_and_set()) {
-    REXLOG_INFO("Pose facing check (sub_82F61EC8): orig={}, virtual={}", res,
-                applehead::nui::IsUsingVirtualKinect());
+  const bool virtual_mode = applehead::nui::IsUsingVirtualKinect();
+  const bool force_pass = virtual_mode || applehead::nui::HasRealTrackedSkeleton();
+  static std::atomic<int> calls{0};
+  const int call = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (call <= 3) {
+    REXLOG_INFO("Pose facing check #{} (sub_82F61EC8): orig={}, virtual={}, forced={}", call, res,
+                virtual_mode, force_pass);
   }
-  return applehead::nui::IsUsingVirtualKinect() ? 1u : res;
+  return force_pass ? 1u : res;
 }
 
 REX_DETOUR(sub_82F63260, rex::u32, (rex::u32 wave_state, rex::u32 is_right_hand, rex::f32 dt)) {
   const rex::u32 res = original(wave_state, is_right_hand, dt);
   if (res != 0u) {
+    static std::atomic_flag logged_real_wave;
+    if (!logged_real_wave.test_and_set()) {
+      REXLOG_INFO("Wave gesture recognised by the game (orig=1, right_hand={}, virtual={})",
+                  is_right_hand != 0u, applehead::nui::IsUsingVirtualKinect());
+    }
     return res;
   }
   if (is_right_hand != 0u && applehead::nui::ConsumeVirtualWaveTrigger()) {

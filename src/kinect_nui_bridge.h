@@ -113,6 +113,10 @@ rex::u32 GetColorPixelCoordinatesFromDepthPixel(rex::u32 color_resolution,
 rex::u32 GetElevationAngle(rex::be_i32* out_angle, rex::be_u32* out_flags);
 bool IsReady();
 bool IsUsingVirtualKinect();
+// True when the real sensor delivered a detected (state >= 1) / tracked (state 2)
+// skeleton in its latest frame.
+bool HasRealDetectedSkeleton();
+bool HasRealTrackedSkeleton();
 bool ConsumeVirtualWaveTrigger();
 
 void SetForceVirtualKinect(bool enabled);

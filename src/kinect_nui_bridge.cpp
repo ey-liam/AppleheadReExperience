@@ -161,6 +161,14 @@ struct BridgeState {
   rex::i64 last_hotplug_check_ms = 0;
   int consecutive_real_errors = 0;
   bool logged_real_tracked = false;
+  bool logged_real_detected = false;
+  // Number of host-detected (state >= 1) and host-tracked (state 2) skeletons in the
+  // last real frame. Used by the PlaySpace / upright / facing detours to accept a real
+  // player the same way the virtual player is accepted (the game's own checks also
+  // reject our synthetic pose). PlaySpace only needs a detected body; the pose checks
+  // need a fully tracked skeleton.
+  std::atomic<int> real_detected_count{0};
+  std::atomic<int> real_tracked_count{0};
   bool sensor_initialized = false;
   std::chrono::steady_clock::time_point last_init_attempt{};
   std::chrono::steady_clock::time_point last_init_fail_log{};
@@ -507,6 +515,7 @@ bool TryActivateRealKinectLocked(BridgeState& st, rex::u32 guest_flags, bool ena
   }
   st.consecutive_real_errors = 0;
   st.logged_real_tracked = false;
+  st.logged_real_detected = false;
   REXLOG_INFO("Kinect v1 sensor active (Kinect10.dll), sensorCount={}, guestFlags={:#x}{}",
               count, guest_flags, enable_skeleton ? " [hot-plug]" : "");
   return true;
@@ -1614,6 +1623,9 @@ rex::u32 GetNextSkeletonFrame([[maybe_unused]] rex::u32 wait_ms, XboxNuiSkeleton
       st.using_virtual.store(true, std::memory_order_release);
       st.consecutive_real_errors = 0;
       st.logged_real_tracked = false;
+      st.logged_real_detected = false;
+      st.real_detected_count.store(0, std::memory_order_release);
+      st.real_tracked_count.store(0, std::memory_order_release);
       {
         std::lock_guard<std::mutex> hud_lock(st.hud_mutex);
         st.hud_state = {};
@@ -1633,6 +1645,12 @@ rex::u32 GetNextSkeletonFrame([[maybe_unused]] rex::u32 wait_ms, XboxNuiSkeleton
         if (ts == 2u) {
           ++tracked;
         }
+      }
+      st.real_detected_count.store(detected, std::memory_order_release);
+      st.real_tracked_count.store(tracked, std::memory_order_release);
+      if (detected > 0 && !st.logged_real_detected) {
+        st.logged_real_detected = true;
+        REXLOG_INFO("Real Kinect v1 sees a player: detected={}, tracked={}", detected, tracked);
       }
       if (tracked > 0 && !st.logged_real_tracked) {
         st.logged_real_tracked = true;
@@ -1666,6 +1684,8 @@ rex::u32 GetNextSkeletonFrame([[maybe_unused]] rex::u32 wait_ms, XboxNuiSkeleton
     return kNuiErrFrameNoData;
   }
   st.last_virtual_frame = now;
+  st.real_detected_count.store(0, std::memory_order_release);
+  st.real_tracked_count.store(0, std::memory_order_release);
   *out_frame = {};
   PopulateVirtualSkeletonFrame(st, *out_frame, elapsed_ms, now);
   static std::atomic_flag delivered_virtual;
@@ -1727,6 +1747,18 @@ bool IsUsingVirtualKinect() {
   auto& st = State();
   return st.force_virtual_kinect.load(std::memory_order_relaxed) ||
          st.using_virtual.load(std::memory_order_acquire);
+}
+
+bool HasRealDetectedSkeleton() {
+  auto& st = State();
+  return !IsUsingVirtualKinect() &&
+         st.real_detected_count.load(std::memory_order_acquire) > 0;
+}
+
+bool HasRealTrackedSkeleton() {
+  auto& st = State();
+  return !IsUsingVirtualKinect() &&
+         st.real_tracked_count.load(std::memory_order_acquire) > 0;
 }
 
 bool ConsumeVirtualWaveTrigger() {

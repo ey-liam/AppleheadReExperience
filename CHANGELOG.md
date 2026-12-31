@@ -4,6 +4,18 @@ Todas las compilaciones actuales corresponden a fase **Alpha temprana** (enfoque
 
 ---
 
+## `[0.1.0-alpha.14]` — 2026-12-31
+
+### Kinect real: el juego ya acepta al jugador (PlaySpace y postura) y se puede jugar de verdad
+
+- **Por qué no bastaba con que el sensor siguiera al jugador:** en las sesiones reales el host entregaba `tracked=1` y píxeles de jugador, pero las comprobaciones internas del juego `sub_82F5C000` (PlaySpace), `sub_82F61B30` (postura erguida) y `sub_82F61EC8` (de frente) devolvían `0` para el esqueleto real (igual que para el muñeco virtual: dependen de estado interno del tracker que la emulación no rellena). El juego rechazaba al jugador real, no seleccionaba jugador activo y no armaba los gestos de saludo/menú. Los tres detours de `AppleheadReExperience_hooks.cpp` ahora devuelven `1` cuando el sensor real tiene un jugador **detectado** (PlaySpace) o **rastreado** (`tracked=2`, postura), igual que ya se hacía en Virtual Kinect.
+- **PlaySpace acepta desde el primer `detected`:** la primera comprobación del juego podía ocurrir ~66 ms antes de que el host entregara el esqueleto `tracked` (log `_050`: `PlaySpace ... forced=false` a las 00:04:34.222 y `tracking player skeleton ... tracked=1` a las 00:04:34.288). Ese primer `0` dejaba el título mostrando «Entra en el área de juego». Ahora la aceptación usa el recuento de esqueletos **detectados** en el último frame real (`HasRealDetectedSkeleton`), y las comprobaciones de postura usan los **rastreados** (`HasRealTrackedSkeleton`).
+- **Verificado en vivo (log `_050`, 00:04:26–00:15:11, ~11 min, cierre normal sin crash):** sensor real activo con streams de color (640×480) y profundidad (320×240), el juego muestra al jugador «Liam», el sensor lo rastrea (`tracked=1`) con 6 000–30 000 píxeles de jugador en profundidad, se supera la intro y el título, se entra al menú y a una partida (juicio «BUENO» en pantalla), aparece el menú de pausa («SEGUIR JUGANDO») y el juego se cierra limpiamente.
+- **Diagnóstico útil en el log:** primera detección de jugador (`Real Kinect v1 sees a player`), primeras 4 comprobaciones de PlaySpace y 3 de postura con `forced=`, y primer saludo reconocido por el detector del propio juego (`Wave gesture recognised by the game (orig=1, ...)`) además de los disparos sintéticos de Virtual Kinect. `DepthRefine` recibió el buffer real (`CamToolsDepthRefine: populated frame depth buffer @ ... w=320`).
+- **Versión de recursos corregida:** `resources/applehead.rc` llevaba `FILEVERSION 0,1,0,6`; ahora coincide con la versión (`0,1,0,14`).
+
+---
+
 ## `[0.1.0-alpha.13]` — 2026-12-30
 
 ### Streams con el mapeo correcto (color/depth intercambiados) y backoff de inicialización

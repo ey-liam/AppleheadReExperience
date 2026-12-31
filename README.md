@@ -34,7 +34,7 @@
 🎤 **Sing with** the Kinect array, your laptop microphone or any USB mic: pick it in
 **Configuración → Audio → Micrófono para cantar** (applies on next launch).
 
-> ⚠️ **Alpha software.** This is an early alpha (`v0.1.0-alpha.8`): most of the game is playable, but bugs remain.
+> ⚠️ **Alpha software.** This is an early alpha (`v0.1.0-alpha.14`): most of the game is playable, but bugs remain.
 > See [known issues](#-known-issues).
 
 ## ✨ What you get
@@ -133,8 +133,9 @@ share the game's own files.
 
 - 🎤 **To sing well:** in `Audio`, pick your mic and set the gain until the game hears you clearly; laptop mics
   usually need +6/+12 dB. Changes here apply on next launch.
-- 🕺 **For the Kinect to see you:** 1.8–2.5 m away, full body in frame, and `Forzar Virtual Kinect` **off** in
-  `Kinect y Controles`. The HUD label tells you what the sensor sees.
+- 🕺 **For the Kinect to see you:** 1.5–2.5 m away, facing the sensor with your body in frame, and
+  `Forzar Virtual Kinect` **off** in `Kinect y Controles`. The HUD label tells you what the sensor sees
+  (`Kinect (detectado)` while it finds you, `Kinect (N jug.)` once it tracks your skeleton).
 - 📺 **For 60 FPS on integrated graphics:** Gráficos → Escala de render `1.0x` + SMAA + NIS, and
   `Escala 3D` at 85% if needed. Live effects in `Efectos` (blur/reflections off) are free FPS.
 - 🛡️ **"Windows protected your PC"?** Builds are not company-signed. Click **More info → Run anyway**.
@@ -154,8 +155,9 @@ it happens there too.
 ## ⚠️ Known issues
 
 - 🌐 The original Xbox Live / online features do not exist here (local play only).
-- 🕺 The player-projection silhouette with a real Kinect is new in Alpha.7/8: depth and color frames are delivered
-  and the skeleton is tracked, but the visual result still needs on-camera verification and tuning.
+- 🕺 The player-projection silhouette with a real Kinect is still being polished: depth and color frames are
+  delivered (corrected in Alpha.13), the game accepts and tracks the real player (Alpha.14, verified in live play),
+  and the visual result in song select still needs on-camera tuning.
 - 🎤 Singing pitch scoring with arbitrary PC/USB microphones is not yet fully validated; Virtual Kinect has no
   player video (by design — no camera).
 - 📦 No portable `.zip` release yet (source-only pre-releases for now); Kinect v2/webcam and `--prepare` ISO
