@@ -163,7 +163,7 @@ struct BridgeState {
   bool logged_real_tracked = false;
   bool sensor_initialized = false;
   std::chrono::steady_clock::time_point last_init_attempt{};
-  std::chrono::steady_clock::time_point last_init_fail_log{}
+  std::chrono::steady_clock::time_point last_init_fail_log{};
   std::chrono::steady_clock::time_point init_time{};
   std::chrono::steady_clock::time_point last_virtual_frame{};
   rex::u32 frame_number = 0;

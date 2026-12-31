@@ -1,5 +1,5 @@
 diff --git a/src/kernel/usb_microphones.cpp b/src/kernel/usb_microphones.cpp
-index c0478dde..207da7d0 100644
+index c0478dde..1a8761dd 100644
 --- a/src/kernel/usb_microphones.cpp
 +++ b/src/kernel/usb_microphones.cpp
 @@ -1,4 +1,4 @@
@@ -8,7 +8,15 @@ index c0478dde..207da7d0 100644
   * @file        kernel/usb_microphones.cpp
   * @brief       The title's USB microphones (see kernel/usb_microphones.h)
   *
-@@ -174,7 +174,7 @@ void UsbMicrophones::Shutdown() {
+@@ -135,6 +135,7 @@ Result<void> UsbMicrophones::Setup() {
+   GuestAddressSpace* memory = StateOf(runtime_).GetAddressSpace();
+   packet_statuses_ptr_ = memory->SystemHeapAlloc(kMaxPackets * 4);
+   packet_lengths_ptr_ = memory->SystemHeapAlloc(kMaxPackets * 2);
++  request_snapshot_ptr_ = memory->SystemHeapAlloc(64);
+   std::memset(Translate(packet_statuses_ptr_), 0, kMaxPackets * 4);
+ 
+   RefreshPresence();
+@@ -174,7 +175,7 @@ void UsbMicrophones::Shutdown() {
      worker_thread_ = 0;
    }
    {
@@ -17,7 +25,18 @@ index c0478dde..207da7d0 100644
      for (Slot& slot : slots_) {
        slot.recording.reset();
        slot.reads.clear();
-@@ -195,7 +195,7 @@ IUsbMicrophones::Presence UsbMicrophones::GetContext(u32 index, u32* out_context
+@@ -185,8 +186,10 @@ void UsbMicrophones::Shutdown() {
+     GuestAddressSpace* memory = StateOf(runtime_).GetAddressSpace();
+     memory->SystemHeapFree(packet_statuses_ptr_);
+     memory->SystemHeapFree(packet_lengths_ptr_);
++    memory->SystemHeapFree(request_snapshot_ptr_);
+     packet_statuses_ptr_ = 0;
+     packet_lengths_ptr_ = 0;
++    request_snapshot_ptr_ = 0;
+   }
+   enabled_ = false;
+ }
+@@ -195,7 +198,7 @@ IUsbMicrophones::Presence UsbMicrophones::GetContext(u32 index, u32* out_context
    if (!enabled_ || index >= kCount || !slots_[index].configured) {
      return IUsbMicrophones::Presence::kNotConfigured;
    }
@@ -26,7 +45,7 @@ index c0478dde..207da7d0 100644
    const Slot& slot = slots_[index];
    if (!slot.present) {
      return IUsbMicrophones::Presence::kDisconnected;
-@@ -212,7 +212,7 @@ X_STATUS UsbMicrophones::Request(u32 request_ptr) {
+@@ -212,7 +215,7 @@ X_STATUS UsbMicrophones::Request(u32 request_ptr) {
    const u16 code = memory::load_and_swap<u16>(block + kOffsetCode);
    const u16 handle = memory::load_and_swap<u16>(block + kOffsetHandle);
  
@@ -35,7 +54,7 @@ index c0478dde..207da7d0 100644
    Slot* slot = nullptr;
    for (Slot& candidate : slots_) {
      if (candidate.present && candidate.handle == handle) {
-@@ -285,7 +285,7 @@ void UsbMicrophones::WorkerMain() {
+@@ -285,7 +288,7 @@ void UsbMicrophones::WorkerMain() {
  
      {
        // Reads of a device that went away end with an error, as on the console.
@@ -44,7 +63,7 @@ index c0478dde..207da7d0 100644
        for (Slot& slot : slots_) {
          if (!slot.present || !slot.open) {
            std::ranges::move(slot.reads, std::back_inserter(failed_reads));
-@@ -303,7 +303,7 @@ void UsbMicrophones::WorkerMain() {
+@@ -303,7 +306,7 @@ void UsbMicrophones::WorkerMain() {
      for (;;) {
        Pending pending;
        {
@@ -53,7 +72,7 @@ index c0478dde..207da7d0 100644
          if (pending_.empty()) {
            break;
          }
-@@ -313,7 +313,7 @@ void UsbMicrophones::WorkerMain() {
+@@ -313,7 +316,7 @@ void UsbMicrophones::WorkerMain() {
        Complete(pending);
      }
  
@@ -62,7 +81,7 @@ index c0478dde..207da7d0 100644
      for (Slot& slot : slots_) {
        while (CompleteRead(slot, lock)) {}
      }
-@@ -330,7 +330,7 @@ void UsbMicrophones::RefreshPresence() {
+@@ -330,7 +333,7 @@ void UsbMicrophones::RefreshPresence() {
          (IsDefault(slot.device) ? !devices.empty()
                                  : std::ranges::find(devices, slot.device) != devices.end());
    }
@@ -71,7 +90,7 @@ index c0478dde..207da7d0 100644
    for (u32 i = 0; i < kCount; ++i) {
      Slot& slot = slots_[i];
      if (present[i] == slot.present) {
-@@ -376,8 +376,12 @@ bool UsbMicrophones::OpenRecording(Slot& slot) {
+@@ -376,8 +379,12 @@ bool UsbMicrophones::OpenRecording(Slot& slot) {
  
  void UsbMicrophones::Complete(const Pending& pending) {
    X_STATUS status = X_STATUS_SUCCESS;
@@ -85,7 +104,7 @@ index c0478dde..207da7d0 100644
      Slot& slot = slots_[pending.slot];
      u8* block = Translate(pending.request_ptr);
      // A block the title used again before its request ended (The Beatles: Rock Band sets the
-@@ -481,7 +485,7 @@ X_STATUS UsbMicrophones::Control(Slot& slot, u32 request_ptr) {
+@@ -481,7 +488,7 @@ X_STATUS UsbMicrophones::Control(Slot& slot, u32 request_ptr) {
    return X_STATUS_SUCCESS;
  }
  
@@ -94,7 +113,7 @@ index c0478dde..207da7d0 100644
    if (slot.reads.empty() || !slot.recording) {
      return false;
    }
-@@ -495,6 +499,17 @@ bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock
+@@ -495,6 +502,17 @@ bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock
    }
    const u32 request_ptr = slot.reads.front();
    u8* block = Translate(request_ptr);
@@ -112,7 +131,7 @@ index c0478dde..207da7d0 100644
    const u32 count = memory::load_and_swap<u32>(block + kOffsetCount);
    const u32 buffer_ptr = memory::load_and_swap<u32>(block + kOffsetArgument);
    const u32 frames = count * (slot.packet_bytes / 2);
-@@ -569,7 +584,13 @@ bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock
+@@ -569,11 +587,27 @@ bool UsbMicrophones::CompleteRead(Slot& slot, std::unique_lock<std::mutex>& lock
  void UsbMicrophones::CallCompletion(u32 request_ptr, X_STATUS status, u32 statuses_ptr,
                                      u32 lengths_ptr) {
    const u32 routine = memory::load_and_swap<u32>(Translate(request_ptr) + kOffsetRoutine);
@@ -126,9 +145,24 @@ index c0478dde..207da7d0 100644
 +      !StateOf(runtime_).GetAddressSpace()->IsAddressMapped(context)) {
      return;
    }
++  // Applehead patch: hand the routine a stable snapshot of the request block instead of
++  // the live block. MJ's library reuses one control block from its audio thread every
++  // few ms; the routine reads context/fields from it while that thread rewrites it, which
++  // occasionally yielded a null context and crashed the worker (logs _027/_040/_044).
++  // The snapshot is refreshed per completion (completions are serialized on this worker).
++  u32 arg_request = request_ptr;
++  if (request_snapshot_ptr_) {
++    std::memcpy(Translate(request_snapshot_ptr_), Translate(request_ptr), 48);
++    arg_request = request_snapshot_ptr_;
++  }
    // routine(request, status, the packets' statuses, the packets' lengths); the last two for reads.
+-  u64 args[] = {request_ptr, static_cast<u32>(status), statuses_ptr, lengths_ptr};
++  u64 args[] = {arg_request, static_cast<u32>(status), statuses_ptr, lengths_ptr};
+   StateOf(runtime_).GetFunctionDispatcher()->Execute(
+       KernelThread::GetCallingThread()->GetThreadState(), routine, args, std::size(args));
+ }
 diff --git a/src/kernel/usb_microphones.h b/src/kernel/usb_microphones.h
-index b345e8a3..7f3f9aa0 100644
+index b345e8a3..62965aa0 100644
 --- a/src/kernel/usb_microphones.h
 +++ b/src/kernel/usb_microphones.h
 @@ -1,4 +1,4 @@
@@ -146,7 +180,7 @@ index b345e8a3..7f3f9aa0 100644
    void CallCompletion(u32 request_ptr, X_STATUS status, u32 statuses_ptr, u32 lengths_ptr);
    X_STATUS Control(Slot& slot, u32 request_ptr);
    u8* Translate(u32 address) const;
-@@ -105,7 +105,7 @@ class UsbMicrophones final : public NonCopyable {
+@@ -105,13 +105,14 @@ class UsbMicrophones final : public NonCopyable {
    bool in_turn_ = false;
    bool ending_read_ = false; /**< A read's completion routine is running. */
  
@@ -155,3 +189,10 @@ index b345e8a3..7f3f9aa0 100644
    std::array<Slot, kCount> slots_;
    std::deque<Pending> pending_;
    u16 next_handle_ = 1;
+   bool stale_logged_ = false;
+   u32 packet_statuses_ptr_ = 0;
+   u32 packet_lengths_ptr_ = 0;
++  u32 request_snapshot_ptr_ = 0;  // Applehead patch: stable copy of the request block per completion
+ 
+   std::atomic<bool> worker_running_{false};
+   std::unique_ptr<platform::Event> work_event_;

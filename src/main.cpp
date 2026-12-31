@@ -905,14 +905,13 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     ApplyAudioInitSettings(initial_audio_dev, initial_audio_ch, initial_audio_mode,
                            rex::SettingLayer::kTitle);
 
-    // USB singing microphone: the SDK default is "" (disabled), which left the game with
-    // no mic at all. Default to the Windows recording device (laptop/USB mic) unless the
-    // user explicitly saved "none" (Desactivado in Configuración → Audio).
+    // USB singing microphone: DISABLED by default (alpha.13). With it on, the game's own
+    // MicThread (Dare/XACT3) crashes ~40 s into menu lecturas de paquetes (guest read 0x0
+    // at 82680714, logs _042/_044) regardless of the SDK-side guards. The user can enable
+    // a device in Configuración → Audio (applies on next launch) once that path is fixed.
     const std::string initial_mic =
         ReadSavedSectionSetting(cfg_path, "apu", "usb_microphone_1", "");
-    if (initial_mic.empty()) {
-      ApplyRegistryText(rex::SettingLayer::kTitle, "apu.usb_microphone_1", "default");
-    } else if (initial_mic == "none") {
+    if (initial_mic.empty() || initial_mic == "none") {
       ApplyRegistryText(rex::SettingLayer::kTitle, "apu.usb_microphone_1", "");
     } else {
       ApplyRegistryText(rex::SettingLayer::kTitle, "apu.usb_microphone_1", initial_mic);
@@ -2509,14 +2508,14 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
           .get = [&audio_settings, mic_values]() -> rex::i32 {
             const std::string cur = audio_settings.usb_microphone_1.Get();
             if (cur.empty()) {
-              return 1;  // unset behaves as Windows Default (see OnConfigure)
+              return 0;  // unset = Desactivado (see OnConfigure)
             }
             for (size_t i = 0; i < mic_values.size(); ++i) {
               if (cur == mic_values[i]) {
                 return static_cast<rex::i32>(i);
               }
             }
-            return 1;
+            return 0;
           },
           .set = [this, &audio_settings, mic_values](rex::i32 idx) {
             if (mic_values.empty()) {
@@ -2529,7 +2528,7 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
               pending_restart_ = true;
             }
           },
-          .default_index = 1,
+          .default_index = 0,
           .help = es ? "El juego solo ve un micrófono USB de Xbox 360: este selector elige qué "
                        "dispositivo real de Windows se mapea a él (el de tu laptop, uno USB o "
                        "el arreglo del Kinect). 'Predeterminado' sigue al de Windows. El cambio "

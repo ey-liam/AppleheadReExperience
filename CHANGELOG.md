@@ -12,6 +12,9 @@ Todas las compilaciones actuales corresponden a fase **Alpha temprana** (enfoque
 - **Revierte el lock sostenido durante la rutina del micrófono (Alpha.12):** causó el crash del hilo `MicThread` del juego (`SimpList` llena, lectura guest `0x0`, log `_042`) al bloquear los *polls* de estado de su hilo de audio. Se mantienen las guardas (bloque válido, `count≤64`, rutina en rango y contexto mapeado/no nulo) sin sostener el lock durante la ejecución guest.
 - **Backoff de `NuiInitialize`:** tras fallos repetidos (sensor ausente o cámara USB en estado Error), se reintenta como máximo cada 10 s y el aviso se throttlea a 30 s, en vez de martillar el dispositivo cada 2 s. Se recuerda si el sensor ya quedó inicializado para no re-inicializar en cada intento de hot-plug.
 
+- **Crash del `MicThread` del juego con el micrófono activo (logs `_042/_044`):** con lecturas USB fluyendo, el Dare/XACT3 del juego cae a los ~40 s (lectura guest `0x0` en `82680714`, hilo MicThread) aunque el worker del SDK ya no crashea. El SDK ahora entrega a la rutina una **foto estable del bloque** de petición (`request_snapshot_ptr_`) en vez del bloque vivo que el juego reescribe, pero el crash del lado del juego persiste. Por estabilidad, el micrófono USB vuelve a **desactivado por defecto** (como en Alpha.6); sigue disponible en `Configuración → Audio → Micrófono para cantar` (aplica al reiniciar) bajo riesgo conocido hasta resolver la ruta XACT3/voz del juego.
+- Fix de compilación Alpha.13 (`;` en `BridgeState`): el primer tag `v0.1.0-alpha.13` se rehízo sobre el commit corregido.
+
 > ⚠️ Nota de hardware (sesión de diagnóstico 2026-12-30): la cámara del Kinect quedó en estado **Error** en el Administrador de dispositivos (`USB\VID_045E&PID_02AE`, `NuiInitialize=0x83010007` con cualquier flag). Si te pasa, desconecta el cable USB/alimentación del Kinect 10 s y vuelve a conectarlo para que se re-enumere; ningún código puede recuperarla por software sin elevación.
 
 ---
