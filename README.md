@@ -90,7 +90,7 @@
 
 ## Contribuidor
 
-- **Liam** ([@ey-liam](https://github.com/ey-liam)) — Creador y único contribuidor del proyecto.
+- **Liam** ([@ey-liam](https://github.com/ey-liam)) — Creador del proyecto.
 
 ---
 
