@@ -1,46 +1,45 @@
-# Archivos propios del juego (el usuario aporta su propia copia legal; ver assets/README.md)
 assets/*
 !assets/README.md
 
-# Código generado por el recompilador durante el build
 generated/
-
-# Salidas de compilación
 out/
 build/
+dist/
+release_pkg/
+update_staging/
+recompdata/
 
-# Herramientas locales, capturas de RenderDoc y notas privadas
 tools/
 captures/
 local_docs/
 
-# Logs e imágenes/ejecutables de consola que jamás deben subirse al repo
 *.log
 *.iso
 *.xex
 *.xcp
 *.god
 *.lnk
+*.zip
+*.7z
+*.rar
 
-# Extensiones propietarias del juego en cualquier ruta (assets/ ya está bloqueada)
 *.bik
 *.lin
 *.pk
 *.spk
 *.lpk
 
-# DLLs propietarias: nunca redistribuir (Kinect/DLSS se cargan desde el sistema del usuario)
 Kinect*.dll
 nvngx*.dll
 
-# Runtime local junto al ejecutable (texturas, volcado, guardado, configuración)
+mods/
 textures/
 texture_dump/
 user/
 logs/
 AppleheadReExperience.toml
+prepared.toml
 
-# IDE / CMake local
 .vs/
 CMakeUserPresets.json
 *.user

@@ -1,4 +1,6 @@
 #include "kinect_nui_bridge.h"
+#include "applehead_gfx_hooks.h"
+#include "shape360_menu_mod.h"
 
 #include <algorithm>
 #include <array>
@@ -49,8 +51,6 @@ using FnNuiTransformSmooth = HRESULT(__stdcall*)(WinNuiSkeletonFrame* pSkeletonF
 using FnNuiCameraElevationGetAngle = HRESULT(__stdcall*)(LONG* plAngleDegrees);
 using FnNuiCameraElevationSetAngle = HRESULT(__stdcall*)(LONG lAngleDegrees);
 
-// Host (Kinect for Windows SDK v1.8, x64) image-stream structs: NUI_IMAGE_FRAME (48 bytes),
-// INuiFrameTexture COM vtable, NUI_LOCKED_RECT and NUI_SURFACE_DESC (NuiImageCamera.h/NuiSensor.h).
 struct WinNuiLockedRect {
   int32_t pitch;
   int32_t size;
@@ -129,8 +129,14 @@ struct ActiveMenuSnapshot {
   bool any_hovered = false;
 };
 
-// One guest NuiImageStreamOpen call: host stream handle plus the synthesized guest
-// NUI_IMAGE_FRAME / INuiFrameTexture objects and double pixel buffers allocated on the guest heap.
+struct ImageStreamSlot {
+  rex::u32 entry_addr = 0;
+  rex::u32 frame_addr = 0;
+  rex::u32 texture_addr = 0;
+  rex::u32 pixels_addr = 0;
+  rex::u32 orig_fetch_dw0 = 0;
+};
+
 struct ImageStreamState {
   rex::u32 guest_handle = 0;
   rex::u32 guest_type = 0;
@@ -138,14 +144,17 @@ struct ImageStreamState {
   rex::u32 width = 0;
   rex::u32 height = 0;
   rex::u32 pitch = 0;
-  rex::u32 buffer_size = 0;
-  rex::u32 guest_frame = 0;
-  rex::u32 guest_texture = 0;
-  rex::u32 guest_pixels[2] = {0, 0};
-  int pixel_swap = 0;
+  rex::u32 bytes_per_frame = 0;
+  rex::u32 d3dfmt = 0;
+  rex::u32 fetch_format = 0;
+  rex::u32 fetch_endian = 0;
+  rex::u32 fetch_pitch_bytes = 0;
+  std::vector<ImageStreamSlot> slots;
+  size_t next_slot = 0;
   rex::u32 frame_number = 0;
   rex::u32 last_player_pixels = 0;
   int64_t last_player_log_ms = -5000;
+  int64_t last_synthetic_ms = -5000;
   bool logged_first = false;
 #ifdef _WIN32
   HANDLE host_handle = nullptr;
@@ -162,11 +171,7 @@ struct BridgeState {
   int consecutive_real_errors = 0;
   bool logged_real_tracked = false;
   bool logged_real_detected = false;
-  // Number of host-detected (state >= 1) and host-tracked (state 2) skeletons in the
-  // last real frame. Used by the PlaySpace / upright / facing detours to accept a real
-  // player the same way the virtual player is accepted (the game's own checks also
-  // reject our synthetic pose). PlaySpace only needs a detected body; the pose checks
-  // need a fully tracked skeleton.
+
   std::atomic<int> real_detected_count{0};
   std::atomic<int> real_tracked_count{0};
   bool sensor_initialized = false;
@@ -176,19 +181,25 @@ struct BridgeState {
   std::chrono::steady_clock::time_point last_virtual_frame{};
   rex::u32 frame_number = 0;
 
-  // Settings (written by TitleApp config callbacks, read without taking mutex)
   std::atomic<bool> using_virtual{true};
   std::atomic<bool> force_virtual_kinect{false};
-  std::atomic<bool> auto_skip_intro{true};
+  std::atomic<bool> auto_skip_intro{false};
   std::atomic<bool> auto_start_title{false};
   std::atomic<bool> mouse_cursor_control{true};
   std::atomic<bool> log_menu_buttons{false};
+  std::atomic<bool> test_camera_silhouette{false};
+  std::atomic<bool> has_real_depth_frame{false};
+  std::atomic<rex::u8> controller_glyph{0};
+  std::atomic<int> last_physical_count{0};
+  std::atomic<int> cached_elevation_deg{0};
   std::atomic<rex::i64> last_menu_log_ms{-5000};
   std::atomic<bool> auto_skip_fired{false};
   std::atomic<bool> auto_start_fired{false};
   std::atomic<bool> auto_guide_fired{false};
   std::atomic<bool> auto_settings_fired{false};
   std::atomic<bool> f2_was_down{false};
+  std::atomic<bool> y_was_down{false};
+  std::atomic<bool> wave_key_was_down{false};
   std::atomic<bool> back_was_down{false};
   std::atomic<bool> hud_pointer_captured{false};
   std::atomic<bool> manual_wave_consume{false};
@@ -198,21 +209,23 @@ struct BridgeState {
   std::atomic<rex::i64> last_wave_trigger_ms{-5000};
   std::atomic<rex::i64> last_guide_trigger_ms{-5000};
   std::atomic<rex::i64> last_overlay_open_ms{-5000};
+  std::chrono::steady_clock::time_point opciones_dwell_start{};
+  rex::i64 last_opciones_trigger_ms{-5000};
 
-  // UI callbacks (leaf lock; copied out before invoking)
   std::mutex ui_cb_mutex;
   std::function<void()> open_settings_cb;
+  std::function<void()> open_kinect_tuner_cb;
   std::function<bool()> is_overlay_open_cb;
 
-  // Active radial menu telemetry (leaf lock; updated by sub_82DFFC00 hook)
+  std::mutex preview_mutex;
+  KinectPreviewSnapshot preview_snap{};
+
   std::mutex menu_mutex;
   std::array<MenuButtonEntry, 32> menu_buttons{};
 
-  // HUD state (leaf lock; read on UI thread)
   std::mutex hud_mutex;
   VirtualHudState hud_state{};
 
-  // Dedicated 30 Hz NuiSetFrameEndEvent ticker
   std::mutex ticker_mutex;
   std::condition_variable ticker_cv;
   std::atomic<bool> ticker_running{false};
@@ -238,6 +251,7 @@ struct BridgeState {
   std::map<rex::u32, ImageStreamState> image_streams;
   std::atomic<rex::u32> current_depth_pixels{0};
   std::atomic<rex::u32> current_depth_width{0};
+  std::atomic<rex::u32> current_depth_stride_px{0};
 };
 
 BridgeState& State() {
@@ -261,7 +275,7 @@ void YetiRangeToElevDeg(bool is_right, float a, float b, float& out_elev, float&
       }
     }
     const float mid = 0.5f * (a + b);
-    // Yeti left-side radial angles increase downward across 180 deg (+elev above, -elev below).
+
     float elev = mid - 180.0f;
     while (elev > 180.0f) elev -= 360.0f;
     while (elev <= -180.0f) elev += 360.0f;
@@ -280,7 +294,7 @@ void YetiRangeToElevDeg(bool is_right, float a, float b, float& out_elev, float&
       }
     }
     const float mid = 0.5f * (a + b);
-    // Yeti right-side radial angles map negative angles upward (+elev) and positive angles down.
+
     out_elev = -mid;
     out_half_span = 0.5f * std::fabs(b - a);
   }
@@ -307,7 +321,7 @@ void DedupeAndSortButtons(std::vector<MenuButtonEntry>& buttons) {
       unique.push_back(candidate);
     }
   }
-  // Sort descending by elevation angle: front() is top button, back() is bottom button.
+
   std::sort(unique.begin(), unique.end(),
             [](const MenuButtonEntry& a, const MenuButtonEntry& b) {
               return a.elev_deg > b.elev_deg;
@@ -340,9 +354,6 @@ ActiveMenuSnapshot QueryActiveButtons(BridgeState& st, std::chrono::steady_clock
   return snap;
 }
 
-// Main Menu radial signature (measured telemetry): two left buttons — ESCUELA MJ at
-// ~+23° (narrow, active) plus the dormant slot at ~+4.5° (state5) — and at least one
-// right button (UN JUGADOR / GRUPO). Used to place the OPCIONES ◆ HUD entry only there.
 bool IsMainMenuSnapshot(const ActiveMenuSnapshot& snap) {
   if (snap.left_buttons.size() != 2 || snap.right_buttons.empty()) {
     return false;
@@ -352,6 +363,57 @@ bool IsMainMenuSnapshot(const ActiveMenuSnapshot& snap) {
       return true;
     }
   }
+  return false;
+}
+
+bool EvaluateKinectOpcionesHover(BridgeState& st, const ActiveMenuSnapshot& menu,
+                                 const XboxNuiSkeletonData& skel, bool on_main_menu,
+                                 bool overlay_open, rex::i64 elapsed_ms,
+                                 std::chrono::steady_clock::time_point now, bool& out_hover,
+                                 float& out_progress) {
+  out_hover = false;
+  out_progress = 0.0f;
+  if (!on_main_menu || overlay_open || menu.any_hovered ||
+      static_cast<rex::u32>(skel.eTrackingState) != 2u ||
+      (elapsed_ms - st.last_opciones_trigger_ms < 2500)) {
+    st.opciones_dwell_start = {};
+    return false;
+  }
+
+  const float sx = static_cast<float>(skel.SkeletonPositions[4].x);
+  const float sy = static_cast<float>(skel.SkeletonPositions[4].y);
+  const float wx = static_cast<float>(skel.SkeletonPositions[6].x);
+  const float wy = static_cast<float>(skel.SkeletonPositions[6].y);
+  const float dx = wx - sx;
+  const float dy = wy - sy;
+  const float dist = std::hypot(dx, dy);
+
+  if (dx <= -0.30f && dist >= 0.34f) {
+    const float elev_deg = std::atan2(dy, -dx) * (180.0f / 3.14159265f);
+    if (elev_deg >= -38.0f && elev_deg <= -3.0f) {
+      out_hover = true;
+      if (st.opciones_dwell_start.time_since_epoch().count() == 0) {
+        st.opciones_dwell_start = now;
+      }
+      const float held_s =
+          static_cast<float>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 now - st.opciones_dwell_start)
+                                 .count()) /
+          1000.0f;
+      out_progress = std::clamp(held_s / 1.0f, 0.0f, 1.0f);
+      if (out_progress >= 1.0f) {
+        st.opciones_dwell_start = {};
+        st.last_opciones_trigger_ms = elapsed_ms;
+        out_progress = 0.0f;
+        REXLOG_INFO("Kinect hand dwell triggered OPCIONES (elev={:.1f} deg, dist={:.2f} m)",
+                    elev_deg, dist);
+        return true;
+      }
+      return false;
+    }
+  }
+
+  st.opciones_dwell_start = {};
   return false;
 }
 
@@ -435,7 +497,7 @@ void EnsureKinectDllLoaded(BridgeState& st) {
       ResolveExport<FnNuiCameraElevationGetAngle>(st.kinect_dll, "NuiCameraElevationGetAngle");
   st.fn_set_angle =
       ResolveExport<FnNuiCameraElevationSetAngle>(st.kinect_dll, "NuiCameraElevationSetAngle");
-  // Image streams are optional: without them the bridge keeps the skeleton-only NO_DATA path.
+
   st.fn_image_open = ResolveExport<FnNuiImageStreamOpen>(st.kinect_dll, "NuiImageStreamOpen");
   st.fn_image_get_next =
       ResolveExport<FnNuiImageStreamGetNextFrame>(st.kinect_dll, "NuiImageStreamGetNextFrame");
@@ -462,8 +524,7 @@ bool TryActivateRealKinectLocked(BridgeState& st, rex::u32 guest_flags, bool ena
     return false;
   }
   if (!st.sensor_initialized) {
-    // Back off failed initializations: hammering a wedged/absent sensor every 2 s keeps
-    // its USB camera in Error state (measured: PID_02AE Error, hr=0x83010007 forever).
+
     const auto now = std::chrono::steady_clock::now();
     if (st.last_init_attempt.time_since_epoch().count() != 0 &&
         std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_init_attempt)
@@ -486,30 +547,24 @@ bool TryActivateRealKinectLocked(BridgeState& st, rex::u32 guest_flags, bool ena
     st.sensor_initialized = true;
   }
   if (enable_skeleton && st.skeleton_enabled && st.fn_skeleton_enable) {
-    const HRESULT hr_skel = st.fn_skeleton_enable(nullptr, static_cast<DWORD>(st.skeleton_flags));
+
+    const DWORD win_skel_flags = static_cast<DWORD>(st.skeleton_flags & ~0x2u);
+    const HRESULT hr_skel = st.fn_skeleton_enable(nullptr, win_skel_flags);
     if (FAILED(hr_skel)) {
       REXLOG_WARN(
           "Real NuiSkeletonTrackingEnable({:#x}) failed on hot-plug ({:#x}); keeping Virtual "
           "fallback",
-          st.skeleton_flags, static_cast<rex::u32>(hr_skel));
+          win_skel_flags, static_cast<rex::u32>(hr_skel));
       if (st.fn_shutdown) {
         st.fn_shutdown();
       }
       st.sensor_initialized = false;
       return false;
     }
-    if (st.fn_set_tracked_skeletons && (st.tracked_ids[0] != 0u || st.tracked_ids[1] != 0u)) {
-      DWORD ids[2] = {st.tracked_ids[0], st.tracked_ids[1]};
-      const HRESULT hr_track = st.fn_set_tracked_skeletons(ids);
-      if (FAILED(hr_track)) {
-        REXLOG_WARN("Real NuiSkeletonSetTrackedSkeletons({:#x}, {:#x}) failed ({:#x})", ids[0],
-                    ids[1], static_cast<rex::u32>(hr_track));
-      }
-    }
   }
   st.mode = NuiMode::kRealKinectV1;
   st.using_virtual.store(false, std::memory_order_release);
-  // Streams opened while virtual (sensor plugged in later) arm now that the sensor is live.
+
   for (auto& entry : st.image_streams) {
     ArmImageStreamLocked(entry.second);
   }
@@ -540,6 +595,9 @@ bool IsUserWaveKeyHeld() {
   if (!GetForegroundGameWindow()) {
     return false;
   }
+  if (applehead::gfx::IsFreeCameraEnabled()) {
+    return false;
+  }
   return (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0 ||
          (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0 ||
          (GetAsyncKeyState('W') & 0x8000) != 0;
@@ -550,7 +608,7 @@ bool IsUserWaveKeyHeld() {
 
 bool IsUserWavingInput(bool allow_left_click) {
 #ifdef _WIN32
-  if (!GetForegroundGameWindow()) {
+  if (!GetForegroundGameWindow() || applehead::gfx::IsFreeCameraEnabled()) {
     return false;
   }
   if (IsUserWaveKeyHeld()) {
@@ -561,6 +619,62 @@ bool IsUserWavingInput(bool allow_left_click) {
   (void)allow_left_click;
   return false;
 #endif
+}
+
+void UpdatePreviewFromColor(BridgeState& st, const uint8_t* src, uint32_t src_pitch,
+                            uint32_t width, uint32_t height) {
+  if (!src || width == 0 || height == 0) return;
+  std::lock_guard<std::mutex> lk(st.preview_mutex);
+  for (int py = 0; py < kPreviewHeight; ++py) {
+    const uint32_t sy = (static_cast<uint32_t>(py) * height) / kPreviewHeight;
+    const uint8_t* srow = src + sy * src_pitch;
+    for (int px = 0; px < kPreviewWidth; ++px) {
+      const uint32_t sx = (static_cast<uint32_t>(px) * width) / kPreviewWidth;
+      const uint8_t* p = srow + sx * 4u;
+      const uint32_t abgr = 0xFF000000u | (static_cast<uint32_t>(p[0]) << 16) |
+                            (static_cast<uint32_t>(p[1]) << 8) | p[2];
+      st.preview_snap.color_abgr[static_cast<size_t>(py * kPreviewWidth + px)] = abgr;
+    }
+  }
+  st.preview_snap.has_color_feed = true;
+}
+
+void UpdatePreviewFromDepth(BridgeState& st, const uint16_t* src, uint32_t src_pitch_px,
+                            uint32_t width, uint32_t height, rex::u32 player_pixels) {
+  if (!src || width == 0 || height == 0) return;
+  std::lock_guard<std::mutex> lk(st.preview_mutex);
+  for (int py = 0; py < kPreviewHeight; ++py) {
+    const uint32_t sy = (static_cast<uint32_t>(py) * height) / kPreviewHeight;
+    const uint16_t* srow = src + sy * src_pitch_px;
+    for (int px = 0; px < kPreviewWidth; ++px) {
+      const uint32_t sx = (static_cast<uint32_t>(px) * width) / kPreviewWidth;
+      const uint16_t packed = srow[sx];
+      const size_t idx = static_cast<size_t>(py * kPreviewWidth + px);
+      st.preview_snap.depth_mm[idx] = static_cast<uint16_t>(packed >> 3);
+      st.preview_snap.player_mask[idx] = static_cast<uint8_t>(packed & 7u);
+    }
+  }
+  st.preview_snap.player_pixels = player_pixels;
+  st.preview_snap.has_depth_feed = true;
+}
+
+void UpdatePreviewFromSkeleton(BridgeState& st, const XboxNuiSkeletonData& skel, bool is_real,
+                               int detected, int tracked) {
+  std::lock_guard<std::mutex> lk(st.preview_mutex);
+  st.preview_snap.real_sensor_active = is_real;
+  st.preview_snap.detected_count = detected;
+  st.preview_snap.tracked_count = tracked;
+  const rex::u32 ts = static_cast<rex::u32>(skel.eTrackingState);
+  st.preview_snap.has_skeleton = (ts > 0u);
+  st.preview_snap.player_distance_m =
+      (ts > 0u) ? static_cast<float>(skel.Position.z) : 0.0f;
+  for (size_t j = 0; j < 20; ++j) {
+    st.preview_snap.joints[j][0] = static_cast<float>(skel.SkeletonPositions[j].x);
+    st.preview_snap.joints[j][1] = static_cast<float>(skel.SkeletonPositions[j].y);
+    st.preview_snap.joints[j][2] = static_cast<float>(skel.SkeletonPositions[j].z);
+    st.preview_snap.joint_tracked[j] =
+        static_cast<uint8_t>(static_cast<rex::u32>(skel.eSkeletonPositionTrackingState[j]));
+  }
 }
 
 inline void SetVec4(XboxNuiVector4& dst, float x, float y, float z, float w = 1.0f) {
@@ -574,11 +688,10 @@ void ExtendVirtualArm(XboxNuiSkeletonData& skel, bool is_right, float ux, float 
   const float sx = is_right ? 0.20f : -0.20f;
   const float sy = 0.38f;
   const float sz = 2.53f;
-  const float cy = 0.17f;  // Yeti radial menu vertical pivot in Kinect Y-up meters
+  const float cy = 0.17f;
   const float wrist_r = std::clamp(reach, 0.56f, 0.72f);
   const float hand_r = wrist_r + 0.09f;
 
-  // Keep the active arm on its own side of the torso so radial angles stay well-defined.
   const float side_ux = is_right ? std::max(ux, 0.25f) : std::min(ux, -0.25f);
   const float norm = std::hypot(side_ux, uy);
   const float nx = (norm > 0.001f) ? (side_ux / norm) : (is_right ? 1.0f : -1.0f);
@@ -586,7 +699,7 @@ void ExtendVirtualArm(XboxNuiSkeletonData& skel, bool is_right, float ux, float 
 
   const float wx = nx * wrist_r;
   const float wy = cy + ny * wrist_r;
-  // Compensate Yeti's ~22.6 deg sensor pitch (tan(22.6 deg) ~= 0.416) so pDist stays near 0 mm.
+
   const float wz = sz + (wy - cy) * 0.416f;
 
   const float hx = nx * hand_r;
@@ -612,9 +725,7 @@ void ConvertWinFrameToXbox(const WinNuiSkeletonFrame& src, XboxNuiSkeletonFrame&
   dst.liTimeStamp = (src.liTimeStamp > 0) ? src.liTimeStamp : fallback_ms;
   dst.dwFrameNumber = (src.dwFrameNumber != 0) ? src.dwFrameNumber : fallback_frame_num;
   dst.dwFlags = src.dwFlags;
-  // Floor plane: the host returns w=0 when its floor fit is unavailable, and the game's
-  // PlaySpace check then rejects the player entirely. Synthesize a standard plane
-  // (sensor ~1.05 m above the floor along gravity) in that case, like Virtual Kinect.
+
   float floor_w = src.vFloorClipPlane.w;
   float grav_x = src.vNormalToGravity.x;
   float grav_y = src.vNormalToGravity.y;
@@ -632,7 +743,7 @@ void ConvertWinFrameToXbox(const WinNuiSkeletonFrame& src, XboxNuiSkeletonFrame&
   if (std::fabs(floor_w) < 0.01f) {
     floor_w = grav_y * 1.05f;
   }
-  // The plane normal follows gravity when the host plane is degenerate.
+
   const float plane_len = std::sqrt(src.vFloorClipPlane.x * src.vFloorClipPlane.x +
                                     src.vFloorClipPlane.y * src.vFloorClipPlane.y +
                                     src.vFloorClipPlane.z * src.vFloorClipPlane.z);
@@ -644,9 +755,6 @@ void ConvertWinFrameToXbox(const WinNuiSkeletonFrame& src, XboxNuiSkeletonFrame&
   }
   SetVec4(dst.vNormalToGravity, grav_x, grav_y, grav_z, src.vNormalToGravity.w);
 
-  // Compact tracked skeletons into the front slots: the host SDK may deliver the only
-  // player in slot 4 (measured: DiagRealSkel[4], user=0), but Yeti reads player 0 from
-  // slot 0 — with the raw layout the game saw an empty slot 0 and ignored the sensor.
   int dst_slot = 0;
   for (int i = 0; i < 6; ++i) {
     const WinNuiSkeletonData& s = src.SkeletonData[i];
@@ -678,39 +786,37 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
   SetVec4(dst.vFloorClipPlane, 0.0f, 1.0f, 0.0f, 1.05f);
   SetVec4(dst.vNormalToGravity, 0.0f, 1.0f, 0.0f, 0.0f);
 
-  // Player 0 standing centered ~2.55 m in front of the sensor.
   XboxNuiSkeletonData& skel = dst.SkeletonData[0];
-  skel.eTrackingState = 2u;  // NUI_SKELETON_TRACKED
+  skel.eTrackingState = 2u;
   skel.dwTrackingID = 1u;
   skel.dwEnrollmentIndex = 0u;
   skel.dwUserIndex = 0u;
   SetVec4(skel.Position, 0.0f, 0.0f, 2.55f, 1.0f);
 
-  // Neutral upright pose (joint indices 0..19 match NUI_SKELETON_POSITION_INDEX).
-  SetVec4(skel.SkeletonPositions[0], 0.00f, -0.10f, 2.55f);   // HIP_CENTER
-  SetVec4(skel.SkeletonPositions[1], 0.00f, 0.08f, 2.55f);    // SPINE
-  SetVec4(skel.SkeletonPositions[2], 0.00f, 0.42f, 2.53f);    // SHOULDER_CENTER
-  SetVec4(skel.SkeletonPositions[3], 0.00f, 0.65f, 2.51f);    // HEAD
+  SetVec4(skel.SkeletonPositions[0], 0.00f, -0.10f, 2.55f);
+  SetVec4(skel.SkeletonPositions[1], 0.00f, 0.08f, 2.55f);
+  SetVec4(skel.SkeletonPositions[2], 0.00f, 0.42f, 2.53f);
+  SetVec4(skel.SkeletonPositions[3], 0.00f, 0.65f, 2.51f);
 
-  SetVec4(skel.SkeletonPositions[4], -0.20f, 0.38f, 2.53f);   // SHOULDER_LEFT
-  SetVec4(skel.SkeletonPositions[5], -0.28f, 0.12f, 2.50f);   // ELBOW_LEFT
-  SetVec4(skel.SkeletonPositions[6], -0.32f, -0.12f, 2.45f);  // WRIST_LEFT
-  SetVec4(skel.SkeletonPositions[7], -0.34f, -0.20f, 2.43f);  // HAND_LEFT
+  SetVec4(skel.SkeletonPositions[4], -0.20f, 0.38f, 2.53f);
+  SetVec4(skel.SkeletonPositions[5], -0.28f, 0.12f, 2.50f);
+  SetVec4(skel.SkeletonPositions[6], -0.32f, -0.12f, 2.45f);
+  SetVec4(skel.SkeletonPositions[7], -0.34f, -0.20f, 2.43f);
 
-  SetVec4(skel.SkeletonPositions[8], 0.20f, 0.38f, 2.53f);    // SHOULDER_RIGHT
-  SetVec4(skel.SkeletonPositions[9], 0.28f, 0.16f, 2.47f);    // ELBOW_RIGHT
-  SetVec4(skel.SkeletonPositions[10], 0.32f, -0.04f, 2.41f);  // WRIST_RIGHT
-  SetVec4(skel.SkeletonPositions[11], 0.34f, -0.12f, 2.39f);  // HAND_RIGHT
+  SetVec4(skel.SkeletonPositions[8], 0.20f, 0.38f, 2.53f);
+  SetVec4(skel.SkeletonPositions[9], 0.28f, 0.16f, 2.47f);
+  SetVec4(skel.SkeletonPositions[10], 0.32f, -0.04f, 2.41f);
+  SetVec4(skel.SkeletonPositions[11], 0.34f, -0.12f, 2.39f);
 
-  SetVec4(skel.SkeletonPositions[12], -0.11f, -0.15f, 2.55f);  // HIP_LEFT
-  SetVec4(skel.SkeletonPositions[13], -0.12f, -0.52f, 2.57f);  // KNEE_LEFT
-  SetVec4(skel.SkeletonPositions[14], -0.13f, -0.88f, 2.59f);  // ANKLE_LEFT
-  SetVec4(skel.SkeletonPositions[15], -0.14f, -0.96f, 2.51f);  // FOOT_LEFT
+  SetVec4(skel.SkeletonPositions[12], -0.11f, -0.15f, 2.55f);
+  SetVec4(skel.SkeletonPositions[13], -0.12f, -0.52f, 2.57f);
+  SetVec4(skel.SkeletonPositions[14], -0.13f, -0.88f, 2.59f);
+  SetVec4(skel.SkeletonPositions[15], -0.14f, -0.96f, 2.51f);
 
-  SetVec4(skel.SkeletonPositions[16], 0.11f, -0.15f, 2.55f);   // HIP_RIGHT
-  SetVec4(skel.SkeletonPositions[17], 0.12f, -0.52f, 2.57f);   // KNEE_RIGHT
-  SetVec4(skel.SkeletonPositions[18], 0.13f, -0.88f, 2.59f);   // ANKLE_RIGHT
-  SetVec4(skel.SkeletonPositions[19], 0.14f, -0.96f, 2.51f);   // FOOT_RIGHT
+  SetVec4(skel.SkeletonPositions[16], 0.11f, -0.15f, 2.55f);
+  SetVec4(skel.SkeletonPositions[17], 0.12f, -0.52f, 2.57f);
+  SetVec4(skel.SkeletonPositions[18], 0.13f, -0.88f, 2.59f);
+  SetVec4(skel.SkeletonPositions[19], 0.14f, -0.96f, 2.51f);
 
   const ActiveMenuSnapshot menu = QueryActiveButtons(st, now);
   const bool has_left = !menu.left_buttons.empty();
@@ -748,9 +854,11 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
 
 #ifdef _WIN32
   HWND fg = GetForegroundGameWindow();
+  const bool freecam_active = applehead::gfx::IsFreeCameraEnabled();
   if (overlay_open) {
     st.last_overlay_open_ms.store(elapsed_ms, std::memory_order_relaxed);
     st.f2_was_down.store(true, std::memory_order_relaxed);
+    st.y_was_down.store(true, std::memory_order_relaxed);
     st.back_was_down.store(true, std::memory_order_relaxed);
   } else if (fg) {
     const bool post_overlay_cooldown =
@@ -762,11 +870,17 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
       OpenSettingsMenu();
     }
 
+    const bool y_down = !freecam_active && ((GetAsyncKeyState('Y') & 0x8000) != 0);
+    const bool y_prev = st.y_was_down.exchange(y_down, std::memory_order_relaxed);
+    if (!post_overlay_cooldown && y_down && !y_prev) {
+      OpenKinectTuner();
+    }
+
     const bool back_down =
-        (!hud_captured && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
+        (!freecam_active && !hud_captured && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
         (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0 ||
         (GetAsyncKeyState(VK_BACK) & 0x8000) != 0 ||
-        (GetAsyncKeyState('P') & 0x8000) != 0;
+        (!freecam_active && (GetAsyncKeyState('P') & 0x8000) != 0);
     const bool back_prev = st.back_was_down.exchange(back_down, std::memory_order_relaxed);
 
     if (!post_overlay_cooldown) {
@@ -783,7 +897,12 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
             cursor_nx = static_cast<float>(pt.x) / static_cast<float>(w);
             cursor_ny = static_cast<float>(pt.y) / static_cast<float>(h);
 
-            if (has_left && !has_right) {
+            const bool over_native_opciones =
+                applehead::shape360::IsPointOverNativeOpciones(cursor_nx, cursor_ny);
+
+            if (over_native_opciones) {
+              aim_mouse = false;
+            } else if (has_left && !has_right) {
               mouse_is_right = false;
               aim_mouse = true;
             } else if (has_right && !has_left) {
@@ -804,8 +923,7 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
                   ++narrow_count;
                 }
               }
-              // Wide radial lists (e.g. 0.0±47.0 3-bar mode select) sit visually higher on screen
-              // than discrete main-menu stars; anchor center_ny so visual hover matches 1:1.
+
               const float center_ny =
                   (narrow_count == 0u && !side_btns.empty()) ? 0.28f : 0.40f;
               const float raw_elev =
@@ -865,71 +983,67 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
         }
       }
 
-      if (IsUserWavingInput(/*allow_left_click=*/!hud_captured && !has_menu_buttons &&
+      if (IsUserWavingInput( !hud_captured && !has_menu_buttons &&
                             !aim_mouse)) {
         waving = true;
       }
 
-      k_left =
-          (GetAsyncKeyState(VK_LEFT) & 0x8000) != 0 || (GetAsyncKeyState('A') & 0x8000) != 0;
-      k_right =
-          (GetAsyncKeyState(VK_RIGHT) & 0x8000) != 0 || (GetAsyncKeyState('D') & 0x8000) != 0;
-      k_up = (GetAsyncKeyState(VK_UP) & 0x8000) != 0;
-      k_down = (GetAsyncKeyState(VK_DOWN) & 0x8000) != 0;
+      if (!freecam_active) {
+        k_left =
+            (GetAsyncKeyState(VK_LEFT) & 0x8000) != 0 || (GetAsyncKeyState('A') & 0x8000) != 0;
+        k_right =
+            (GetAsyncKeyState(VK_RIGHT) & 0x8000) != 0 || (GetAsyncKeyState('D') & 0x8000) != 0;
+        k_up = (GetAsyncKeyState(VK_UP) & 0x8000) != 0;
+        k_down = (GetAsyncKeyState(VK_DOWN) & 0x8000) != 0;
 
-      // Quick test dance poses (keys 1-4, Q, E)
-      if ((GetAsyncKeyState('1') & 0x8000) != 0) {
-        // Arms raised V-pose
-        SetVec4(skel.SkeletonPositions[5], -0.34f, 0.54f, 2.39f);
-        SetVec4(skel.SkeletonPositions[6], -0.44f, 0.72f, 2.29f);
-        SetVec4(skel.SkeletonPositions[7], -0.48f, 0.82f, 2.25f);
-        SetVec4(skel.SkeletonPositions[9], 0.34f, 0.54f, 2.39f);
-        SetVec4(skel.SkeletonPositions[10], 0.44f, 0.72f, 2.29f);
-        SetVec4(skel.SkeletonPositions[11], 0.48f, 0.82f, 2.25f);
-      } else if ((GetAsyncKeyState('2') & 0x8000) != 0) {
-        // Fedora lean / right hand to head, left arm out
-        SetVec4(skel.SkeletonPositions[1], -0.05f, 0.08f, 2.55f);
-        SetVec4(skel.SkeletonPositions[2], -0.08f, 0.41f, 2.53f);
-        SetVec4(skel.SkeletonPositions[3], -0.08f, 0.64f, 2.50f);
-        SetVec4(skel.SkeletonPositions[9], 0.24f, 0.56f, 2.37f);
-        SetVec4(skel.SkeletonPositions[10], 0.08f, 0.68f, 2.40f);
-        SetVec4(skel.SkeletonPositions[11], 0.02f, 0.70f, 2.43f);
-        SetVec4(skel.SkeletonPositions[5], -0.40f, 0.32f, 2.47f);
-        SetVec4(skel.SkeletonPositions[6], -0.56f, 0.24f, 2.41f);
-        SetVec4(skel.SkeletonPositions[7], -0.64f, 0.20f, 2.37f);
-      } else if ((GetAsyncKeyState('3') & 0x8000) != 0) {
-        // Point skyward right, left hand on hip
-        SetVec4(skel.SkeletonPositions[9], 0.30f, 0.58f, 2.40f);
-        SetVec4(skel.SkeletonPositions[10], 0.42f, 0.84f, 2.31f);
-        SetVec4(skel.SkeletonPositions[11], 0.46f, 0.94f, 2.27f);
-        SetVec4(skel.SkeletonPositions[5], -0.32f, 0.14f, 2.51f);
-        SetVec4(skel.SkeletonPositions[6], -0.18f, -0.06f, 2.49f);
-        SetVec4(skel.SkeletonPositions[7], -0.14f, -0.10f, 2.51f);
-      } else if ((GetAsyncKeyState('4') & 0x8000) != 0) {
-        // Wide power stance + knee bend
-        SetVec4(skel.SkeletonPositions[0], 0.00f, -0.18f, 2.55f);
-        SetVec4(skel.SkeletonPositions[13], -0.22f, -0.56f, 2.51f);
-        SetVec4(skel.SkeletonPositions[14], -0.28f, -0.90f, 2.59f);
-        SetVec4(skel.SkeletonPositions[15], -0.30f, -0.98f, 2.51f);
-        SetVec4(skel.SkeletonPositions[17], 0.22f, -0.56f, 2.51f);
-        SetVec4(skel.SkeletonPositions[18], 0.28f, -0.90f, 2.59f);
-        SetVec4(skel.SkeletonPositions[19], 0.30f, -0.98f, 2.51f);
-      } else if ((GetAsyncKeyState('Q') & 0x8000) != 0) {
-        // Left hip/arm groove
-        SetVec4(skel.SkeletonPositions[0], -0.12f, -0.10f, 2.55f);
-        SetVec4(skel.SkeletonPositions[5], -0.36f, 0.46f, 2.37f);
-        SetVec4(skel.SkeletonPositions[6], -0.44f, 0.56f, 2.27f);
-        SetVec4(skel.SkeletonPositions[7], -0.48f, 0.62f, 2.23f);
-      } else if ((GetAsyncKeyState('E') & 0x8000) != 0) {
-        // Right hip/arm groove
-        SetVec4(skel.SkeletonPositions[0], 0.12f, -0.10f, 2.55f);
-        SetVec4(skel.SkeletonPositions[9], 0.36f, 0.46f, 2.37f);
-        SetVec4(skel.SkeletonPositions[10], 0.44f, 0.56f, 2.27f);
-        SetVec4(skel.SkeletonPositions[11], 0.48f, 0.62f, 2.23f);
+        if ((GetAsyncKeyState('1') & 0x8000) != 0) {
+          SetVec4(skel.SkeletonPositions[5], -0.34f, 0.54f, 2.39f);
+          SetVec4(skel.SkeletonPositions[6], -0.44f, 0.72f, 2.29f);
+          SetVec4(skel.SkeletonPositions[7], -0.48f, 0.82f, 2.25f);
+          SetVec4(skel.SkeletonPositions[9], 0.34f, 0.54f, 2.39f);
+          SetVec4(skel.SkeletonPositions[10], 0.44f, 0.72f, 2.29f);
+          SetVec4(skel.SkeletonPositions[11], 0.48f, 0.82f, 2.25f);
+        } else if ((GetAsyncKeyState('2') & 0x8000) != 0) {
+          SetVec4(skel.SkeletonPositions[1], -0.05f, 0.08f, 2.55f);
+          SetVec4(skel.SkeletonPositions[2], -0.08f, 0.41f, 2.53f);
+          SetVec4(skel.SkeletonPositions[3], -0.08f, 0.64f, 2.50f);
+          SetVec4(skel.SkeletonPositions[9], 0.24f, 0.56f, 2.37f);
+          SetVec4(skel.SkeletonPositions[10], 0.08f, 0.68f, 2.40f);
+          SetVec4(skel.SkeletonPositions[11], 0.02f, 0.70f, 2.43f);
+          SetVec4(skel.SkeletonPositions[5], -0.40f, 0.32f, 2.47f);
+          SetVec4(skel.SkeletonPositions[6], -0.56f, 0.24f, 2.41f);
+          SetVec4(skel.SkeletonPositions[7], -0.64f, 0.20f, 2.37f);
+        } else if ((GetAsyncKeyState('3') & 0x8000) != 0) {
+          SetVec4(skel.SkeletonPositions[9], 0.30f, 0.58f, 2.40f);
+          SetVec4(skel.SkeletonPositions[10], 0.42f, 0.84f, 2.31f);
+          SetVec4(skel.SkeletonPositions[11], 0.46f, 0.94f, 2.27f);
+          SetVec4(skel.SkeletonPositions[5], -0.32f, 0.14f, 2.51f);
+          SetVec4(skel.SkeletonPositions[6], -0.18f, -0.06f, 2.49f);
+          SetVec4(skel.SkeletonPositions[7], -0.14f, -0.10f, 2.51f);
+        } else if ((GetAsyncKeyState('4') & 0x8000) != 0) {
+          SetVec4(skel.SkeletonPositions[0], 0.00f, -0.18f, 2.55f);
+          SetVec4(skel.SkeletonPositions[13], -0.22f, -0.56f, 2.51f);
+          SetVec4(skel.SkeletonPositions[14], -0.28f, -0.90f, 2.59f);
+          SetVec4(skel.SkeletonPositions[15], -0.30f, -0.98f, 2.51f);
+          SetVec4(skel.SkeletonPositions[17], 0.22f, -0.56f, 2.51f);
+          SetVec4(skel.SkeletonPositions[18], 0.28f, -0.90f, 2.59f);
+          SetVec4(skel.SkeletonPositions[19], 0.30f, -0.98f, 2.51f);
+        } else if ((GetAsyncKeyState('Q') & 0x8000) != 0) {
+          SetVec4(skel.SkeletonPositions[0], -0.12f, -0.10f, 2.55f);
+          SetVec4(skel.SkeletonPositions[5], -0.36f, 0.46f, 2.37f);
+          SetVec4(skel.SkeletonPositions[6], -0.44f, 0.56f, 2.27f);
+          SetVec4(skel.SkeletonPositions[7], -0.48f, 0.62f, 2.23f);
+        } else if ((GetAsyncKeyState('E') & 0x8000) != 0) {
+          SetVec4(skel.SkeletonPositions[0], 0.12f, -0.10f, 2.55f);
+          SetVec4(skel.SkeletonPositions[9], 0.36f, 0.46f, 2.37f);
+          SetVec4(skel.SkeletonPositions[10], 0.44f, 0.56f, 2.27f);
+          SetVec4(skel.SkeletonPositions[11], 0.48f, 0.62f, 2.23f);
+        }
       }
     }
   } else {
     st.f2_was_down.store(false, std::memory_order_relaxed);
+    st.y_was_down.store(false, std::memory_order_relaxed);
     st.back_was_down.store(false, std::memory_order_relaxed);
   }
 #endif
@@ -972,7 +1086,7 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
   }
 
   if (back_gesture) {
-    // Xbox 360 Kinect standard Back/Pause gesture: left arm extended 45 deg down-left.
+
     SetVec4(skel.SkeletonPositions[5], -0.42f, 0.22f, 2.49f);
     SetVec4(skel.SkeletonPositions[6], -0.60f, 0.08f, 2.45f);
     SetVec4(skel.SkeletonPositions[7], -0.68f, 0.02f, 2.43f);
@@ -980,11 +1094,11 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
 
   const float key_mag = std::hypot(key_dx, key_dy);
   if (waving) {
-    const float phase = static_cast<float>(elapsed_ms) * 0.0138f;  // ~2.2 Hz wave
+    const float phase = static_cast<float>(elapsed_ms) * 0.0138f;
     const float swing = std::sin(phase);
-    SetVec4(skel.SkeletonPositions[9], 0.26f + 0.14f * swing, 0.38f, 2.31f);   // ELBOW_RIGHT
-    SetVec4(skel.SkeletonPositions[10], 0.22f + 0.35f * swing, 0.48f, 2.15f);  // WRIST_RIGHT
-    SetVec4(skel.SkeletonPositions[11], 0.20f + 0.45f * swing, 0.52f, 2.07f);  // HAND_RIGHT
+    SetVec4(skel.SkeletonPositions[9], 0.26f + 0.14f * swing, 0.38f, 2.31f);
+    SetVec4(skel.SkeletonPositions[10], 0.22f + 0.35f * swing, 0.48f, 2.15f);
+    SetVec4(skel.SkeletonPositions[11], 0.20f + 0.45f * swing, 0.52f, 2.07f);
   } else if (key_mag > 0.01f) {
     const float ux = key_dx / key_mag;
     const float uy = key_dy / key_mag;
@@ -994,19 +1108,19 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
   } else if (!back_gesture && st.auto_start_title.load(std::memory_order_relaxed)) {
     if (elapsed_ms >= 46500 && elapsed_ms <= 63000) {
       if (elapsed_ms < 49500) {
-        ExtendVirtualArm(skel, /*is_right=*/false, -0.927f, 0.375f, 0.66f);
+        ExtendVirtualArm(skel,  false, -0.927f, 0.375f, 0.66f);
       } else if (elapsed_ms < 53500) {
-        ExtendVirtualArm(skel, /*is_right=*/false, -0.997f, 0.080f, 0.66f);
+        ExtendVirtualArm(skel,  false, -0.997f, 0.080f, 0.66f);
       } else if (elapsed_ms >= 54500 && elapsed_ms < 58000) {
-        ExtendVirtualArm(skel, /*is_right=*/true, 0.914f, 0.407f, 0.66f);
+        ExtendVirtualArm(skel,  true, 0.914f, 0.407f, 0.66f);
       } else if (elapsed_ms >= 58000) {
-        ExtendVirtualArm(skel, /*is_right=*/true, 0.997f, 0.080f, 0.66f);
+        ExtendVirtualArm(skel,  true, 0.997f, 0.080f, 0.66f);
       }
     } else if (elapsed_ms >= 76000 && elapsed_ms <= 83500) {
       if (elapsed_ms < 79500) {
-        ExtendVirtualArm(skel, /*is_right=*/true, 0.914f, 0.407f, 0.66f);
+        ExtendVirtualArm(skel,  true, 0.914f, 0.407f, 0.66f);
       } else {
-        ExtendVirtualArm(skel, /*is_right=*/true, 0.997f, 0.080f, 0.66f);
+        ExtendVirtualArm(skel,  true, 0.997f, 0.080f, 0.66f);
       }
     }
     if (elapsed_ms >= 90000 &&
@@ -1016,7 +1130,7 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
   }
 
   for (int j = 0; j < 20; ++j) {
-    skel.eSkeletonPositionTrackingState[j] = 2u;  // NUI_SKELETON_POSITION_TRACKED
+    skel.eSkeletonPositionTrackingState[j] = 2u;
   }
   skel.dwQualityFlags = 0u;
 
@@ -1038,21 +1152,9 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
   }
 }
 
-// ---- Guest image-frame synthesis (real Kinect depth/color -> guest NUI_IMAGE_FRAME) ----
-// Guest texture object layout (our own INuiFrameTexture): +0 vtable, +4 refcount, +8 width,
-// +12 height, +16 pitch, +20 buffer size, +24 pBits (guest addr), +28 flags word.
-
 rex::u8* GuestBase() {
   auto* rt = REX_RUNTIME();
   return rt ? rt->GetMembase().GetBase() : nullptr;
-}
-
-rex::u32 GuestAlloc(rex::u32 size, rex::u32 alignment = 64) {
-  auto* rt = REX_RUNTIME();
-  if (!rt || !GuestBase()) {
-    return 0;
-  }
-  return rt->GetGuestHeap().SystemHeapAlloc(size, alignment);
 }
 
 template <typename T>
@@ -1068,153 +1170,171 @@ rex::u32 GuestReadU32(rex::u8* base, rex::u32 guest_addr) {
   return static_cast<rex::u32>(*GuestAt<const rex::be_u32>(base, guest_addr));
 }
 
-// INuiFrameTexture guest methods, invoked through guest vtable thunks (AllocateThunk).
-void GuestTextureQueryInterface(PPCContext& ctx, u8* base) {
-  const rex::u32 self = ctx.r3.u32;
-  const rex::u32 ppv = ctx.r5.u32;
-  if (ppv != 0) {
-    GuestWriteU32(base, ppv, self);
+inline uint8_t ClampU8(int v) {
+  return static_cast<uint8_t>(std::clamp(v, 0, 255));
+}
+
+void ConvertColorFrameToGuest(const ImageStreamState& stream, const uint8_t* src,
+                              uint32_t src_pitch, uint8_t* dst) {
+  const uint32_t dst_pitch = stream.fetch_pitch_bytes ? stream.fetch_pitch_bytes : stream.pitch;
+  const uint32_t bpp = (stream.width > 0) ? (stream.pitch / stream.width) : 4u;
+
+  if (bpp == 2u) {
+
+    const bool is_uyvy = (stream.fetch_format == 0x2Au);
+    for (uint32_t y = 0; y < stream.height; ++y) {
+      const uint8_t* srow = src + y * src_pitch;
+      uint8_t* drow = dst + y * dst_pitch;
+      for (uint32_t x = 0; x + 1 < stream.width; x += 2) {
+        const uint8_t b0 = srow[x * 4 + 0];
+        const uint8_t g0 = srow[x * 4 + 1];
+        const uint8_t r0 = srow[x * 4 + 2];
+        const uint8_t b1 = srow[(x + 1) * 4 + 0];
+        const uint8_t g1 = srow[(x + 1) * 4 + 1];
+        const uint8_t r1 = srow[(x + 1) * 4 + 2];
+
+        const uint8_t y0 = ClampU8(((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16);
+        const uint8_t y1 = ClampU8(((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16);
+        const int rm = (r0 + r1) >> 1;
+        const int gm = (g0 + g1) >> 1;
+        const int bm = (b0 + b1) >> 1;
+        const uint8_t u = ClampU8(((-38 * rm - 74 * gm + 112 * bm + 128) >> 8) + 128);
+        const uint8_t v = ClampU8(((112 * rm - 94 * gm - 18 * bm + 128) >> 8) + 128);
+
+        uint8_t c0, c1, c2, c3;
+        if (is_uyvy) {
+          c0 = u; c1 = y0; c2 = v; c3 = y1;
+        } else {
+          c0 = y0; c1 = u; c2 = y1; c3 = v;
+        }
+        uint8_t* out = drow + x * 2;
+        if (stream.fetch_endian == 2u) {
+          out[0] = c3; out[1] = c2; out[2] = c1; out[3] = c0;
+        } else if (stream.fetch_endian == 1u) {
+          out[0] = c1; out[1] = c0; out[2] = c3; out[3] = c2;
+        } else {
+          out[0] = c0; out[1] = c1; out[2] = c2; out[3] = c3;
+        }
+      }
+    }
+    return;
   }
-  ctx.r3.u64 = 0;
-}
 
-void GuestTextureAddRef(PPCContext& ctx, u8* base) {
-  const rex::u32 self = ctx.r3.u32;
-  const rex::u32 refs = GuestReadU32(base, self + 4) + 1;
-  GuestWriteU32(base, self + 4, refs);
-  ctx.r3.u64 = refs;
-}
-
-void GuestTextureRelease(PPCContext& ctx, u8* /*base*/) {
-  // Buffers are owned by the bridge and reused; never actually free here.
-  ctx.r3.u64 = 1;
-}
-
-void GuestTextureBufferLen(PPCContext& ctx, u8* base) {
-  ctx.r3.u64 = GuestReadU32(base, ctx.r3.u32 + 20);
-}
-
-void GuestTexturePitch(PPCContext& ctx, u8* base) {
-  ctx.r3.u64 = GuestReadU32(base, ctx.r3.u32 + 16);
-}
-
-void GuestTextureLockRect(PPCContext& ctx, u8* base) {
-  const rex::u32 self = ctx.r3.u32;
-  const rex::u32 locked = ctx.r5.u32;
-  if (locked != 0) {
-    *GuestAt<rex::be_i32>(base, locked + 0) = static_cast<rex::i32>(GuestReadU32(base, self + 16));
-    *GuestAt<rex::be_i32>(base, locked + 4) = static_cast<rex::i32>(GuestReadU32(base, self + 20));
-    GuestWriteU32(base, locked + 8, GuestReadU32(base, self + 24));
-  }
-  ctx.r3.u64 = 0;
-}
-
-void GuestTextureGetLevelDesc(PPCContext& ctx, u8* base) {
-  const rex::u32 self = ctx.r3.u32;
-  const rex::u32 desc = ctx.r5.u32;
-  if (desc != 0) {
-    auto* dst = GuestAt<rex::u8>(base, desc);
-    std::memset(dst, 0, 48);
-    GuestWriteU32(base, desc + 0, GuestReadU32(base, self + 8));    // Width
-    GuestWriteU32(base, desc + 4, GuestReadU32(base, self + 12));   // Height
-    GuestWriteU32(base, desc + 8, GuestReadU32(base, self + 36));   // Format (D3DFMT)
-    GuestWriteU32(base, desc + 16, GuestReadU32(base, self + 20));  // Size
-    GuestWriteU32(base, desc + 20, GuestReadU32(base, self + 16));  // Pitch
-  }
-  ctx.r3.u64 = 0;
-}
-
-void GuestTextureUnlockRect(PPCContext& ctx, u8* /*base*/) { ctx.r3.u64 = 0; }
-
-rex::u32 AllocateGuestTextureVtable() {
-  auto* rt = REX_RUNTIME();
-  rex::u8* base = GuestBase();
-  if (!rt || !base) {
-    return 0;
-  }
-  const rex::u32 vtable = GuestAlloc(8 * 4, 16);
-  if (vtable == 0) {
-    return 0;
-  }
-  PPCFunc* methods[8] = {&GuestTextureQueryInterface, &GuestTextureAddRef, &GuestTextureRelease,
-                         &GuestTextureBufferLen,     &GuestTexturePitch,     &GuestTextureLockRect,
-                         &GuestTextureGetLevelDesc, &GuestTextureUnlockRect};
-  for (int i = 0; i < 8; ++i) {
-    auto thunk = rt->AllocateThunk(methods[i]);
-    GuestWriteU32(base, vtable + static_cast<rex::u32>(i) * 4, thunk ? *thunk : 0);
-  }
-  return vtable;
-}
-
-void ZeroGuestRange(rex::u8* base, rex::u32 guest_addr, rex::u32 size) {
-  if (guest_addr != 0 && size != 0) {
-    std::memset(GuestAt<rex::u8>(base, guest_addr), 0, size);
+  for (uint32_t y = 0; y < stream.height; ++y) {
+    const uint8_t* srow = src + y * src_pitch;
+    uint32_t* drow = reinterpret_cast<uint32_t*>(dst + y * dst_pitch);
+    for (uint32_t x = 0; x < stream.width; ++x) {
+      const uint8_t* p = srow + x * 4;
+      const uint32_t argb = 0xFF000000u | (static_cast<uint32_t>(p[2]) << 16) |
+                            (static_cast<uint32_t>(p[1]) << 8) | p[0];
+      drow[x] = (stream.fetch_endian == 0u) ? argb : __builtin_bswap32(argb);
+    }
   }
 }
 
-// Opens the host stream and (once) allocates the guest objects for one guest stream.
-// Called with st.mutex held, both from OpenImageStream and from real-Kinect activation
-// (streams opened while virtual must arm when the sensor hot-plugs in).
+void ConvertDepthFrameToGuest(const ImageStreamState& stream, const uint16_t* src,
+                              uint32_t src_pitch_px, uint8_t* dst, rex::u32& out_player_pixels) {
+  const uint32_t dst_pitch = stream.fetch_pitch_bytes ? stream.fetch_pitch_bytes : stream.pitch;
+  rex::u32 player_pixels = 0;
+  for (uint32_t y = 0; y < stream.height; ++y) {
+    uint16_t* drow = reinterpret_cast<uint16_t*>(dst + y * dst_pitch);
+    for (uint32_t x = 0; x < stream.width; ++x) {
+      const uint16_t packed = src[y * src_pitch_px + x];
+      if ((packed & 7u) != 0 && (packed >> 3) != 0) {
+        ++player_pixels;
+      }
+
+      drow[x] = (stream.fetch_endian == 0u) ? packed : static_cast<uint16_t>(__builtin_bswap16(packed));
+    }
+  }
+  out_player_pixels = player_pixels;
+}
+
+void FillSyntheticTestSilhouette(const ImageStreamState& stream, uint8_t* dst,
+                                 rex::u32& out_player_pixels) {
+  const uint32_t dst_pitch = stream.fetch_pitch_bytes ? stream.fetch_pitch_bytes : stream.pitch;
+  const uint32_t w = stream.width;
+  const uint32_t h = stream.height;
+  auto in_silhouette = [w, h](uint32_t x, uint32_t y) -> bool {
+    const float nx = (static_cast<float>(x) / static_cast<float>(w)) * 2.0f - 1.0f;
+    const float ny = (static_cast<float>(y) / static_cast<float>(h)) * 2.0f - 1.0f;
+
+    const float hx = nx / 0.11f;
+    const float hy = (ny + 0.52f) / 0.16f;
+    if (hx * hx + hy * hy <= 1.0f) return true;
+
+    if (std::fabs(nx) <= 0.19f && ny >= -0.35f && ny <= 0.25f) return true;
+
+    if (ny >= -0.30f && ny <= 0.12f) {
+      const float arm_x = 0.18f + (ny + 0.30f) * 0.55f;
+      if (std::fabs(std::fabs(nx) - arm_x) <= 0.06f) return true;
+    }
+
+    if (ny > 0.25f && ny <= 0.92f) {
+      if (std::fabs(nx + 0.09f) <= 0.075f || std::fabs(nx - 0.09f) <= 0.075f) return true;
+    }
+    return false;
+  };
+
+  if (stream.guest_type == 4u) {
+    rex::u32 px = 0;
+    const uint16_t player_depth = static_cast<uint16_t>((2400u << 3) | 1u);
+    const uint16_t bg_depth = static_cast<uint16_t>(4000u << 3);
+    for (uint32_t y = 0; y < h; ++y) {
+      uint16_t* drow = reinterpret_cast<uint16_t*>(dst + y * dst_pitch);
+      for (uint32_t x = 0; x < w; ++x) {
+        const bool hit = in_silhouette(x, y);
+        if (hit) ++px;
+        const uint16_t val = hit ? player_depth : bg_depth;
+        drow[x] = (stream.fetch_endian == 0u) ? val : static_cast<uint16_t>(__builtin_bswap16(val));
+      }
+    }
+    out_player_pixels = px;
+  } else {
+
+    std::vector<uint8_t> tmp(static_cast<size_t>(w) * h * 4u, 0u);
+    for (uint32_t y = 0; y < h; ++y) {
+      uint8_t* srow = tmp.data() + static_cast<size_t>(y) * w * 4u;
+      for (uint32_t x = 0; x < w; ++x) {
+        const bool hit = in_silhouette(x, y);
+        srow[x * 4 + 0] = hit ? 245u : 22u;
+        srow[x * 4 + 1] = hit ? 230u : 18u;
+        srow[x * 4 + 2] = hit ? 175u : 14u;
+        srow[x * 4 + 3] = 255u;
+      }
+    }
+    ConvertColorFrameToGuest(stream, tmp.data(), w * 4u, dst);
+    out_player_pixels = 0;
+  }
+}
+
 void ArmImageStreamLocked(ImageStreamState& stream) {
 #ifdef _WIN32
   BridgeState& st = State();
-  if (stream.host_handle != nullptr && stream.guest_frame != 0) {
+  if (stream.host_handle != nullptr) {
     return;
   }
   if (st.mode != NuiMode::kRealKinectV1 || !st.fn_image_open || !st.fn_image_get_next) {
     return;
   }
-  if (stream.host_handle == nullptr) {
-    const int32_t host_type = (stream.guest_type == 1u) ? 1 : 0;  // COLOR / DEPTH_AND_PLAYER_INDEX
-    const int32_t host_res = (stream.guest_type == 1u) ? 2 : 1;   // 640x480 / 320x240
-    HANDLE host_stream = nullptr;
-    const HRESULT hr = st.fn_image_open(host_type, host_res, 0, 2, nullptr, &host_stream);
-    if (FAILED(hr) || host_stream == nullptr) {
-      REXLOG_WARN("Host NuiImageStreamOpen(type={}, res={}) failed ({:#x}); stream stays NO_DATA",
-                  host_type, host_res, static_cast<rex::u32>(hr));
-      return;
-    }
-    stream.host_handle = host_stream;
-  }
-  if (stream.guest_frame != 0) {
-    return;  // host re-opened after a shutdown; guest objects already allocated
-  }
-  rex::u8* base = GuestBase();
-  if (base == nullptr) {
+  const int32_t host_type = (stream.guest_type == 1u) ? 1 : 0;
+  const int32_t host_res = (stream.guest_type == 1u) ? 2 : 1;
+  HANDLE host_stream = nullptr;
+  const HRESULT hr = st.fn_image_open(host_type, host_res, 0, 2, nullptr, &host_stream);
+  if (FAILED(hr) || host_stream == nullptr) {
+    REXLOG_WARN("Host NuiImageStreamOpen(type={}, res={}) failed ({:#x}); stream stays NO_DATA",
+                host_type, host_res, static_cast<rex::u32>(hr));
     return;
   }
-  stream.guest_frame = GuestAlloc(48);
-  stream.guest_texture = GuestAlloc(64, 64);
-  const rex::u32 vtable = AllocateGuestTextureVtable();
-  stream.guest_pixels[0] = GuestAlloc(stream.buffer_size, 64);
-  stream.guest_pixels[1] = GuestAlloc(stream.buffer_size, 64);
-  if (stream.guest_frame == 0 || stream.guest_texture == 0 || vtable == 0 ||
-      stream.guest_pixels[0] == 0 || stream.guest_pixels[1] == 0) {
-    REXLOG_WARN("Guest image allocations failed for stream type={}; staying NO_DATA",
-                stream.guest_type);
-    stream.guest_frame = 0;
-    stream.guest_texture = 0;
-    return;
-  }
-  ZeroGuestRange(base, stream.guest_frame, 48);
-  ZeroGuestRange(base, stream.guest_texture, 64);
-  GuestWriteU32(base, stream.guest_texture + 0, vtable);
-  GuestWriteU32(base, stream.guest_texture + 4, 1);
-  GuestWriteU32(base, stream.guest_texture + 8, stream.width);
-  GuestWriteU32(base, stream.guest_texture + 12, stream.height);
-  GuestWriteU32(base, stream.guest_texture + 16, stream.pitch);
-  GuestWriteU32(base, stream.guest_texture + 20, stream.buffer_size);
-  GuestWriteU32(base, stream.guest_texture + 24, stream.guest_pixels[0]);
-  GuestWriteU32(base, stream.guest_texture + 28, 0);
-  // D3DFMT: X8R8G8B8 (22) for color, L16 (81) for depth. Reporting UNKNOWN (0) made
-  // the guest upload the color buffer with the wrong pitch (striped photo glitch).
-  GuestWriteU32(base, stream.guest_texture + 36, stream.guest_type == 1u ? 22u : 81u);
-  REXLOG_INFO("Image stream {} armed (host=open, guest {}x{} @ {:#x})", stream.guest_type,
-              stream.width, stream.height, stream.guest_texture);
+  stream.host_handle = host_stream;
+  REXLOG_INFO("Image stream {} armed on Kinect10.dll (host=open, {}x{}, {} native D3D9 slots)",
+              stream.guest_type, stream.width, stream.height, stream.slots.size());
+#else
+  (void)stream;
 #endif
 }
 
-}  // namespace
+}
 
 rex::u32 Initialize(rex::u32 flags) {
   auto& st = State();
@@ -1226,6 +1346,12 @@ rex::u32 Initialize(rex::u32 flags) {
   st.skeleton_flags = 0x2u;
   st.tracked_ids = {0u, 0u};
   st.image_streams.clear();
+  st.has_real_depth_frame.store(false, std::memory_order_release);
+  st.current_depth_pixels.store(0u, std::memory_order_release);
+  st.current_depth_width.store(0u, std::memory_order_release);
+  st.current_depth_stride_px.store(0u, std::memory_order_release);
+  st.opciones_dwell_start = {};
+  st.last_opciones_trigger_ms = -5000;
   st.last_hotplug_check_ms = 0;
   st.consecutive_real_errors = 0;
   st.logged_real_tracked = false;
@@ -1234,6 +1360,7 @@ rex::u32 Initialize(rex::u32 flags) {
   st.auto_guide_fired.store(false, std::memory_order_relaxed);
   st.auto_settings_fired.store(false, std::memory_order_relaxed);
   st.f2_was_down.store(false, std::memory_order_relaxed);
+  st.y_was_down.store(false, std::memory_order_relaxed);
   st.back_was_down.store(false, std::memory_order_relaxed);
   st.hud_pointer_captured.store(false, std::memory_order_relaxed);
   st.manual_wave_consume.store(false, std::memory_order_relaxed);
@@ -1258,7 +1385,7 @@ rex::u32 Initialize(rex::u32 flags) {
   }
 
 #ifdef _WIN32
-  if (TryActivateRealKinectLocked(st, flags, /*enable_skeleton=*/false)) {
+  if (TryActivateRealKinectLocked(st, flags,  false)) {
     return 0u;
   }
 #endif
@@ -1291,6 +1418,7 @@ void Shutdown() {
   {
     std::lock_guard<std::mutex> ui_lock(st.ui_cb_mutex);
     st.open_settings_cb = {};
+    st.open_kinect_tuner_cb = {};
     st.is_overlay_open_cb = {};
   }
   std::lock_guard<std::mutex> lock(st.mutex);
@@ -1304,6 +1432,7 @@ void Shutdown() {
   st.skeleton_enabled = false;
   st.mode = NuiMode::kUninitialized;
   st.using_virtual.store(true, std::memory_order_release);
+  st.has_real_depth_frame.store(false, std::memory_order_release);
   st.hud_pointer_captured.store(false, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> hud_lock(st.hud_mutex);
@@ -1339,11 +1468,20 @@ rex::u32 SetFrameEndEvent(rex::u32 event_handle, [[maybe_unused]] rex::u32 flags
 
 rex::u32 OpenImageStream(rex::u32 image_type, rex::u32 resolution, rex::u32 flags,
                          rex::u32 frame_limit, rex::be_u32* out_handle) {
+  NativeImageStreamDesc desc{};
+  desc.image_type = image_type;
+  desc.resolution = resolution;
+  desc.flags = flags;
+  desc.frame_count = frame_limit + 2u;
+  return OpenNativeImageStream(desc, out_handle);
+}
+
+rex::u32 OpenNativeImageStream(const NativeImageStreamDesc& desc, rex::be_u32* out_handle) {
   static std::atomic<rex::u32> next_stream_id{0x4B494E01u};
   rex::u32 handle = 0x4B494E00u;
-  if (image_type == 1u) {
+  if (desc.image_type == 1u) {
     handle = 0x4B494E01u;
-  } else if (image_type == 4u) {
+  } else if (desc.image_type == 4u) {
     handle = 0x4B494E02u;
   } else {
     handle = next_stream_id.fetch_add(1u);
@@ -1351,39 +1489,67 @@ rex::u32 OpenImageStream(rex::u32 image_type, rex::u32 resolution, rex::u32 flag
   if (out_handle) {
     *out_handle = handle;
   }
-  REXLOG_INFO("NuiImageStreamOpen(type={}, res={}, flags={:#x}, limit={})", image_type, resolution,
-              flags, frame_limit);
 
   auto& st = State();
   std::lock_guard<std::mutex> lock(st.mutex);
   ImageStreamState stream;
   stream.guest_handle = handle;
-  stream.guest_type = image_type;
-  stream.guest_res = resolution;
-  // Guest geometry (MJ's CamTools opens): type 1 = COLOR 640x480 (res 2),
-  // type 4 = DEPTH 320x240 (res 1) — same numbering as the SDK enums. Alpha.7/8 had
-  // them swapped, which is why the end-of-song photo was striped and no silhouette showed.
-  if (image_type == 1u) {
-    stream.width = 640;
-    stream.height = 480;
-    stream.pitch = 640 * 4;  // X8R8G8B8
-  } else if (image_type == 4u) {
-    stream.width = 320;
-    stream.height = 240;
-    stream.pitch = 320 * 2;  // u16 depth+player
-  } else {
-    stream.width = 320;
-    stream.height = 240;
-    stream.pitch = 320 * 2;
-  }
-  stream.buffer_size = stream.pitch * stream.height;
+  stream.guest_type = desc.image_type;
+  stream.guest_res = desc.resolution;
+  stream.width = desc.width ? desc.width : ((desc.image_type == 1u) ? 640u : 320u);
+  stream.height = desc.height ? desc.height : ((desc.image_type == 1u) ? 480u : 240u);
+  stream.bytes_per_frame =
+      desc.bytes_per_frame ? desc.bytes_per_frame
+                           : (stream.width * stream.height * ((desc.image_type == 1u) ? 4u : 2u));
+  stream.pitch = (stream.height > 0) ? (stream.bytes_per_frame / stream.height) : 0u;
+  stream.d3dfmt = desc.d3dfmt_single;
 
-  st.image_streams[handle] = stream;
+  rex::u8* base = GuestBase();
+  if (base && desc.ring_base != 0u && desc.frame_count > 0u) {
+    stream.slots.reserve(desc.frame_count);
+    for (rex::u32 i = 0; i < desc.frame_count; ++i) {
+      const rex::u32 entry = desc.ring_base + i * 120u;
+      const rex::u32 frame = entry + 8u;
+      const rex::u32 tex = entry + 48u;
+      const rex::u32 pixels = GuestReadU32(base, entry + 100u);
+      const rex::u32 dw0 = GuestReadU32(base, tex + 28u);
+      const rex::u32 dw1 = GuestReadU32(base, tex + 32u);
+      const rex::u32 dw2 = GuestReadU32(base, tex + 36u);
+      const rex::u32 dw3 = GuestReadU32(base, tex + 40u);
+      const rex::u32 dw4 = GuestReadU32(base, tex + 44u);
+      const rex::u32 dw5 = GuestReadU32(base, tex + 48u);
+      if (i == 0) {
+
+        stream.fetch_format = dw1 & 0x3Fu;
+        stream.fetch_endian = (dw1 >> 6) & 0x3u;
+        const rex::u32 pitch_blocks32 = (dw0 >> 22) & 0x1FFu;
+        const rex::u32 bpp = (stream.height > 0 && stream.width > 0)
+                                 ? (stream.bytes_per_frame / (stream.width * stream.height))
+                                 : ((desc.image_type == 1u) ? 4u : 2u);
+        stream.fetch_pitch_bytes = pitch_blocks32 ? (pitch_blocks32 * 32u * bpp) : stream.pitch;
+        REXLOG_INFO(
+            "Native NUI D3D9 stream type={} res={} kind={}: {}x{} bpf={} fmt={:#x} "
+            "(fetch_fmt={:#x}, endian={}, pitch={}/{}, slots={}, pix0={:#x}) "
+            "fetch=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}]",
+            desc.image_type, desc.resolution, desc.stream_kind, stream.width, stream.height,
+            stream.bytes_per_frame, desc.d3dfmt_single, stream.fetch_format, stream.fetch_endian,
+            stream.pitch, stream.fetch_pitch_bytes, desc.frame_count, pixels, dw0, dw1, dw2, dw3,
+            dw4, dw5);
+      }
+      stream.slots.push_back({entry, frame, tex, pixels, dw0});
+    }
+  } else {
+    REXLOG_WARN(
+        "OpenNativeImageStream(type={}, res={}): missing native ring (ring={:#x}, count={})",
+        desc.image_type, desc.resolution, desc.ring_base, desc.frame_count);
+  }
+
+  st.image_streams[handle] = std::move(stream);
   ArmImageStreamLocked(st.image_streams[handle]);
   return 0u;
 }
 
-rex::u32 GetNextImageFrame(rex::u32 guest_handle, rex::u32 /*wait_ms*/, rex::be_u32* out_frame_slot) {
+rex::u32 GetNextImageFrame(rex::u32 guest_handle, rex::u32  , rex::be_u32* out_frame_slot) {
   if (!out_frame_slot) {
     return 0x80070057u;
   }
@@ -1396,100 +1562,111 @@ rex::u32 GetNextImageFrame(rex::u32 guest_handle, rex::u32 /*wait_ms*/, rex::be_
     return kNuiErrFrameNoData;
   }
   ImageStreamState& stream = it->second;
-#ifdef _WIN32
-  if (stream.host_handle == nullptr || stream.guest_frame == 0 || !st.fn_image_get_next) {
-    return kNuiErrFrameNoData;
-  }
-
-  const WinNuiImageFrame* host_frame = nullptr;
-  HRESULT hr = st.fn_image_get_next(stream.host_handle, 0, &host_frame);
-  if (FAILED(hr) || host_frame == nullptr || host_frame->p_frame_texture == nullptr) {
-    return kNuiErrFrameNoData;
-  }
-
-  WinNuiLockedRect locked{};
-  WinFrameTexture* texture = host_frame->p_frame_texture;
-  const HRESULT hr_lock = texture->vtbl->lock_rect(texture, 0, &locked, nullptr, 0);
-  if (FAILED(hr_lock) || locked.p_bits == nullptr) {
-    if (st.fn_image_release) {
-      st.fn_image_release(stream.host_handle, host_frame);
-    }
+  if (stream.slots.empty()) {
     return kNuiErrFrameNoData;
   }
 
   rex::u8* base = GuestBase();
-  const rex::u32 dst_addr = stream.guest_pixels[stream.pixel_swap];
-  uint8_t* dst = rex::memory::GuestPtr<uint8_t*>(base, dst_addr);
-  rex::u32 player_pixels = 0;
-
-  if (stream.guest_type == 4u) {
-    // DEPTH 320x240: host depth+player-index packed u16 (depth_mm<<3 | player) delivered
-    // as the sensor gave it, byte-swapped to guest big-endian (Free-Riders does the same;
-    // MJ's DepthRefine masks player index with &7 and depth with >>3 on the guest side).
-    const uint16_t* src = reinterpret_cast<const uint16_t*>(locked.p_bits);
-    const uint32_t src_pitch_px = locked.pitch / 2;
-    for (uint32_t y = 0; y < stream.height; ++y) {
-      uint16_t* row = reinterpret_cast<uint16_t*>(dst + y * stream.pitch);
-      for (uint32_t x = 0; x < stream.width; ++x) {
-        const uint16_t packed = src[y * src_pitch_px + x];
-        if ((packed & 7u) != 0 && (packed >> 3) != 0) {
-          ++player_pixels;
-        }
-        row[x] = static_cast<uint16_t>(__builtin_bswap16(packed));
-      }
-    }
-  } else {
-    // COLOR 640x480: host RGB32 (B,G,R,X) -> guest X8R8G8B8 big-endian u32, as Free-Riders.
-    const uint8_t* src = locked.p_bits;
-    const uint32_t src_pitch = static_cast<uint32_t>(locked.pitch);
-    for (uint32_t y = 0; y < stream.height; ++y) {
-      const uint8_t* srow = src + y * src_pitch;
-      uint32_t* row = reinterpret_cast<uint32_t*>(dst + y * stream.pitch);
-      for (uint32_t x = 0; x < stream.width; ++x) {
-        const uint8_t* p = srow + x * 4;
-        const uint32_t argb = 0xFF000000u | (static_cast<uint32_t>(p[2]) << 16) |
-                              (static_cast<uint32_t>(p[1]) << 8) | p[0];
-        row[x] = __builtin_bswap32(argb);
-      }
-    }
-  }
-
-  (void)texture->vtbl->unlock_rect(texture, 0);
-  if (st.fn_image_release) {
-    st.fn_image_release(stream.host_handle, host_frame);
+  if (!base) {
+    return kNuiErrFrameNoData;
   }
 
   const auto now = std::chrono::steady_clock::now();
   const auto elapsed_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(now - st.init_time).count();
-  ++stream.frame_number;
-  stream.pixel_swap ^= 1;
-  stream.last_player_pixels = player_pixels;
-  if (stream.guest_type == 4u) {
-    st.current_depth_pixels.store(dst_addr, std::memory_order_release);
-    st.current_depth_width.store(stream.width, std::memory_order_release);
+
+  const bool synthetic_test = st.test_camera_silhouette.load(std::memory_order_relaxed);
+  const bool use_real_stream =
+      !st.force_virtual_kinect.load(std::memory_order_relaxed) &&
+      st.mode == NuiMode::kRealKinectV1 && stream.host_handle != nullptr &&
+      st.fn_image_get_next != nullptr;
+
+  if (!use_real_stream && !synthetic_test) {
+    return kNuiErrFrameNoData;
   }
 
-  // Refresh guest texture + frame objects for the buffer just filled.
-  GuestWriteU32(base, stream.guest_texture + 24, dst_addr);
-  GuestWriteU32(base, stream.guest_texture + 28, 0);
-  auto* frame_ts = GuestAt<rex::be_i64>(base, stream.guest_frame + 0);
-  *frame_ts = static_cast<rex::i64>(elapsed_ms);
-  GuestWriteU32(base, stream.guest_frame + 8, stream.frame_number);
-  GuestWriteU32(base, stream.guest_frame + 12, stream.guest_type);
-  GuestWriteU32(base, stream.guest_frame + 16, stream.guest_res);
-  GuestWriteU32(base, stream.guest_frame + 20, stream.guest_texture);
-  GuestWriteU32(base, stream.guest_frame + 24, 0);
-  GuestWriteU32(base, stream.guest_frame + 28, 0);
-  GuestWriteU32(base, stream.guest_frame + 32, 0);
-  GuestWriteU32(base, stream.guest_frame + 36, 0);
+  const ImageStreamSlot& slot = stream.slots[stream.next_slot % stream.slots.size()];
+  if (slot.pixels_addr == 0u || slot.frame_addr == 0u || slot.texture_addr == 0u) {
+    return kNuiErrFrameNoData;
+  }
+  uint8_t* dst = rex::memory::GuestPtr<uint8_t*>(base, slot.pixels_addr);
+  rex::u32 player_pixels = 0;
 
-  *out_frame_slot = stream.guest_frame;
+#ifdef _WIN32
+  if (use_real_stream) {
+    const WinNuiImageFrame* host_frame = nullptr;
+    const HRESULT hr = st.fn_image_get_next(stream.host_handle, 0, &host_frame);
+    if (FAILED(hr) || host_frame == nullptr || host_frame->p_frame_texture == nullptr) {
+      return kNuiErrFrameNoData;
+    }
+
+    WinNuiLockedRect locked{};
+    WinFrameTexture* texture = host_frame->p_frame_texture;
+    const HRESULT hr_lock = texture->vtbl->lock_rect(texture, 0, &locked, nullptr, 0);
+    if (FAILED(hr_lock) || locked.p_bits == nullptr) {
+      if (st.fn_image_release) {
+        st.fn_image_release(stream.host_handle, host_frame);
+      }
+      return kNuiErrFrameNoData;
+    }
+
+    if (stream.guest_type == 4u) {
+      const uint16_t* src = reinterpret_cast<const uint16_t*>(locked.p_bits);
+      const uint32_t src_pitch_px = static_cast<uint32_t>(locked.pitch) / 2u;
+      ConvertDepthFrameToGuest(stream, src, src_pitch_px, dst, player_pixels);
+      UpdatePreviewFromDepth(st, src, src_pitch_px, stream.width, stream.height, player_pixels);
+    } else {
+      ConvertColorFrameToGuest(stream, locked.p_bits, static_cast<uint32_t>(locked.pitch), dst);
+      UpdatePreviewFromColor(st, locked.p_bits, static_cast<uint32_t>(locked.pitch), stream.width,
+                             stream.height);
+    }
+
+    (void)texture->vtbl->unlock_rect(texture, 0);
+    if (st.fn_image_release) {
+      st.fn_image_release(stream.host_handle, host_frame);
+    }
+  } else
+#endif
+  {
+
+    if (elapsed_ms - stream.last_synthetic_ms < 33) {
+      return kNuiErrFrameNoData;
+    }
+    stream.last_synthetic_ms = elapsed_ms;
+    FillSyntheticTestSilhouette(stream, dst, player_pixels);
+  }
+
+  ++stream.frame_number;
+  stream.next_slot = (stream.next_slot + 1u) % stream.slots.size();
+  stream.last_player_pixels = player_pixels;
+  if (stream.guest_type == 4u) {
+    const rex::u32 stride_px =
+        (stream.fetch_pitch_bytes >= stream.width * 2u) ? (stream.fetch_pitch_bytes / 2u)
+                                                        : stream.width;
+    st.current_depth_pixels.store(slot.pixels_addr, std::memory_order_release);
+    st.current_depth_width.store(stream.width, std::memory_order_release);
+    st.current_depth_stride_px.store(stride_px, std::memory_order_release);
+    st.has_real_depth_frame.store(true, std::memory_order_release);
+  }
+
+  GuestWriteU32(base, slot.texture_addr + 28u, slot.orig_fetch_dw0);
+  *GuestAt<rex::be_i64>(base, slot.frame_addr + 0u) = static_cast<rex::i64>(elapsed_ms);
+  GuestWriteU32(base, slot.frame_addr + 8u, stream.frame_number);
+  GuestWriteU32(base, slot.frame_addr + 12u, stream.guest_type);
+  GuestWriteU32(base, slot.frame_addr + 16u, stream.guest_res);
+  GuestWriteU32(base, slot.frame_addr + 20u, slot.texture_addr);
+  GuestWriteU32(base, slot.frame_addr + 24u, 0u);
+
+  GuestWriteU32(base, slot.entry_addr + 108u, 1u);
+
+  *out_frame_slot = slot.frame_addr;
 
   if (!stream.logged_first) {
     stream.logged_first = true;
-    REXLOG_INFO("First image frame delivered to guest (type={}, {}x{}, frame={})",
-                stream.guest_type, stream.width, stream.height, stream.frame_number);
+    REXLOG_INFO(
+        "First native D3D9 image frame delivered (type={}, {}x{}, frame={}, tex={:#x}, pix={:#x}{})",
+        stream.guest_type, stream.width, stream.height, stream.frame_number, slot.texture_addr,
+        slot.pixels_addr, synthetic_test && !use_real_stream ? " [synthetic-test]" : "");
   }
   if (stream.guest_type == 4u && player_pixels > 0 &&
       elapsed_ms - stream.last_player_log_ms >= 5000) {
@@ -1498,13 +1675,14 @@ rex::u32 GetNextImageFrame(rex::u32 guest_handle, rex::u32 /*wait_ms*/, rex::be_
                 stream.frame_number);
   }
   return 0u;
-#else
-  return kNuiErrFrameNoData;
-#endif
 }
 
-rex::u32 ReleaseImageFrame(rex::u32 /*guest_handle*/, rex::u32 /*guest_frame*/) {
-  // Double-buffered guest frames are recycled by the next GetNextImageFrame; nothing to free.
+rex::u32 ReleaseImageFrame(rex::u32  , rex::u32 guest_frame) {
+  if (guest_frame >= 8u) {
+    if (rex::u8* base = GuestBase()) {
+      GuestWriteU32(base, guest_frame - 8u + 108u, 0u);
+    }
+  }
   return 0u;
 }
 
@@ -1516,6 +1694,33 @@ rex::u32 CurrentDepthWidth() {
   return State().current_depth_width.load(std::memory_order_acquire);
 }
 
+rex::u32 CurrentDepthStridePixels() {
+  const rex::u32 stride = State().current_depth_stride_px.load(std::memory_order_acquire);
+  return stride ? stride : CurrentDepthWidth();
+}
+
+bool HasRealDepthFrame() {
+  return State().has_real_depth_frame.load(std::memory_order_acquire);
+}
+
+int ProbePhysicalKinectCount() {
+#ifdef _WIN32
+  auto& st = State();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  EnsureKinectDllLoaded(st);
+  if (!st.fn_get_sensor_count) {
+    return 0;
+  }
+  int count = 0;
+  if (SUCCEEDED(st.fn_get_sensor_count(&count)) && count > 0) {
+    st.last_physical_count.store(count, std::memory_order_relaxed);
+    return count;
+  }
+  st.last_physical_count.store(0, std::memory_order_relaxed);
+#endif
+  return 0;
+}
+
 rex::u32 EnableSkeletonTracking(rex::u32 flags) {
   auto& st = State();
   std::lock_guard<std::mutex> lock(st.mutex);
@@ -1523,17 +1728,19 @@ rex::u32 EnableSkeletonTracking(rex::u32 flags) {
 
 #ifdef _WIN32
   if (st.mode == NuiMode::kRealKinectV1 && st.fn_skeleton_enable) {
-    const HRESULT hr = st.fn_skeleton_enable(nullptr, static_cast<DWORD>(flags));
+
+    const DWORD win_flags = static_cast<DWORD>(flags & ~0x2u);
+    const HRESULT hr = st.fn_skeleton_enable(nullptr, win_flags);
     if (FAILED(hr)) {
       REXLOG_WARN("Real NuiSkeletonTrackingEnable({:#x}) failed ({:#x}); keeping Virtual fallback",
-                  flags, static_cast<rex::u32>(hr));
+                  win_flags, static_cast<rex::u32>(hr));
       st.mode = NuiMode::kVirtualFallback;
       st.using_virtual.store(true, std::memory_order_release);
     }
   }
 #endif
   st.skeleton_enabled = true;
-  REXLOG_INFO("NuiSkeletonTrackingEnable(flags={:#x}) ready", flags);
+  REXLOG_INFO("NuiSkeletonTrackingEnable(guestFlags={:#x}, winAutoTrack=true) ready", flags);
   return 0u;
 }
 
@@ -1549,150 +1756,165 @@ rex::u32 SetTrackedSkeletons(const rex::be_u32* tracking_ids) {
   }
   st.tracked_ids = {id0, id1};
 
-#ifdef _WIN32
-  if (st.mode == NuiMode::kRealKinectV1 && st.fn_set_tracked_skeletons) {
-    DWORD ids[2] = {id0, id1};
-    const HRESULT hr = st.fn_set_tracked_skeletons(ids);
-    if (FAILED(hr)) {
-      REXLOG_WARN("NuiSkeletonSetTrackedSkeletons({:#x}, {:#x}) failed ({:#x})", id0, id1,
-                  static_cast<rex::u32>(hr));
-    } else if (id0 != 0u || id1 != 0u) {
-      static std::atomic_flag logged_nonzero;
-      if (!logged_nonzero.test_and_set()) {
-        REXLOG_INFO("NuiSkeletonSetTrackedSkeletons({:#x}, {:#x}) forwarded to Kinect10.dll", id0,
-                    id1);
-      }
+  if (id0 != 0u || id1 != 0u) {
+    static std::atomic_flag logged_nonzero;
+    if (!logged_nonzero.test_and_set()) {
+      REXLOG_INFO("NuiSkeletonSetTrackedSkeletons({:#x}, {:#x}) recorded (auto-track active)",
+                  id0, id1);
     }
   }
-#endif
   return 0u;
 }
 
 rex::u32 GetNextSkeletonFrame([[maybe_unused]] rex::u32 wait_ms, XboxNuiSkeletonFrame* out_frame) {
   if (!out_frame) {
-    return 0x80070057u;  // E_INVALIDARG
+    return 0x80070057u;
   }
 
   auto& st = State();
-  std::lock_guard<std::mutex> lock(st.mutex);
+  bool trigger_opciones_after_unlock = false;
+  rex::u32 result = 0u;
+  {
+    std::lock_guard<std::mutex> lock(st.mutex);
 
-  if (st.mode == NuiMode::kUninitialized) {
-    return kNuiErrFrameNoData;
-  }
-
-  const auto now = std::chrono::steady_clock::now();
-  const auto elapsed_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(now - st.init_time).count();
-
-#ifdef _WIN32
-  if (st.mode == NuiMode::kVirtualFallback &&
-      !st.force_virtual_kinect.load(std::memory_order_relaxed) &&
-      elapsed_ms - st.last_hotplug_check_ms >= 2000) {
-    st.last_hotplug_check_ms = elapsed_ms;
-    TryActivateRealKinectLocked(st, 0u, /*enable_skeleton=*/true);
-  }
-#endif
-
-  const bool use_virtual = st.force_virtual_kinect.load(std::memory_order_relaxed) ||
-                           st.mode != NuiMode::kRealKinectV1;
-
-#ifdef _WIN32
-  if (!use_virtual && st.fn_skeleton_get_next_frame) {
-    WinNuiSkeletonFrame win_frame{};
-    const HRESULT hr = st.fn_skeleton_get_next_frame(0, &win_frame);
-    if (FAILED(hr)) {
-      if (hr == static_cast<HRESULT>(kNuiErrFrameNoData)) {
-        return kNuiErrFrameNoData;
-      }
-      const rex::u32 hru = static_cast<rex::u32>(hr);
-      const bool device_lost =
-          (hru == 0x83010005u || hru == 0x83010006u || hru == 0x83010007u) ||
-          (++st.consecutive_real_errors >= 60);
-      if (!device_lost) {
-        return kNuiErrFrameNoData;
-      }
-      REXLOG_WARN("Real Kinect v1 stream lost ({:#x}); switching to Virtual Kinect fallback", hru);
-      if (st.fn_shutdown) {
-        st.fn_shutdown();
-      }
-      st.sensor_initialized = false;
-      for (auto& entry : st.image_streams) {
-        entry.second.host_handle = nullptr;  // invalid after NuiShutdown; re-armed on hot-plug
-      }
-      st.mode = NuiMode::kVirtualFallback;
-      st.using_virtual.store(true, std::memory_order_release);
-      st.consecutive_real_errors = 0;
-      st.logged_real_tracked = false;
-      st.logged_real_detected = false;
-      st.real_detected_count.store(0, std::memory_order_release);
-      st.real_tracked_count.store(0, std::memory_order_release);
-      {
-        std::lock_guard<std::mutex> hud_lock(st.hud_mutex);
-        st.hud_state = {};
-      }
-    } else {
-      st.consecutive_real_errors = 0;
-      if (st.fn_transform_smooth) {
-        (void)st.fn_transform_smooth(&win_frame, nullptr);
-      }
-      int detected = 0;
-      int tracked = 0;
-      for (int i = 0; i < 6; ++i) {
-        const rex::u32 ts = win_frame.SkeletonData[i].eTrackingState;
-        if (ts >= 1u) {
-          ++detected;
-        }
-        if (ts == 2u) {
-          ++tracked;
-        }
-      }
-      st.real_detected_count.store(detected, std::memory_order_release);
-      st.real_tracked_count.store(tracked, std::memory_order_release);
-      if (detected > 0 && !st.logged_real_detected) {
-        st.logged_real_detected = true;
-        REXLOG_INFO("Real Kinect v1 sees a player: detected={}, tracked={}", detected, tracked);
-      }
-      if (tracked > 0 && !st.logged_real_tracked) {
-        st.logged_real_tracked = true;
-        REXLOG_INFO("Real Kinect v1 tracking player skeleton(s): tracked={}, detected={}", tracked,
-                    detected);
-      }
-      ConvertWinFrameToXbox(win_frame, *out_frame, elapsed_ms, ++st.frame_number);
-      const ActiveMenuSnapshot menu = QueryActiveButtons(st, now);
-      {
-        std::lock_guard<std::mutex> hud_lock(st.hud_mutex);
-        st.hud_state = {};
-        st.hud_state.active_virtual = false;
-        st.hud_state.real_kinect_connected = true;
-        st.hud_state.real_detected_count = detected;
-        st.hud_state.real_tracked_count = tracked;
-        st.hud_state.has_menu_buttons = !menu.left_buttons.empty() || !menu.right_buttons.empty();
-        st.hud_state.on_main_menu = IsMainMenuSnapshot(menu);
-        st.hud_state.active_left_count = static_cast<int>(menu.left_buttons.size());
-        st.hud_state.active_right_count = static_cast<int>(menu.right_buttons.size());
-      }
-      static std::atomic_flag delivered_real;
-      if (!delivered_real.test_and_set()) {
-        REXLOG_INFO("First NuiSkeletonGetNextFrame delivered to guest (mode=RealKinectV1)");
-      }
-      return 0u;
+    if (st.mode == NuiMode::kUninitialized) {
+      return kNuiErrFrameNoData;
     }
-  }
+
+    const auto now = std::chrono::steady_clock::now();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - st.init_time).count();
+
+#ifdef _WIN32
+    if (st.mode == NuiMode::kVirtualFallback &&
+        !st.force_virtual_kinect.load(std::memory_order_relaxed) &&
+        elapsed_ms - st.last_hotplug_check_ms >= 2000) {
+      st.last_hotplug_check_ms = elapsed_ms;
+      TryActivateRealKinectLocked(st, 0u,  true);
+    }
 #endif
 
-  if (now - st.last_virtual_frame < std::chrono::milliseconds(25)) {
-    return kNuiErrFrameNoData;
+    const bool use_virtual = st.force_virtual_kinect.load(std::memory_order_relaxed) ||
+                             st.mode != NuiMode::kRealKinectV1;
+
+#ifdef _WIN32
+    if (!use_virtual && st.fn_skeleton_get_next_frame) {
+      WinNuiSkeletonFrame win_frame{};
+      const HRESULT hr = st.fn_skeleton_get_next_frame(0, &win_frame);
+      if (FAILED(hr)) {
+        if (hr == static_cast<HRESULT>(kNuiErrFrameNoData)) {
+          return kNuiErrFrameNoData;
+        }
+        const rex::u32 hru = static_cast<rex::u32>(hr);
+        const bool device_lost =
+            (hru == 0x83010005u || hru == 0x83010006u || hru == 0x83010007u) ||
+            (++st.consecutive_real_errors >= 60);
+        if (!device_lost) {
+          return kNuiErrFrameNoData;
+        }
+        REXLOG_WARN("Real Kinect v1 stream lost ({:#x}); switching to Virtual Kinect fallback",
+                    hru);
+        if (st.fn_shutdown) {
+          st.fn_shutdown();
+        }
+        st.sensor_initialized = false;
+        for (auto& entry : st.image_streams) {
+          entry.second.host_handle = nullptr;
+        }
+        st.mode = NuiMode::kVirtualFallback;
+        st.using_virtual.store(true, std::memory_order_release);
+        st.consecutive_real_errors = 0;
+        st.logged_real_tracked = false;
+        st.logged_real_detected = false;
+        st.real_detected_count.store(0, std::memory_order_release);
+        st.real_tracked_count.store(0, std::memory_order_release);
+        {
+          std::lock_guard<std::mutex> hud_lock(st.hud_mutex);
+          st.hud_state = {};
+        }
+      } else {
+        st.consecutive_real_errors = 0;
+        if (st.fn_transform_smooth) {
+          (void)st.fn_transform_smooth(&win_frame, nullptr);
+        }
+        int detected = 0;
+        int tracked = 0;
+        for (int i = 0; i < 6; ++i) {
+          const rex::u32 ts = win_frame.SkeletonData[i].eTrackingState;
+          if (ts >= 1u) {
+            ++detected;
+          }
+          if (ts == 2u) {
+            ++tracked;
+          }
+        }
+        st.real_detected_count.store(detected, std::memory_order_release);
+        st.real_tracked_count.store(tracked, std::memory_order_release);
+        if (detected > 0 && !st.logged_real_detected) {
+          st.logged_real_detected = true;
+          REXLOG_INFO("Real Kinect v1 sees a player: detected={}, tracked={}", detected, tracked);
+        }
+        if (tracked > 0 && !st.logged_real_tracked) {
+          st.logged_real_tracked = true;
+          REXLOG_INFO("Real Kinect v1 tracking player skeleton(s): tracked={}, detected={}",
+                      tracked, detected);
+        }
+        ConvertWinFrameToXbox(win_frame, *out_frame, elapsed_ms, ++st.frame_number);
+        UpdatePreviewFromSkeleton(st, out_frame->SkeletonData[0], true, detected, tracked);
+        const ActiveMenuSnapshot menu = QueryActiveButtons(st, now);
+        const bool on_main_menu = IsMainMenuSnapshot(menu);
+        const bool overlay_open = IsOverlayOpen(st);
+        bool opciones_hover = false;
+        float opciones_progress = 0.0f;
+        trigger_opciones_after_unlock = EvaluateKinectOpcionesHover(
+            st, menu, out_frame->SkeletonData[0], on_main_menu, overlay_open, elapsed_ms, now,
+            opciones_hover, opciones_progress);
+        applehead::shape360::SetNativeOpcionesInteraction(opciones_hover, opciones_progress);
+        {
+          std::lock_guard<std::mutex> hud_lock(st.hud_mutex);
+          st.hud_state = {};
+          st.hud_state.active_virtual = false;
+          st.hud_state.real_kinect_connected = true;
+          st.hud_state.real_detected_count = detected;
+          st.hud_state.real_tracked_count = tracked;
+          st.hud_state.has_menu_buttons =
+              !menu.left_buttons.empty() || !menu.right_buttons.empty();
+          st.hud_state.on_main_menu = on_main_menu;
+          st.hud_state.opciones_hover = opciones_hover;
+          st.hud_state.opciones_progress = opciones_progress;
+          st.hud_state.active_left_count = static_cast<int>(menu.left_buttons.size());
+          st.hud_state.active_right_count = static_cast<int>(menu.right_buttons.size());
+        }
+        static std::atomic_flag delivered_real;
+        if (!delivered_real.test_and_set()) {
+          REXLOG_INFO("First NuiSkeletonGetNextFrame delivered to guest (mode=RealKinectV1)");
+        }
+        result = 0u;
+        goto done_unlock;
+      }
+    }
+#endif
+
+    if (now - st.last_virtual_frame < std::chrono::milliseconds(25)) {
+      return kNuiErrFrameNoData;
+    }
+    st.last_virtual_frame = now;
+    st.real_detected_count.store(0, std::memory_order_release);
+    st.real_tracked_count.store(0, std::memory_order_release);
+    *out_frame = {};
+    PopulateVirtualSkeletonFrame(st, *out_frame, elapsed_ms, now);
+    UpdatePreviewFromSkeleton(st, out_frame->SkeletonData[0], false, 1, 1);
+    static std::atomic_flag delivered_virtual;
+    if (!delivered_virtual.test_and_set()) {
+      REXLOG_INFO("First NuiSkeletonGetNextFrame delivered to guest (mode=VirtualFallback)");
+    }
+    result = 0u;
+  done_unlock:;
   }
-  st.last_virtual_frame = now;
-  st.real_detected_count.store(0, std::memory_order_release);
-  st.real_tracked_count.store(0, std::memory_order_release);
-  *out_frame = {};
-  PopulateVirtualSkeletonFrame(st, *out_frame, elapsed_ms, now);
-  static std::atomic_flag delivered_virtual;
-  if (!delivered_virtual.test_and_set()) {
-    REXLOG_INFO("First NuiSkeletonGetNextFrame delivered to guest (mode=VirtualFallback)");
+  if (trigger_opciones_after_unlock) {
+    TriggerGuidePauseNow();
   }
-  return 0u;
+  return result;
 }
 
 rex::u32 GetColorPixelCoordinatesFromDepthPixel(rex::u32 color_resolution,
@@ -1702,7 +1924,7 @@ rex::u32 GetColorPixelCoordinatesFromDepthPixel(rex::u32 color_resolution,
                                                 rex::be_i32* out_color_x,
                                                 rex::be_i32* out_color_y) {
   if (!out_color_x || !out_color_y || color_resolution != 2u) {
-    return 0x80070057u;  // E_INVALIDARG
+    return 0x80070057u;
   }
   if (view_area) {
     const rex::u32 zoom = *view_area;
@@ -1726,6 +1948,7 @@ rex::u32 GetElevationAngle(rex::be_i32* out_angle, rex::be_u32* out_flags) {
     LONG win_angle = 0;
     if (SUCCEEDED(st.fn_get_angle(&win_angle))) {
       angle = static_cast<rex::i32>(win_angle);
+      st.cached_elevation_deg.store(angle, std::memory_order_relaxed);
     }
   }
 #endif
@@ -1763,10 +1986,7 @@ bool HasRealTrackedSkeleton() {
 
 bool ConsumeVirtualWaveTrigger() {
   auto& st = State();
-  // Manual (HUD Saludar) and automatic (auto_skip_intro / auto_start_title) wave triggers
-  // are honored in BOTH modes: in real mode they are the escape hatch when the game's own
-  // wave-gesture evaluation does not fire (e.g. stuck on the intro video). Physical
-  // key/mouse waving still only applies to Virtual Kinect (see IsUserWavingInput callers).
+
   if (IsOverlayOpen(st)) {
     return false;
   }
@@ -1793,9 +2013,13 @@ bool ConsumeVirtualWaveTrigger() {
   const ActiveMenuSnapshot menu = QueryActiveButtons(st, now);
   const bool has_menu_buttons = !menu.left_buttons.empty() || !menu.right_buttons.empty();
   const bool hud_captured = st.hud_pointer_captured.load(std::memory_order_relaxed);
-  if (IsUserWavingInput(/*allow_left_click=*/!hud_captured && !has_menu_buttons)) {
-    st.last_wave_trigger_ms.store(elapsed_ms, std::memory_order_relaxed);
-    return true;
+  const bool wave_now = IsUserWavingInput(!hud_captured && !has_menu_buttons);
+  const bool wave_prev = st.wave_key_was_down.exchange(wave_now, std::memory_order_relaxed);
+  if (wave_now && (!wave_prev || (elapsed_ms - last_ms >= 2200))) {
+    if (elapsed_ms - last_ms >= 650) {
+      st.last_wave_trigger_ms.store(elapsed_ms, std::memory_order_relaxed);
+      return true;
+    }
   }
   if (st.auto_skip_intro.load(std::memory_order_relaxed) && elapsed_ms >= 15500 &&
       !st.auto_skip_fired.exchange(true, std::memory_order_acq_rel)) {
@@ -1834,10 +2058,29 @@ bool GetLogMenuButtons() {
   return State().log_menu_buttons.load(std::memory_order_relaxed);
 }
 
+void SetTestCameraSilhouette(bool enabled) {
+  State().test_camera_silhouette.store(enabled, std::memory_order_relaxed);
+}
+
+void SetControllerGlyphFamily(ControllerGlyphFamily family) {
+  State().controller_glyph.store(static_cast<rex::u8>(family), std::memory_order_relaxed);
+}
+
+ControllerGlyphFamily GetControllerGlyphFamily() {
+  return static_cast<ControllerGlyphFamily>(
+      State().controller_glyph.load(std::memory_order_relaxed));
+}
+
 void SetOpenSettingsCallback(std::function<void()> callback) {
   auto& st = State();
   std::lock_guard<std::mutex> lock(st.ui_cb_mutex);
   st.open_settings_cb = std::move(callback);
+}
+
+void SetOpenKinectTunerCallback(std::function<void()> callback) {
+  auto& st = State();
+  std::lock_guard<std::mutex> lock(st.ui_cb_mutex);
+  st.open_kinect_tuner_cb = std::move(callback);
 }
 
 void SetOverlayOpenQuery(std::function<bool()> query) {
@@ -1852,6 +2095,18 @@ void OpenSettingsMenu() {
   {
     std::lock_guard<std::mutex> lock(st.ui_cb_mutex);
     cb = st.open_settings_cb;
+  }
+  if (cb) {
+    cb();
+  }
+}
+
+void OpenKinectTuner() {
+  auto& st = State();
+  std::function<void()> cb;
+  {
+    std::lock_guard<std::mutex> lock(st.ui_cb_mutex);
+    cb = st.open_kinect_tuner_cb ? st.open_kinect_tuner_cb : st.open_settings_cb;
   }
   if (cb) {
     cb();
@@ -1937,4 +2192,15 @@ VirtualHudState GetVirtualHudState() {
   return st.hud_state;
 }
 
-}  // namespace applehead::nui
+KinectPreviewSnapshot GetKinectPreviewSnapshot() {
+  auto& st = State();
+  std::lock_guard<std::mutex> lock(st.preview_mutex);
+  KinectPreviewSnapshot out = st.preview_snap;
+  out.real_sensor_active = !IsUsingVirtualKinect();
+  out.physical_sensor_present =
+      out.real_sensor_active || (st.last_physical_count.load(std::memory_order_relaxed) > 0);
+  out.elevation_deg = st.cached_elevation_deg.load(std::memory_order_relaxed);
+  return out;
+}
+
+}

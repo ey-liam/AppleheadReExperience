@@ -1,0 +1,19 @@
+=====================================================================
+  Applehead Re-Experience - Guia de Packs de Texturas HD (Mods)
+=====================================================================
+
+COMO INSTALAR UN PACK DE TEXTURAS:
+1. Copia los archivos (.png, .dds, .jpg, .jpeg, .bmp o .tga) dentro de
+   la carpeta textures\ (puedes organizarlos en subcarpetas).
+2. Cada textura debe comenzar con su hash hexadecimal de 16 digitos,
+   por ejemplo: 0123456789ABCDEF.png o 0123456789ABCDEF_ropa_HD.dds.
+
+COMO CREAR TU PROPIO PACK EN ALTA RESOLUCION:
+1. Abre el juego -> Configuracion (F2) -> pestana Texturas (Mods).
+2. Activa Volcar texturas del juego a DDS (y opcionalmente Recarga en vivo).
+3. Juega las pantallas o canciones que quieras modificar.
+4. Abre texture_dump\ junto al ejecutable: cada archivo lleva su hash
+   de 16 digitos (ej. 0123456789ABCDEF DXT5 512x512.dds).
+5. Escala o edita esa imagen manteniendo el hash al inicio del nombre
+   y guardala en textures\.
+6. Con Recarga en vivo activa, veras los cambios en el juego al instante.

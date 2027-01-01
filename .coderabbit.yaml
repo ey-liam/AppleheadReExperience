@@ -1,0 +1,8 @@
+reviews:
+  auto_review:
+    enabled: false
+  profile: chill
+chat:
+  auto_reply: false
+knowledge_base:
+  opt_out: true

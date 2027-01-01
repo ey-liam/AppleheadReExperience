@@ -1,0 +1,46 @@
+=====================================================================
+  Applehead Re-Experience - Sistema de Mods (Ubisoft Shape360 / FIRE)
+=====================================================================
+
+COMO INSTALAR UN MOD:
+1. Crea una subcarpeta dentro de mods\, por ejemplo:
+     mods\MiModPersonalizado\
+2. Opcionalmente agrega un archivo mod.toml dentro de esa carpeta:
+     name = "Mi Mod de Menus y Escenarios"
+     author = "TuNombre"
+     version = "1.0"
+     description = "Personaliza menus 3D nativos, textos o coreografias"
+3. MODS DE MENUS Y TEXTOS NATIVOS (menu_patches.toml):
+   Agrega un menu_patches.toml en tu mod (o en config\menu_patches.toml)
+   para modificar textos, mover/escalar/ocultar botones 3D o clonar nuevos
+   botones FireEntity directamente dentro del motor Shape360 / FIRE:
+     [text_overrides]
+     "@MAIN_CTRL_TOUR" = "BAILAR SOLO"
+
+     [[button_transforms]]
+     match = "@MAIN_CTRL_COOP"
+     offset_xyz = [0.0, 0.0, 0.0]
+     scale = 4.0
+
+     [[custom_buttons]]
+     id = "mi_boton_mod"
+     template = "left"
+     title = "EXTRAS"
+     subtitle = "Mod personalizado."
+     action = "open_settings"
+     offset_xyz = [0.0, 145.0, 0.0]
+   Consulta docs\YETI-MENU-AND-MODDING.md para la referencia completa.
+
+4. REEMPLAZO DE ARCHIVOS DEL JUEGO (VFS Overlay):
+   Coloca tus archivos modificados respetando las rutas de assets\
+   (puedes ponerlos en mods\MiMod\assets\... o directo en mods\MiMod\):
+     - Scripts\Default\MainXbox360.script
+     - Data\PostureRecording\*.dat
+     - Bink\*.bik
+     - Audio\xenon\Dare\Packages\*.pk
+     - *_L.LIN
+5. Abre el Hub de inicio -> pestana Mods y activa tu mod antes de pulsar Jugar.
+   Los archivos originales en assets\ nunca se modifican.
+
+PACKS DE TEXTURAS HD:
+Coloca texturas por hash de 16 digitos (.png/.dds/.jpg) en textures\.

@@ -3,8 +3,18 @@
 #define APPLEHEAD_VERSION_MAJOR 0
 #define APPLEHEAD_VERSION_MINOR 1
 #define APPLEHEAD_VERSION_PATCH 0
-#define APPLEHEAD_VERSION_TWEAK 14
+#define APPLEHEAD_VERSION_TWEAK 17
 
-#define APPLEHEAD_VERSION_STR "0.1.0-alpha.14"
+#if defined(APPLEHEAD_PUBLIC_RELEASE) && APPLEHEAD_PUBLIC_RELEASE
+#define APPLEHEAD_IS_PUBLIC_RELEASE 1
+#define APPLEHEAD_VERSION_STR "0.1.0"
+#define APPLEHEAD_RELEASE_CHANNEL "Public Beta"
 #define APPLEHEAD_PRODUCT_NAME "Applehead Re-Experience"
-#define APPLEHEAD_WINDOW_TITLE "Applehead Re-Experience [Alpha v0.1.0-alpha.14]"
+#define APPLEHEAD_WINDOW_TITLE "Applehead Re-Experience [Public Beta v0.1.0]"
+#else
+#define APPLEHEAD_IS_PUBLIC_RELEASE 0
+#define APPLEHEAD_VERSION_STR "0.1.0-alpha.17"
+#define APPLEHEAD_RELEASE_CHANNEL "Local Alpha"
+#define APPLEHEAD_PRODUCT_NAME "Applehead Re-Experience"
+#define APPLEHEAD_WINDOW_TITLE "Applehead Re-Experience [Alpha v0.1.0-alpha.17]"
+#endif

@@ -16,6 +16,8 @@ const native_x_renderer::Profile& GetProfile() {
     p.upscale_resolve_outer_caller = 0x82f8d46cu;
     p.widens_cameras = true;
     p.unscaled_screen_fractions = true;
+    p.fill_screen_edge = true;
+    p.float_7e3_full_alpha = true;
     p.ao_radius = 60.0f;
 
     auto& d = p.device;
@@ -69,4 +71,4 @@ const native_x_renderer::Profile& GetProfile() {
   return profile;
 }
 
-}  // namespace applehead::nxr
+}

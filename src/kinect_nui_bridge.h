@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <functional>
 
 #include <rex/types.h>
@@ -80,10 +82,41 @@ struct VirtualHudState {
   bool hovered = false;
   bool is_right_arm = false;
   bool confirm_glove_ready = false;
+  bool opciones_hover = false;
+  float opciones_progress = 0.0f;
   float cursor_nx = 0.5f;
   float cursor_ny = 0.5f;
   int active_left_count = 0;
   int active_right_count = 0;
+};
+
+enum class ControllerGlyphFamily : rex::u8 {
+  kKeyboard = 0,
+  kXbox = 1,
+  kPlayStation = 2,
+  kNintendo = 3,
+};
+
+constexpr int kPreviewWidth = 80;
+constexpr int kPreviewHeight = 60;
+constexpr int kPreviewCellCount = kPreviewWidth * kPreviewHeight;
+
+struct KinectPreviewSnapshot {
+  bool real_sensor_active = false;
+  bool physical_sensor_present = false;
+  bool has_color_feed = false;
+  bool has_depth_feed = false;
+  bool has_skeleton = false;
+  int detected_count = 0;
+  int tracked_count = 0;
+  rex::u32 player_pixels = 0;
+  float player_distance_m = 0.0f;
+  int elevation_deg = 0;
+  std::array<std::uint32_t, kPreviewCellCount> color_abgr{};
+  std::array<std::uint16_t, kPreviewCellCount> depth_mm{};
+  std::array<std::uint8_t, kPreviewCellCount> player_mask{};
+  std::array<std::array<float, 3>, 20> joints{};
+  std::array<std::uint8_t, 20> joint_tracked{};
 };
 
 constexpr rex::u32 kNuiErrFrameNoData = 0x83010001u;
@@ -93,14 +126,35 @@ rex::u32 Initialize(rex::u32 flags);
 void Shutdown();
 void StopTicker();
 
+struct NativeImageStreamDesc {
+  rex::u32 image_type = 0;
+  rex::u32 resolution = 0;
+  rex::u32 flags = 0;
+  rex::u32 stream_kind = 0;
+  rex::u32 bytes_per_frame = 0;
+  rex::u32 width = 0;
+  rex::u32 height = 0;
+  rex::u32 pitch_div = 0;
+  rex::u32 d3dfmt_array = 0;
+  rex::u32 d3dfmt_single = 0;
+  rex::u32 frame_count = 0;
+  rex::u32 ring_base = 0;
+  rex::u32 phys_base = 0;
+};
+
 rex::u32 SetFrameEndEvent(rex::u32 event_handle, rex::u32 flags);
 rex::u32 OpenImageStream(rex::u32 image_type, rex::u32 resolution, rex::u32 flags,
                          rex::u32 frame_limit, rex::be_u32* out_handle);
+rex::u32 OpenNativeImageStream(const NativeImageStreamDesc& desc, rex::be_u32* out_handle);
 rex::u32 GetNextImageFrame(rex::u32 guest_handle, rex::u32 wait_ms, rex::be_u32* out_frame_slot);
 rex::u32 ReleaseImageFrame(rex::u32 guest_handle, rex::u32 guest_frame);
-// Latest delivered depth buffer (guest address + width), for CamToolsDepthRefine.
+
 rex::u32 CurrentDepthPixelsGuestAddr();
 rex::u32 CurrentDepthWidth();
+rex::u32 CurrentDepthStridePixels();
+bool HasRealDepthFrame();
+
+int ProbePhysicalKinectCount();
 rex::u32 EnableSkeletonTracking(rex::u32 flags);
 rex::u32 SetTrackedSkeletons(const rex::be_u32* tracking_ids);
 rex::u32 GetNextSkeletonFrame(rex::u32 wait_ms, XboxNuiSkeletonFrame* out_frame);
@@ -113,8 +167,7 @@ rex::u32 GetColorPixelCoordinatesFromDepthPixel(rex::u32 color_resolution,
 rex::u32 GetElevationAngle(rex::be_i32* out_angle, rex::be_u32* out_flags);
 bool IsReady();
 bool IsUsingVirtualKinect();
-// True when the real sensor delivered a detected (state >= 1) / tracked (state 2)
-// skeleton in its latest frame.
+
 bool HasRealDetectedSkeleton();
 bool HasRealTrackedSkeleton();
 bool ConsumeVirtualWaveTrigger();
@@ -125,10 +178,16 @@ void SetAutoStartTitle(bool enabled);
 void SetMouseCursorControl(bool enabled);
 void SetLogMenuButtons(bool enabled);
 bool GetLogMenuButtons();
+void SetTestCameraSilhouette(bool enabled);
+
+void SetControllerGlyphFamily(ControllerGlyphFamily family);
+ControllerGlyphFamily GetControllerGlyphFamily();
 
 void SetOpenSettingsCallback(std::function<void()> callback);
+void SetOpenKinectTunerCallback(std::function<void()> callback);
 void SetOverlayOpenQuery(std::function<bool()> query);
 void OpenSettingsMenu();
+void OpenKinectTuner();
 
 void SetHudPointerCaptured(bool captured);
 void TriggerVirtualWaveNow();
@@ -137,5 +196,6 @@ void TriggerGuidePauseNow();
 void ReportMenuButtonSample(rex::u32 btn_addr, bool is_right, float start_ang, float end_ang,
                             float min_r, float max_r, bool state5, bool hovered);
 VirtualHudState GetVirtualHudState();
+KinectPreviewSnapshot GetKinectPreviewSnapshot();
 
-}  // namespace applehead::nui
+}

@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <windows.h>
 
-// Minimal ATL CComPtr compatibility header when MSVC ATL (atlbase.h) is not installed.
 template <typename T>
 class CComPtr {
  public:

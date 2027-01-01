@@ -1,16 +1,21 @@
 {
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
+  "name": "Applehead Re-Experience",
   "repo": "ey-liam/AppleheadReExperience",
   "inputs": [
     {
       "id": "game",
-      "label": "Your disc image (.iso), extracted folder, or GOD package (TitleID 55530851) of Michael Jackson: The Experience for Xbox 360.",
+      "label": "Your copy of Michael Jackson: The Experience for Xbox 360: its disc image (.iso), GOD package, or extracted folder with Default.xex.",
       "formats": [
         { "type": "file", "extensions": ["iso"] },
         { "type": "folder" }
       ],
-      "check": { "ids": ["55530851"] }
+      "check": {
+        "file": "Default.xex",
+        "xdvdfs": "Default.xex",
+        "ids": ["55530851"]
+      }
     }
   ],
   "prepare": {
@@ -22,7 +27,266 @@
   },
   "start": {
     "program": ["Applehead Re-Experience.exe"],
-    "args": ["--play", "--game={input:game}"],
+    "args": ["--from_launcher", "--game={input:game}"],
     "opens": "game"
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "toml",
+      "file": [
+        { "path": "{data}/AppleheadReExperience.toml" }
+      ],
+      "game_path": "title/game_root",
+      "new": {
+        "native_x_renderer/enabled": "true",
+        "native_x_renderer/present_mode": "\"vsync\"",
+        "native_x_renderer/resolution_scale": "1",
+        "native_x_renderer/antialiasing": "\"smaa\"",
+        "native_x_renderer/scaling": "\"nis\"",
+        "native_x_renderer/sharpness": "0.5",
+        "gpu/anisotropic_override": "2"
+      }
+    }
+  ],
+  "saves": [
+    "{data}/user"
+  ],
+  "folders": {
+    "saves": [{ "path": "{data}/user" }],
+    "logs": [{ "path": "{data}/logs" }],
+    "mods": [{ "path": "{install}/mods" }],
+    "textures": [{ "path": "{install}/textures" }]
+  },
+  "exit_codes": {
+    "2": "It couldn't find your copy of Michael Jackson: The Experience (TitleID 55530851). Pick it again on the game's page."
+  },
+  "groups": [
+    { "id": "Display" },
+    { "id": "Graphics" },
+    { "id": "Controls & Audio" }
+  ],
+  "settings": [
+    {
+      "id": "window",
+      "label": "Window",
+      "group": "Display",
+      "help": "Fullscreen fills your screen and lets you switch apps quickly. Exclusive gives the game the screen to itself. Windowed uses Window size.",
+      "choices": [
+        { "label": "Fullscreen", "set": { "ui/fullscreen": "true", "ui/fullscreen_exclusive": "false" } },
+        { "label": "Exclusive", "set": { "ui/fullscreen": "true", "ui/fullscreen_exclusive": "true" } },
+        { "label": "Windowed", "set": { "ui/fullscreen": "false" } }
+      ],
+      "defaults": { "ui/fullscreen": "false", "ui/fullscreen_exclusive": "false" }
+    },
+    {
+      "id": "window_size",
+      "label": "Window size",
+      "group": "Display",
+      "help": "The size of the game's window in Windowed mode.",
+      "choices": [
+        { "label": "1280 x 720", "set": { "ui/window_width": "1280", "ui/window_height": "720", "ui/resolution": "\"1280x720\"" } },
+        { "label": "1600 x 900", "set": { "ui/window_width": "1600", "ui/window_height": "900", "ui/resolution": "\"1600x900\"" } },
+        { "label": "1920 x 1080", "set": { "ui/window_width": "1920", "ui/window_height": "1080", "ui/resolution": "\"1920x1080\"" } },
+        { "label": "2560 x 1440", "set": { "ui/window_width": "2560", "ui/window_height": "1440", "ui/resolution": "\"2560x1440\"" } },
+        { "label": "3840 x 2160", "set": { "ui/window_width": "3840", "ui/window_height": "2160", "ui/resolution": "\"3840x2160\"" } }
+      ],
+      "defaults": { "ui/window_width": "1280", "ui/window_height": "720", "ui/resolution": "\"1280x720\"", "ui/fullscreen": "false" },
+      "when": { "ui/fullscreen": "false" }
+    },
+    {
+      "id": "aspect_ratio",
+      "label": "Aspect ratio",
+      "group": "Display",
+      "help": "Fill widens the 3D stage camera to fill ultrawide and 16:10 screens without black bars or stretched menus.",
+      "choices": [
+        { "label": "Auto (16:9)", "set": { "applehead/aspect_mode": "\"auto\"" } },
+        { "label": "Fill screen (Hor+)", "set": { "applehead/aspect_mode": "\"stretch\"" } },
+        { "label": "16:10 (Hor+)", "set": { "applehead/aspect_mode": "\"16:10\"" } },
+        { "label": "21:9 Ultrawide (Hor+)", "set": { "applehead/aspect_mode": "\"21:9\"" } },
+        { "label": "32:9 Super Ultrawide (Hor+)", "set": { "applehead/aspect_mode": "\"32:9\"" } }
+      ],
+      "defaults": { "applehead/aspect_mode": "\"auto\"" }
+    },
+    {
+      "id": "vsync",
+      "label": "V-Sync",
+      "group": "Display",
+      "help": "Waits for your screen's refresh so songs and Bink videos never tear.",
+      "choices": [
+        { "label": "On", "set": { "native_x_renderer/present_mode": "\"vsync\"", "gpu/vsync": "true" } },
+        { "label": "Off", "set": { "native_x_renderer/present_mode": "\"immediate\"", "gpu/vsync": "false" } }
+      ],
+      "defaults": { "native_x_renderer/present_mode": "\"vsync\"", "gpu/vsync": "true" }
+    },
+    {
+      "id": "hdr",
+      "label": "HDR",
+      "group": "Display",
+      "help": "Presents Vulkan over a DXGI swapchain for Windows 11 Auto HDR and NVIDIA RTX HDR.",
+      "choices": [
+        { "label": "Off (SDR)", "set": { "applehead/hdr_mode": "\"off\"" } },
+        { "label": "Auto HDR / RTX HDR", "set": { "applehead/hdr_mode": "\"auto_hdr\"" } }
+      ],
+      "defaults": { "applehead/hdr_mode": "\"off\"" }
+    },
+    {
+      "id": "resolution",
+      "label": "Internal resolution",
+      "group": "Graphics",
+      "help": "What NativeXRenderer draws the 3D stage at. 720p is the console's own.",
+      "choices": [
+        { "label": "Match screen", "set": { "native_x_renderer/resolution_scale": "0" } },
+        { "label": "720p (1.0x)", "set": { "native_x_renderer/resolution_scale": "1" } },
+        { "label": "900p (1.25x)", "set": { "native_x_renderer/resolution_scale": "1.25" } },
+        { "label": "1080p (1.5x)", "set": { "native_x_renderer/resolution_scale": "1.5" } },
+        { "label": "1440p (2.0x)", "set": { "native_x_renderer/resolution_scale": "2" } }
+      ],
+      "defaults": { "native_x_renderer/resolution_scale": "1" }
+    },
+    {
+      "id": "antialiasing",
+      "label": "Upscaling & Antialiasing",
+      "group": "Graphics",
+      "help": "SMAA and FSR 3.1 work on any graphics card. DLAA and DLSS need an NVIDIA RTX card.",
+      "choices": [
+        { "label": "Off", "set": { "native_x_renderer/antialiasing": "\"off\"" } },
+        { "label": "FXAA", "set": { "native_x_renderer/antialiasing": "\"fxaa\"" } },
+        { "label": "SMAA", "set": { "native_x_renderer/antialiasing": "\"smaa\"" } },
+        { "label": "FSR 3.1 Native AA", "set": { "native_x_renderer/antialiasing": "\"fsr_native\"" } },
+        { "label": "FSR 3.1 Quality", "set": { "native_x_renderer/antialiasing": "\"fsr_quality\"" } },
+        { "label": "FSR 3.1 Performance", "set": { "native_x_renderer/antialiasing": "\"fsr_performance\"" } },
+        { "label": "DLAA (RTX)", "set": { "native_x_renderer/antialiasing": "\"dlaa\"" } },
+        { "label": "DLSS Quality (RTX)", "set": { "native_x_renderer/antialiasing": "\"dlss_quality\"" } },
+        { "label": "DLSS Performance (RTX)", "set": { "native_x_renderer/antialiasing": "\"dlss_performance\"" } }
+      ],
+      "defaults": { "native_x_renderer/antialiasing": "\"smaa\"" }
+    },
+    {
+      "id": "frame_generation",
+      "label": "Frame generation",
+      "group": "Graphics",
+      "help": "AMD FSR 3.1 frame interpolation for high-refresh monitors (requires an FSR 3.1 or DLSS mode above).",
+      "choices": [
+        { "label": "Off", "set": { "native_x_renderer/frame_generation": "false" } },
+        { "label": "FSR 3.1 Frame Gen", "set": { "native_x_renderer/frame_generation": "true" } }
+      ],
+      "defaults": { "native_x_renderer/frame_generation": "false" }
+    },
+    {
+      "id": "filtering",
+      "label": "Texture filtering",
+      "group": "Graphics",
+      "help": "Keeps reflective stage floors sharp at shallow angles.",
+      "choices": [
+        { "label": "Game's own", "set": { "gpu/anisotropic_override": "-1" } },
+        { "label": "2x", "set": { "gpu/anisotropic_override": "1" } },
+        { "label": "4x", "set": { "gpu/anisotropic_override": "2" } },
+        { "label": "8x", "set": { "gpu/anisotropic_override": "3" } },
+        { "label": "16x", "set": { "gpu/anisotropic_override": "4" } }
+      ],
+      "defaults": { "gpu/anisotropic_override": "2" }
+    },
+    {
+      "id": "post_processing",
+      "label": "Post-processing & Blur",
+      "group": "Graphics",
+      "help": "Controls Yeti engine blur, bloom, and secondary post-processing for a sharper picture or extra FPS.",
+      "choices": [
+        { "label": "Original", "set": { "applehead/yeti_blur_mode": "\"original\"" } },
+        { "label": "Reduced (Sharper)", "set": { "applehead/yeti_blur_mode": "\"reduced\"" } },
+        { "label": "No Blur", "set": { "applehead/yeti_blur_mode": "\"off\"" } },
+        { "label": "All Post-FX Off (+FPS)", "set": { "applehead/yeti_blur_mode": "\"no_postfx\"" } }
+      ],
+      "defaults": { "applehead/yeti_blur_mode": "\"original\"" }
+    },
+    {
+      "id": "particles",
+      "label": "Stage particles",
+      "group": "Graphics",
+      "help": "Controls stage sparks, fog, and additive effects.",
+      "choices": [
+        { "label": "Off (+FPS)", "set": { "applehead/yeti_particles": "\"off\"" } },
+        { "label": "Reduced (+FPS)", "set": { "applehead/yeti_particles": "\"reduced\"" } },
+        { "label": "Normal", "set": { "applehead/yeti_particles": "\"normal\"" } },
+        { "label": "Ultra", "set": { "applehead/yeti_particles": "\"ultra\"" } }
+      ],
+      "defaults": { "applehead/yeti_particles": "\"normal\"" }
+    },
+    {
+      "id": "ao",
+      "label": "Ambient occlusion",
+      "group": "Graphics",
+      "help": "Intel XeGTAO contact shadows on characters and stage props.",
+      "choices": [
+        { "label": "Off", "set": { "native_x_renderer/ao": "\"off\"" } },
+        { "label": "Low", "set": { "native_x_renderer/ao": "\"low\"" } },
+        { "label": "Medium", "set": { "native_x_renderer/ao": "\"medium\"" } },
+        { "label": "High", "set": { "native_x_renderer/ao": "\"high\"" } },
+        { "label": "Ultra", "set": { "native_x_renderer/ao": "\"ultra\"" } }
+      ],
+      "defaults": { "native_x_renderer/ao": "\"off\"" }
+    },
+    {
+      "id": "sensor_mode",
+      "label": "Motion sensor",
+      "group": "Controls & Audio",
+      "help": "Play with an Xbox 360 Kinect v1 sensor (Kinect Runtime v1.8) or sensor-free with mouse, keyboard, and gamepad.",
+      "choices": [
+        { "label": "Physical Kinect v1 (Auto fallback)", "set": { "applehead/sensor_mode": "\"kinect_v1\"", "applehead/force_virtual_kinect": "false" } },
+        { "label": "Virtual Kinect (Mouse / Keyboard / Pad)", "set": { "applehead/sensor_mode": "\"virtual\"", "applehead/force_virtual_kinect": "true" } }
+      ],
+      "defaults": { "applehead/sensor_mode": "\"kinect_v1\"", "applehead/force_virtual_kinect": "false" }
+    },
+    {
+      "id": "microphone",
+      "label": "Singing microphone",
+      "group": "Controls & Audio",
+      "help": "Uses your Windows default recording device as an Xbox 360 USB singing microphone.",
+      "choices": [
+        { "label": "Windows Default", "set": { "applehead/mic_device": "\"default\"", "apu/usb_microphone_1": "\"default\"" } },
+        { "label": "Off", "set": { "applehead/mic_device": "\"\"", "apu/usb_microphone_1": "\"\"" } }
+      ],
+      "defaults": { "applehead/mic_device": "\"default\"", "apu/usb_microphone_1": "\"default\"" }
+    },
+    {
+      "id": "language",
+      "label": "Language",
+      "group": "Controls & Audio",
+      "help": "The game's menus and subtitle language.",
+      "choices": [
+        { "label": "Follow Windows", "set": { "applehead/game_language": "0", "kernel/user_language": "0" } },
+        { "label": "Español", "set": { "applehead/game_language": "5", "kernel/user_language": "5" } },
+        { "label": "English", "set": { "applehead/game_language": "1", "kernel/user_language": "1" } },
+        { "label": "Français", "set": { "applehead/game_language": "4", "kernel/user_language": "4" } },
+        { "label": "Deutsch", "set": { "applehead/game_language": "3", "kernel/user_language": "3" } },
+        { "label": "Italiano", "set": { "applehead/game_language": "6", "kernel/user_language": "6" } }
+      ],
+      "defaults": { "applehead/game_language": "0", "kernel/user_language": "0" }
+    }
+  ],
+  "actions": [
+    { "id": "saves", "label": "Open Saves", "help": "Your profile, unlocked songs, and high scores.", "open": "saves" },
+    { "id": "mods", "label": "Open Mods Folder", "help": "Yeti VFS overlay mods and menu patches.", "open": "mods" },
+    { "id": "textures", "label": "Open HD Textures Folder", "help": "Custom hash-named HD texture packs.", "open": "textures" },
+    { "id": "logs", "label": "Open Logs", "help": "Diagnostic logs for bug reports.", "open": "logs" },
+    { "id": "cache", "label": "Shader cache", "help": "Compiled Vulkan and Xenos shaders. Clearing only helps if graphics look wrong after a GPU driver update.", "clear": "saves/cache" }
+  ],
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": { "vulkan": "1.3" }
+    },
+    "minimum": {
+      "os": "Windows 10 or Windows 11 (64-bit)",
+      "gpu": "Vulkan 1.3 or Direct3D 12 compatible GPU with up-to-date drivers",
+      "ram": "8 GB"
+    },
+    "recommended": {
+      "os": "Windows 11 (64-bit)",
+      "gpu": "Dedicated GPU with Vulkan 1.3 support (AMD Radeon, NVIDIA RTX, or Intel Arc)",
+      "ram": "16 GB"
+    },
+    "notes": "Physical Kinect v1 support requires the official Microsoft Kinect for Windows Runtime v1.8 and an Xbox 360 Kinect USB power adapter. Also playable without Kinect using Virtual Kinect."
   }
 }

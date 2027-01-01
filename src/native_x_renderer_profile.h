@@ -6,4 +6,4 @@ namespace applehead::nxr {
 
 const native_x_renderer::Profile& GetProfile();
 
-}  // namespace applehead::nxr
+}
