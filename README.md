@@ -6,6 +6,14 @@
 
 **Applehead Re-Experience** es una capa de compatibilidad y recompilación estática para ejecutar **Michael Jackson: The Experience** de Xbox 360 (`TitleID 55530851`) de forma nativa en Windows (x86-64), con renderizador Vulkan nativo, soporte para sensor **Kinect v1** y **Kinect Virtual**, micrófono de canto en PC, opciones gráficas avanzadas y carga de mods sin modificar los archivos originales del juego.
 
+## Capturas de pantalla
+
+| Launcher Hub (Gráficos) | Menú Principal Nativo |
+| :---: | :---: |
+| ![Launcher Hub Gráficos](docs/screenshots/hub-ajustes.png) | ![Menú Principal Nativo](docs/screenshots/menu-principal.png) |
+| **Carrusel 3D de Opciones** | **Configurador y Vista Previa de Kinect** |
+| ![Carrusel de Opciones](docs/screenshots/carrusel-opciones.png) | ![Configurador de Kinect](docs/screenshots/configurador-kinect.png) |
+
 ## Tecnología base y proyectos de referencia
 
 Este proyecto se construye y documenta sobre los siguientes cimientos técnicos de código abierto:
@@ -13,13 +21,14 @@ Este proyecto se construye y documenta sobre los siguientes cimientos técnicos 
 - **[ReXGlue SDK](https://github.com/rexglue/rexglue-sdk)** ([fork extendido por ElGuslml](https://github.com/ElGuslml/rexglue-sdk)): motor de recompilación estática que traduce el código PowerPC de Xbox 360 a C++ nativo y provee la capa de kernel, audio USB/micrófono y entrada en PC.
 - **[NativeXRenderer](https://github.com/ElGuslml/NativeXRenderer)**: renderizador nativo moderno sobre Vulkan / DiligentCore que sustituye la emulación pesada de Xenos GPU para alcanzar 60 FPS estables, formato panorámico Hor+, super-resolución (FSR 3.1 / DLSS), Frame Generation, XeGTAO y paquetes de texturas HD.
 - **[RecompLauncher](https://github.com/elripalda/RecompLauncher)** y **[RecompAchievements](https://github.com/elripalda/RecompAchievements)**: integración completa de manifiesto v1 (`nvidia.dlss`, `looks`, carpetas aisladas `{data}/mods` y `{data}/textures`) y puente nativo de logros Xbox 360.
+- **[Quiver Launcher](https://quiverlauncher.com)**: compatibilidad nativa con el catálogo de Quiver Launcher (`QUIVERLAUNCHER`, `QUIVER_DATA` y manifiesto `recomplauncher.json`) y verificación automática de lanzamientos en CI.
 - **[Xenia](https://xenia.jp/) / [Xenia Canary](https://github.com/xenia-canary/xenia-canary)**: investigación y referencia fundamental de la arquitectura Xbox 360, llamadas XAM, audio XMA2 y subsistema Kinect NUI.
 - **[Free-Riders-Recompiled](https://github.com/YuutaTsubasa/Free-Riders-Recompiled)**: proyecto de referencia clave para la implementación del puente de alto nivel (HLE) de las APIs NUI de Kinect en recompilaciones estáticas de Xbox 360.
 - **[GHWoR: Ultimate Edition](https://github.com/ElGuslml/GHWoR-Ultimate-Edition)**: referencia directa de integración conjunta entre ReXGlue SDK y NativeXRenderer, diseño de interfaz del launcher, menús de configuración y experiencia de usuario en PC.
 
-> **Estado actual: Beta Pública `v0.1.0`**
+> **Estado actual: Beta Pública `v0.1.1`**
 >
-> Esta es la **primera Beta Pública (`0.1.0`)**. El proyecto ya es jugable de principio a fin, pero al tratarse de una versión Beta en desarrollo activo todavía presenta errores y áreas por pulir. Se actualizará y mejorará de manera constante; si encuentras algún fallo o tienes sugerencias, puedes abrir un reporte en la sección de [Issues](https://github.com/ey-liam/AppleheadReExperience/issues).
+> Esta es la **Beta Pública `0.1.1`** (desarrollo local `0.1.1-alpha.1`). El proyecto ya es jugable de principio a fin, pero al tratarse de una versión Beta en desarrollo activo todavía presenta errores y áreas por pulir. Seguimos el esquema SemVer: correcciones menores incrementan el último dígito (`0.1.x`), actualizaciones grandes en Beta incrementan el segundo (`0.x.0`) y la primera versión estable pasará a `1.0.0`. Si encuentras algún fallo o tienes sugerencias, puedes abrir un reporte en la sección de [Issues](https://github.com/ey-liam/AppleheadReExperience/issues).
 
 ---
 
@@ -69,14 +78,25 @@ Este proyecto se construye y documenta sobre los siguientes cimientos técnicos 
 
 ## Instalación y uso rápido
 
-### Opción A: Con RecompLauncher
-1. Abre **RecompLauncher**, instala **Applehead Re-Experience** y selecciona tu copia de *Michael Jackson: The Experience* (Xbox 360: carpeta con `Default.xex` o imagen `.iso`).
-2. Ajusta las opciones deseadas en la página del juego y pulsa **Play**.
+### Requisitos de tu copia del juego (Formatos admitidos y verificación automática)
+
+Este repositorio **no incluye archivos protegidos del juego original**. Necesitas aportar tu propia copia legítima de *Michael Jackson: The Experience* para Xbox 360 (`TitleID 55530851`) en cualquiera de estos formatos:
+
+- **Carpeta extraída** con `Default.xex` y los archivos/carpetas originales del disco (por ejemplo `Michael.lin` / carpetas `.lin` y datos del juego).
+- **Paquete GOD / SVOD** (`55530851/00007000/` con su archivo contenedor `LIVE`/`PIRS`/`CON` y la carpeta `.data/Data0000`...).
+- **Imagen de disco `.iso`** en formato XDVDFS de Xbox 360 (con `Default.xex` válido dentro).
+- **Archivos comprimidos (`.zip`, `.rar`, `.7z`)**: debes **descomprimirlos primero** en tu PC. Si seleccionas un archivo comprimido o un juego equivocado, el validador automático de Applehead Re-Experience te mostrará un aviso claro antes de montar o arrancar.
+
+La verificación automática del `TitleID 55530851` y la estructura requerida se ejecuta en la línea de comandos (`--prepare` para launchers externos), en la pantalla inicial del Hub, en `Ajustes -> Partidas` y en la apertura directa desde el menú.
+
+### Opción A: Con RecompLauncher o Quiver Launcher
+1. Abre **RecompLauncher** o **Quiver Launcher**, instala **Applehead Re-Experience** y selecciona tu copia de *Michael Jackson: The Experience* (Xbox 360: carpeta extraída con `Default.xex`, paquete GOD `55530851/00007000` o imagen `.iso`).
+2. El validador comprobará el `TitleID 55530851` automáticamente. Ajusta las opciones deseadas en la página del juego y pulsa **Play**.
 
 ### Opción B: Uso independiente (Portable)
 1. Descarga el archivo `.zip` de la última versión en [Releases](https://github.com/ey-liam/AppleheadReExperience/releases) y extráelo en una carpeta.
 2. Ejecuta `Applehead Re-Experience.exe`.
-3. En el primer arranque, selecciona la carpeta extraída de tu copia del juego (que contenga `Default.xex`), configura tu sensor Kinect o Kinect Virtual, tu micrófono y tu nombre de jugador, y pulsa **Jugar**.
+3. En el primer arranque, selecciona la carpeta de tu copia del juego (extraída o GOD) o su archivo `.iso`/contenedor GOD, configura tu sensor Kinect o Kinect Virtual, tu micrófono y tu nombre de jugador, y pulsa **Jugar**.
 
 ### Atajos útiles durante el juego
 - **`Enter` / `A` (Xbox y Nintendo) / `X` (PlayStation):** Saltar cinemática de apertura o empezar en la pantalla de título.
@@ -111,6 +131,7 @@ Este proyecto fue posible gracias a las herramientas, bibliotecas e investigacio
 - **[NativeXRenderer](https://github.com/ElGuslml/NativeXRenderer)** -- `ElGuslml` (renderizador Vulkan nativo sobre DiligentCore).
 - **[GHWoR: Ultimate Edition](https://github.com/ElGuslml/GHWoR-Ultimate-Edition)** -- `ElGuslml` (referencia de integración ReXGlue + NativeXRenderer y diseño de opciones).
 - **[RecompLauncher](https://github.com/elripalda/RecompLauncher)** y **[RecompAchievements](https://github.com/elripalda/RecompAchievements)** -- `elripalda` (manifiesto `recomplauncher.json`, Easy Setup y puente nativo de logros `x360`).
+- **[Quiver Launcher](https://quiverlauncher.com)** -- catálogo de recompilaciones y flujo de validación/preparación externa (`QUIVERLAUNCHER` / `QUIVER_DATA`).
 - **[DiligentCore](https://github.com/DiligentGraphics/DiligentCore)** -- Diligent Graphics.
 - **[Dear ImGui](https://github.com/ocornut/imgui)** -- Omar Cornut.
 - **[Xenia](https://xenia.jp/) / [Xenia Canary](https://github.com/xenia-canary/xenia-canary)** -- Ben Vanik y colaboradores (referencia documental de subsistemas XAM y NUI de Xbox 360).

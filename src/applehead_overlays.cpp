@@ -684,6 +684,8 @@ void AppleheadModalOverlays::DrawRecompCredits(ImGuiIO& io, bool es) {
                  "Diligent Graphics & Omar Cornut - Cross-platform Vulkan backend & overlay UI.");
     credit_entry("RecompLauncher SDK (elripalda/RecompLauncher)",
                  "elripalda - RecompLauncher manifest specification & Easy Setup standard.");
+    credit_entry("Quiver Launcher (quiverlauncher.com)",
+                 "QuiverLauncher - Community catalog, Easy Setup host & release tracking API.");
     credit_entry("RecompAchievements (elripalda/RecompAchievements)",
                  "elripalda - Native Xbox 360 achievement unlock & quiet-toast bridge over RecompLauncher.");
     credit_entry("Microsoft Kinect for Windows SDK / Runtime v1.8",

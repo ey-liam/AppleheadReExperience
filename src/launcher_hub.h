@@ -35,7 +35,10 @@ struct HubCallbacks {
   std::function<void(const std::string&)> set_player_name;
   std::function<std::filesystem::path()> get_game_root;
   std::function<bool()> pick_game_root;
+  std::function<bool()> pick_game_file;
   std::function<bool()> has_valid_game_root;
+  std::function<std::string()> get_game_copy_error;
+  std::function<std::string()> get_game_copy_badge;
 
   std::function<bool()> get_force_virtual_kinect;
   std::function<void(bool)> set_force_virtual_kinect;

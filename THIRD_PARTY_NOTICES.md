@@ -41,7 +41,8 @@ Componentes principales incluidos por `NativeXRenderer` (cada uno conserva su li
 
 - **Sonic Free Riders Recompiled (`YuutaTsubasa/Free-Riders-Recompiled`)**: https://github.com/YuutaTsubasa/Free-Riders-Recompiled  --  Licencia **GNU GPL v3.0**. Referencia arquitectónica estudiada para hooks de alto nivel (HLE) sobre funciones estáticas `Nui*` en código recompilado (`src/nui_hooks.cpp`), backends para **Kinect v1** (`Kinect10.dll`), **Kinect v2** (`Kinect20.dll`) y pipeline opcional de cámara web con **ONNX Runtime 1.30.0** (MIT) y modelos **OpenCV Zoo MediaPipe** de detección de persona y pose (Apache 2.0).
 
-## 6. RecompLauncher y RecompAchievements
+## 6. RecompLauncher, Quiver Launcher y RecompAchievements
 
 - **RecompLauncher**: https://github.com/elripalda/RecompLauncher  --  Estandar abierto de manifiesto `recomplauncher.json`, integracion de launchers, Looks y soporte runtime de DLSS.
+- **Quiver Launcher**: https://quiverlauncher.com  --  Launcher de recompilaciones y API de validacion automatica de lanzamientos compatible con `recomplauncher.json` y variables `QUIVERLAUNCHER` / `QUIVER_DATA`.
 - **RecompAchievements**: https://github.com/elripalda/RecompAchievements  --  Licencia **Recomp Achievements License 1.1**, Copyright (c) 2026 Ripalda (`thirdparty/recomp-achievements/`). Puente nativo `x360` de logros hacia RecompLauncher, con componentes MIT incluidos (**rcheevos** y **cJSON**).

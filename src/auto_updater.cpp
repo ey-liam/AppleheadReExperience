@@ -301,7 +301,12 @@ std::wstring Utf8ToWide(const std::string& s) {
 }
 
 bool IsManagedByRecompLauncher() {
-  return HasNonEmptyEnv("RECOMPLAUNCHER") || HasNonEmptyEnv("RECOMPLAUNCHER_DATA");
+  return HasNonEmptyEnv("RECOMPLAUNCHER") || HasNonEmptyEnv("RECOMPLAUNCHER_DATA") ||
+         HasNonEmptyEnv("QUIVERLAUNCHER") || HasNonEmptyEnv("QUIVER_DATA");
+}
+
+bool ShouldSkipOwnLauncherByEnv() {
+  return HasNonEmptyEnv("RECOMPLAUNCHER") || HasNonEmptyEnv("QUIVERLAUNCHER");
 }
 
 AutoUpdater::AutoUpdater() {

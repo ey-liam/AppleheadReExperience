@@ -2,6 +2,19 @@
 
 Todos los cambios relevantes de **Applehead Re-Experience** se registran en este archivo.
 
+## [0.1.1] - Beta Pública 2 (Desarrollo local: `0.1.1-alpha.1`)
+- **Integración completa con Quiver Launcher y CI de lanzamientos**:
+  - Soporte en runtime para variables de entorno `QUIVERLAUNCHER` / `QUIVER_DATA` junto a `RECOMPLAUNCHER` / `RECOMPLAUNCHER_DATA`, permitiendo arrancar directamente con `--play`/`--from_launcher` o abrir el Hub propio sin perder el almacenamiento gestionado (`saves`, `mods`, `textures`, logs y auto-updater).
+  - Flujo de GitHub Actions `.github/workflows/quiver-release.yml` que notifica nuevos lanzamientos al endpoint oficial `/api/v1/apps/{slug}/check` de Quiver usando `QUIVER_TOKEN`.
+  - Créditos actualizados en el modal in-game y documentación con Quiver Launcher.
+- **Validador real de copias de Xbox 360 (`TitleID 55530851`)**:
+  - Validación y resolución unificada para carpeta extraída (`Default.xex` `XEX2` + assets del juego), paquete GOD/SVOD (`LIVE`/`PIRS`/`CON ` con `55530851` y `.data/Data0000`, rechazando DLC sueltos como paquete base) e imagen `.iso` (XDVDFS).
+  - Detección y rechazo explícito de archivos comprimidos (`.zip`, `.rar`, `.7z`, `.tar`, `.gz`, `.bz2`, `.xz`), carpetas vacías o juegos distintos con reporte exacto de `TitleID` en `--prepare`, onboarding del Hub, `Ajustes -> Partidas` y arranque directo.
+- **Launcher Hub y documentación**:
+  - Selector dual en onboarding y `Ajustes -> Partidas` para elegir tanto carpeta (extraída o GOD) como archivo (`.iso` o contenedor GOD), mostrando insignia de formato validado y mensaje claro si falta descomprimir o hay error.
+  - Añadidas 4 capturas de pantalla `1280x720` en `docs/screenshots/` y guía detallada de formatos soportados y verificación en `README.md`.
+  - Adoptado esquema SemVer explícito: correcciones menores en `0.1.x`, actualizaciones grandes de Beta en `0.x.0` y lanzamiento estable en `1.0.0`.
+
 ## [0.1.0] - Beta Pública 1 (Desarrollo local: `0.1.0-alpha.19`)
 
 ### Añadido y mejorado

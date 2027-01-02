@@ -1,0 +1,91 @@
+name: QuiverLauncher Release Sync
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Action to run against QuiverLauncher API
+        required: true
+        default: check_release
+        type: choice
+        options:
+          - check_release
+          - mark_fixed
+      version:
+        description: Release tag (for example v0.1.1)
+        required: true
+        default: v0.1.1
+        type: string
+      report_id:
+        description: Problem report ID when using mark_fixed
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  quiver-sync:
+    runs-on: ubuntu-latest
+    env:
+      QUIVER_APP_SLUG: michael-jackson-the-experience-applehead-re-experience
+    steps:
+      - name: Verify QUIVER_TOKEN secret is configured
+        id: check_secret
+        env:
+          QUIVER_TOKEN: ${{ secrets.QUIVER_TOKEN }}
+        run: |
+          if [ -z "$QUIVER_TOKEN" ]; then
+            echo "has_token=false" >> "$GITHUB_OUTPUT"
+            echo "QUIVER_TOKEN secret is not set; skipping QuiverLauncher notification."
+          else
+            echo "has_token=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Notify QuiverLauncher of published release
+        if: steps.check_secret.outputs.has_token == 'true' && (github.event_name == 'release' || inputs.action == 'check_release')
+        env:
+          QUIVER_TOKEN: ${{ secrets.QUIVER_TOKEN }}
+          REL_VERSION: ${{ github.event.release.tag_name || inputs.version }}
+        run: |
+          payload=$(printf '{"version":"%s"}' "$REL_VERSION")
+          http_code=$(curl -sS -o response.json -w "%{http_code}" -X POST \
+            -H "Authorization: Bearer $QUIVER_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "$payload" \
+            "https://api.quiverlauncher.com/api/v1/apps/${QUIVER_APP_SLUG}/check")
+          echo "Quiver check HTTP status: $http_code"
+          cat response.json || true
+          echo ""
+          if [ "$http_code" = "404" ]; then
+            echo "::notice::App is still pending catalog approval on QuiverLauncher (HTTP 404). Skipping failure."
+            exit 0
+          fi
+          if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+            exit 1
+          fi
+
+      - name: Mark QuiverLauncher report fixed in release
+        if: steps.check_secret.outputs.has_token == 'true' && github.event_name == 'workflow_dispatch' && inputs.action == 'mark_fixed'
+        env:
+          QUIVER_TOKEN: ${{ secrets.QUIVER_TOKEN }}
+          REL_VERSION: ${{ inputs.version }}
+          REPORT_ID: ${{ inputs.report_id }}
+        run: |
+          if [ -z "$REPORT_ID" ]; then
+            echo "report_id is required when action=mark_fixed"
+            exit 1
+          fi
+          payload=$(printf '{"version":"%s"}' "$REL_VERSION")
+          http_code=$(curl -sS -o response.json -w "%{http_code}" -X POST \
+            -H "Authorization: Bearer $QUIVER_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "$payload" \
+            "https://api.quiverlauncher.com/api/v1/developer/apps/${QUIVER_APP_SLUG}/feedback/${REPORT_ID}/fixed")
+          echo "Quiver mark_fixed HTTP status: $http_code"
+          cat response.json || true
+          echo ""
+          if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+            exit 1
+          fi

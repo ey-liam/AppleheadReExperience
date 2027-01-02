@@ -30,6 +30,7 @@ set(APPLEHEADREEXPERIENCE_HOST_SOURCES
   src/AppleheadReExperience_hooks.cpp
   src/applehead_overlays.cpp
   src/auto_updater.cpp
+  src/game_copy_validator.cpp
   src/kinect_nui_bridge.cpp
   src/launcher_hub.cpp
   src/mod_manager.cpp

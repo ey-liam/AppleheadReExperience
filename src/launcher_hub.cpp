@@ -854,12 +854,12 @@ void LauncherHubDialog::DrawTopBar(float w, float scale, bool es, ImFont* bold, 
 void LauncherHubDialog::DrawOnboarding(float w, float h, float scale, bool es, ImFont* title_font,
                                        ImFont* bold, ImFont* semibold, ImFont* regular,
                                        const NavInput& nav) {
-  if (nav.left || nav.up) onboarding_focus_ = 0;
-  if (nav.right || nav.down) onboarding_focus_ = 1;
+  if (nav.left || nav.up) onboarding_focus_ = (onboarding_focus_ + 2) % 3;
+  if (nav.right || nav.down) onboarding_focus_ = (onboarding_focus_ + 1) % 3;
 
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const float lx = 72.0f * scale;
-  float y = h * 0.17f;
+  float y = h * 0.14f;
 
   if (semibold) {
     dl->AddText(semibold, 13.0f * scale, ImVec2(lx, y), kAccentFill,
@@ -881,37 +881,66 @@ void LauncherHubDialog::DrawOnboarding(float w, float h, float scale, bool es, I
   }
   y += 66.0f * scale;
 
-  const float cw = std::min(520.0f * scale, w - lx * 2.0f);
-  const float ch = 112.0f * scale;
+  const float cw = std::min(680.0f * scale, w - lx * 2.0f);
+  const float ch = 128.0f * scale;
   dl->AddRectFilled(ImVec2(lx, y), ImVec2(lx + cw, y + ch), kGlassCard, 12.0f * scale);
   dl->AddRect(ImVec2(lx, y), ImVec2(lx + cw, y + ch), kBorderSoft, 12.0f * scale);
   if (bold && regular) {
     dl->AddText(bold, 15.0f * scale, ImVec2(lx + 20.0f * scale, y + 18.0f * scale), kTextPrimary,
-                es ? "Carpeta extraída con Default.xex" : "Extracted folder with Default.xex");
-    dl->AddText(regular, 13.5f * scale, ImVec2(lx + 20.0f * scale, y + 42.0f * scale), kTextDim,
-                es ? "El launcher no incluye archivos del juego. Usa tu copia legal."
-                   : "No game files are bundled. Provide your own legal copy.");
-    dl->AddText(regular, 13.5f * scale, ImVec2(lx + 20.0f * scale, y + 70.0f * scale), kAccentFill,
-                es ? "También compatible con paquetes GOD/SVOD e imágenes .iso"
-                   : "Also compatible with GOD/SVOD packages and .iso disc images");
+                es ? "Formatos verificados (TitleID 55530851)"
+                   : "Verified formats (TitleID 55530851)");
+    dl->AddText(regular, 13.5f * scale, ImVec2(lx + 20.0f * scale, y + 42.0f * scale), kTextMuted,
+                es ? "Carpeta extraída con Default.xex, paquete GOD (55530851/00007000) o imagen .iso."
+                   : "Extracted folder with Default.xex, GOD package (55530851/00007000), or .iso image.");
+    dl->AddText(regular, 13.5f * scale, ImVec2(lx + 20.0f * scale, y + 66.0f * scale), kAccentFill,
+                es ? "El launcher verifica que sea tu copia legítima de Xbox 360."
+                   : "The launcher verifies the Xbox 360 TitleID and required files automatically.");
+    dl->AddText(regular, 13.0f * scale, ImVec2(lx + 20.0f * scale, y + 92.0f * scale), kTextDim,
+                es ? "Nota: archivos comprimidos (.zip, .rar, .7z) deben descomprimirse primero."
+                   : "Note: compressed archives (.zip, .rar, .7z) must be extracted first.");
   }
-  y += ch + 28.0f * scale;
+  y += ch + 22.0f * scale;
+
+  const std::string copy_err = cb_.get_game_copy_error ? cb_.get_game_copy_error() : std::string();
+  if (!copy_err.empty()) {
+    const float eh = 40.0f * scale;
+    dl->AddRectFilled(ImVec2(lx, y), ImVec2(lx + cw, y + eh), IM_COL32(62, 18, 24, 225),
+                      10.0f * scale);
+    dl->AddRect(ImVec2(lx, y), ImVec2(lx + cw, y + eh), IM_COL32(255, 118, 128, 195),
+                10.0f * scale);
+    if (semibold) {
+      dl->AddText(semibold, 13.5f * scale, ImVec2(lx + 16.0f * scale, y + 11.0f * scale),
+                  IM_COL32(255, 200, 204, 255), copy_err.c_str());
+    }
+    y += eh + 16.0f * scale;
+  }
 
   ImGui::SetCursorScreenPos(ImVec2(lx, y));
-  const bool pick_click = DrawPillButton(
-      "##pick_game_btn", es ? "Seleccionar carpeta del juego" : "Select Game Folder",
-      ImVec2(280.0f * scale, 50.0f * scale), true, onboarding_focus_ == 0, bold, 16.0f * scale,
+  const bool pick_dir_click = DrawPillButton(
+      "##pick_game_btn",
+      es ? "Seleccionar carpeta (Extraída / GOD)" : "Select Folder (Extracted / GOD)",
+      ImVec2(290.0f * scale, 50.0f * scale), true, onboarding_focus_ == 0, bold, 15.0f * scale,
       25.0f * scale);
-  ImGui::SameLine(0.0f, 14.0f * scale);
+  ImGui::SameLine(0.0f, 12.0f * scale);
+  const bool pick_file_click = DrawPillButton(
+      "##pick_iso_btn",
+      es ? "Seleccionar archivo (.iso / GOD)" : "Select File (.iso / GOD)",
+      ImVec2(260.0f * scale, 50.0f * scale), false, onboarding_focus_ == 1, semibold,
+      14.5f * scale, 25.0f * scale);
+  ImGui::SameLine(0.0f, 12.0f * scale);
   const bool quit_click =
-      DrawPillButton("##quit_onboard", es ? "Salir" : "Exit", ImVec2(110.0f * scale, 50.0f * scale),
-                     false, onboarding_focus_ == 1, semibold, 15.0f * scale, 25.0f * scale);
+      DrawPillButton("##quit_onboard", es ? "Salir" : "Exit", ImVec2(105.0f * scale, 50.0f * scale),
+                     false, onboarding_focus_ == 2, semibold, 14.5f * scale, 25.0f * scale);
 
-  if (pick_click || (nav.confirm && onboarding_focus_ == 0)) {
+  if (pick_dir_click || (nav.confirm && onboarding_focus_ == 0)) {
     if (cb_.pick_game_root && cb_.pick_game_root()) {
       RefreshDevices();
     }
-  } else if (quit_click || nav.back || (nav.confirm && onboarding_focus_ == 1)) {
+  } else if (pick_file_click || (nav.confirm && onboarding_focus_ == 1)) {
+    if (cb_.pick_game_file && cb_.pick_game_file()) {
+      RefreshDevices();
+    }
+  } else if (quit_click || nav.back || (nav.confirm && onboarding_focus_ == 2)) {
     action_ = HubAction::kQuit;
   }
 }
@@ -2591,12 +2620,27 @@ void LauncherHubDialog::DrawSettingsTab(float w, float h, float scale, bool es, 
                });
     add_group(es ? "COPIA Y MANTENIMIENTO" : "GAME COPY & MAINTENANCE");
     const auto groot = cb_.get_game_root ? cb_.get_game_root() : std::filesystem::path();
+    const std::string copy_badge = cb_.get_game_copy_badge ? cb_.get_game_copy_badge() : std::string();
+    const std::string copy_err = cb_.get_game_copy_error ? cb_.get_game_copy_error() : std::string();
+    std::string copy_desc = es ? std::format("Actual: {}", rex::string::PathToUTF8(groot))
+                               : std::format("Current: {}", rex::string::PathToUTF8(groot));
+    if (!copy_err.empty()) {
+      copy_desc = copy_err + "\n" + copy_desc;
+    } else if (!copy_badge.empty()) {
+      copy_desc = copy_badge + "\n" + copy_desc;
+    }
     add_action("f_game", es ? "Cambiar carpeta del juego" : "Change Game Folder",
-               es ? "PARTIDAS" : "SAVES",
-               es ? std::format("Actual: {}", rex::string::PathToUTF8(groot))
-                  : std::format("Current: {}", rex::string::PathToUTF8(groot)),
-               es ? "Seleccionar" : "Browse", [this]() {
+               es ? "PARTIDAS" : "SAVES", copy_desc, es ? "Carpeta" : "Folder", [this]() {
                  if (cb_.pick_game_root) cb_.pick_game_root();
+               });
+    add_action("f_iso",
+               es ? "Seleccionar archivo de copia (.iso / GOD)"
+                  : "Select Game Copy File (.iso / GOD)",
+               es ? "PARTIDAS" : "SAVES",
+               es ? "Admite imagenes .iso de Xbox 360, paquetes GOD/SVOD o Default.xex. Los archivos .zip/.rar deben descomprimirse primero."
+                  : "Supports Xbox 360 .iso images, GOD/SVOD packages, or Default.xex. Extract .zip/.rar archives first.",
+               es ? "Archivo" : "Browse", [this]() {
+                 if (cb_.pick_game_file) cb_.pick_game_file();
                });
     add_action("f_cache", es ? "Limpiar caché de shaders" : "Clear Shader Cache",
                es ? "PARTIDAS" : "SAVES",
@@ -2613,9 +2657,9 @@ void LauncherHubDialog::DrawSettingsTab(float w, float h, float scale, bool es, 
     const auto up = updater_.GetSnapshot();
     add_group(es ? "ACTUALIZACIONES AUTOMATICAS" : "AUTO-UPDATES");
     if (up.phase == applehead::updater::UpdatePhase::kManagedByLauncher) {
-      add_action("u_rl", "RecompLauncher Enhanced", es ? "ACTUALIZACIONES" : "UPDATES",
-                 es ? "RecompLauncher gestiona las descargas e integridad de esta instalación."
-                    : "RecompLauncher manages updates and integrity automatically.",
+      add_action("u_rl", "RecompLauncher / QuiverLauncher", es ? "ACTUALIZACIONES" : "UPDATES",
+                 es ? "El launcher externo gestiona las descargas e integridad de esta instalación."
+                    : "Your external launcher manages updates and integrity automatically.",
                  es ? "Gestionado" : "Managed", nullptr);
     } else if (up.phase == applehead::updater::UpdatePhase::kUpdateAvailable &&
                !up.asset_url.empty()) {

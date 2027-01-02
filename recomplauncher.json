@@ -6,14 +6,13 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Your copy of Michael Jackson: The Experience for Xbox 360: its disc image (.iso), GOD package, or extracted folder with Default.xex.",
+      "label": "Your copy of Michael Jackson: The Experience for Xbox 360 (TitleID 55530851): disc image (.iso), GOD package, or extracted folder with Default.xex.",
+      "help": "Compressed .zip/.rar/.7z archives must be extracted first. Direct .iso, GOD (55530851/00007000), and extracted folders are verified automatically.",
       "formats": [
-        { "type": "file", "extensions": ["iso"] },
+        { "type": "file" },
         { "type": "folder" }
       ],
       "check": {
-        "file": "Default.xex",
-        "xdvdfs": "Default.xex",
         "ids": ["55530851"]
       }
     },

@@ -58,6 +58,7 @@
 #include "applehead_gfx_hooks.h"
 #include "applehead_overlays.h"
 #include "auto_updater.h"
+#include "game_copy_validator.h"
 #include "generated/default/AppleheadReExperience_init.h"
 #include "kinect_nui_bridge.h"
 #include "launcher_hub.h"
@@ -371,18 +372,24 @@ std::filesystem::path GetExecutableDir() {
 
 std::filesystem::path RecompLauncherDataDir() {
 #ifdef _WIN32
-  char* env = nullptr;
-  size_t len = 0;
-  if (_dupenv_s(&env, &len, "RECOMPLAUNCHER_DATA") == 0 && env != nullptr) {
-    std::filesystem::path out = (*env != '\0') ? std::filesystem::path(env)
-                                               : (GetExecutableDir() / "data");
-    std::free(env);
-    return out;
+  for (const char* var : {"RECOMPLAUNCHER_DATA", "QUIVER_DATA"}) {
+    char* env = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&env, &len, var) == 0 && env != nullptr) {
+      const bool non_empty = (*env != '\0');
+      std::filesystem::path out = non_empty ? std::filesystem::path(env) : std::filesystem::path();
+      std::free(env);
+      if (non_empty) {
+        return out;
+      }
+    }
   }
   return GetExecutableDir() / "data";
 #else
-  if (const char* env = std::getenv("RECOMPLAUNCHER_DATA"); env && *env) {
-    return std::filesystem::path(env);
+  for (const char* var : {"RECOMPLAUNCHER_DATA", "QUIVER_DATA"}) {
+    if (const char* env = std::getenv(var); env && *env) {
+      return std::filesystem::path(env);
+    }
   }
   return GetExecutableDir() / "data";
 #endif
@@ -1448,20 +1455,33 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
 
     auto& game_root_setting = GetTitleRuntime().GetTitlePaths().game_root;
     std::filesystem::path current_root = game_root_setting.Get();
-    std::error_code root_ec;
-    if (current_root.empty() || !std::filesystem::exists(current_root, root_ec)) {
+    auto cur_val = ValidateGamePathCached(current_root);
+    if (cur_val.ok) {
+      if (cur_val.resolved_mount_path != current_root) {
+        ApplyRuntimeSetting(game_root_setting, cur_val.resolved_mount_path);
+        SaveSettingsToDisk();
+        current_root = cur_val.resolved_mount_path;
+        ValidateGamePathCached(current_root);
+      }
+      REXLOG_INFO("Using verified game_root: '{}' (TitleID {:08X})",
+                  rex::string::PathToUTF8(current_root), cur_val.title_id);
+    } else {
+      if (!current_root.empty()) {
+        game_copy_error_ = (applehead_settings_.game_language.Get() == 1)
+                               ? cur_val.reason_en
+                               : cur_val.reason_es;
+        REXLOG_WARN("Invalid configured game_root '{}': {}",
+                    rex::string::PathToUTF8(current_root), cur_val.reason_en);
+      }
       if (!should_show_hub && !GetUI().IsHeadless()) {
         auto picked = GetUI().ShowFileDialog({
             .mode = rex::ui::FileDialogConfig::Mode::kOpenFolder,
-            .title = "Selecciona la carpeta del juego (con Default.xex)",
+            .title = "Selecciona la carpeta del juego (Extraida o GOD, TitleID 55530851)",
         });
         if (picked && !picked->empty()) {
-          ApplyRuntimeSetting(game_root_setting, picked->front());
-          SaveSettingsToDisk();
+          TrySelectAndApplyGameCopy(picked->front(), false);
         }
       }
-    } else {
-      REXLOG_INFO("Using game_root: '{}'", rex::string::PathToUTF8(current_root));
     }
 
     applehead::gfx::SetYetiBlurMode(ParseYetiBlurMode(applehead_settings_.yeti_blur_mode.Get()));
@@ -3467,26 +3487,50 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       });
       saves.rows.push_back({
           .kind = rex::ui::GameMenuRow::Kind::kButton,
-          .label = es ? "Cambiar carpeta del juego (assets)" : "Change Game Assets Folder",
-          .hint = es ? "Selecciona otra carpeta que contenga Default.xex"
-                     : "Pick another extracted game folder containing Default.xex",
+          .label = es ? "Cambiar carpeta del juego (Extraida / GOD)" : "Change Game Folder (Extracted / GOD)",
+          .hint = !game_copy_error_.empty()
+                      ? game_copy_error_
+                      : (es ? "Selecciona carpeta extraida con Default.xex o paquete GOD (55530851/00007000)"
+                            : "Pick extracted folder with Default.xex or GOD package (55530851/00007000)"),
           .press =
               [this]() {
                 auto picked = GetUI().ShowFileDialog({
                     .mode = rex::ui::FileDialogConfig::Mode::kOpenFolder,
-                    .title = "Selecciona la carpeta del juego (con Default.xex)",
+                    .title = "Selecciona la carpeta del juego (Extraida o GOD, TitleID 55530851)",
                 });
                 if (picked && !picked->empty()) {
-                  ApplyRuntimeSetting(GetTitleRuntime().GetTitlePaths().game_root,
-                                      picked->front());
-                  SaveSettingsToDisk();
-                  game_root_changed_ = true;
-                  pending_restart_ = true;
+                  TrySelectAndApplyGameCopy(picked->front(), true);
                 }
               },
           .when = game_root_changed_
-                      ? (es ? "Ruta actualizada - aplica al próximo inicio"
-                            : "Path updated - applies next launch")
+                      ? (es ? "Copia verificada - aplica al proximo inicio"
+                            : "Verified copy - applies next launch")
+                      : when_next_launch,
+      });
+      saves.rows.push_back({
+          .kind = rex::ui::GameMenuRow::Kind::kButton,
+          .label = es ? "Seleccionar archivo de copia (.iso / GOD)" : "Select Game Copy File (.iso / GOD)",
+          .hint = !game_copy_error_.empty()
+                      ? game_copy_error_
+                      : (es ? "Selecciona una imagen .iso de Xbox 360, archivo GOD o Default.xex"
+                            : "Pick an Xbox 360 .iso image, GOD header file, or Default.xex"),
+          .press =
+              [this]() {
+                auto picked = GetUI().ShowFileDialog({
+                    .mode = rex::ui::FileDialogConfig::Mode::kOpenFile,
+                    .title = "Selecciona tu .iso, Default.xex o paquete GOD (55530851)",
+                    .filters = {
+                        {.name = "Xbox 360 ISO / XEX", .pattern = "iso;xex"},
+                        {.name = "All files (GOD)", .pattern = "*"},
+                    },
+                });
+                if (picked && !picked->empty()) {
+                  TrySelectAndApplyGameCopy(picked->front(), true);
+                }
+              },
+          .when = game_root_changed_
+                      ? (es ? "Copia verificada - aplica al proximo inicio"
+                            : "Verified copy - applies next launch")
                       : when_next_launch,
       });
       saves.rows.push_back({
@@ -3907,21 +3951,39 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     };
     cb.get_game_root = [this]() { return GetTitleRuntime().GetTitlePaths().game_root.Get(); };
     cb.has_valid_game_root = [this]() -> bool {
-      const auto p = GetTitleRuntime().GetTitlePaths().game_root.Get();
-      std::error_code ec;
-      return !p.empty() && std::filesystem::exists(p, ec);
+      return ValidateGamePathCached(GetTitleRuntime().GetTitlePaths().game_root.Get()).ok;
     };
     cb.pick_game_root = [this]() -> bool {
       auto picked = GetUI().ShowFileDialog({
           .mode = rex::ui::FileDialogConfig::Mode::kOpenFolder,
-          .title = "Selecciona la carpeta del juego (con Default.xex)",
+          .title = "Selecciona la carpeta del juego (Extraida o GOD, TitleID 55530851)",
       });
       if (picked && !picked->empty()) {
-        ApplyRuntimeSetting(GetTitleRuntime().GetTitlePaths().game_root, picked->front());
-        SaveSettingsToDisk();
-        return true;
+        return TrySelectAndApplyGameCopy(picked->front(), !in_hub_);
       }
       return false;
+    };
+    cb.pick_game_file = [this]() -> bool {
+      auto picked = GetUI().ShowFileDialog({
+          .mode = rex::ui::FileDialogConfig::Mode::kOpenFile,
+          .title = "Selecciona tu .iso, Default.xex o paquete GOD (55530851)",
+          .filters = {
+              {.name = "Xbox 360 ISO / XEX", .pattern = "iso;xex"},
+              {.name = "All files (GOD)", .pattern = "*"},
+          },
+      });
+      if (picked && !picked->empty()) {
+        return TrySelectAndApplyGameCopy(picked->front(), !in_hub_);
+      }
+      return false;
+    };
+    cb.get_game_copy_error = [this]() { return game_copy_error_; };
+    cb.get_game_copy_badge = [this]() -> std::string {
+      const auto v = ValidateGamePathCached(GetTitleRuntime().GetTitlePaths().game_root.Get());
+      if (!v.ok) return {};
+      const bool es = (applehead_settings_.game_language.Get() != 1);
+      return std::string(applehead::copy::GameCopyFormatLabel(v.format, es)) +
+             " - TitleID 55530851";
     };
 
     cb.get_force_virtual_kinect = [this]() { return applehead_settings_.force_virtual_kinect.Get(); };
@@ -4560,6 +4622,44 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
   bool pending_restart_ = false;
   std::atomic<int> native_fs_pending_{-1};
   std::atomic<int> native_res_pending_{-1};
+  mutable std::string cached_val_key_;
+  mutable applehead::copy::GameCopyValidation cached_val_;
+  std::string game_copy_error_;
+
+  applehead::copy::GameCopyValidation ValidateGamePathCached(
+      const std::filesystem::path& p) const {
+    const std::string key = rex::string::PathToUTF8(p);
+    if (!key.empty() && key == cached_val_key_) {
+      return cached_val_;
+    }
+    cached_val_key_ = key;
+    cached_val_ = applehead::copy::ValidateAndResolveGameCopy(p);
+    return cached_val_;
+  }
+
+  bool TrySelectAndApplyGameCopy(const std::filesystem::path& raw_path,
+                                 bool mark_restart) {
+    const auto val = applehead::copy::ValidateAndResolveGameCopy(raw_path);
+    const bool es = (applehead_settings_.game_language.Get() != 1);
+    if (!val.ok) {
+      game_copy_error_ = es ? val.reason_es : val.reason_en;
+      REXLOG_WARN("Rejected invalid game copy '{}': {}",
+                  rex::string::PathToUTF8(raw_path), val.reason_en);
+      return false;
+    }
+    game_copy_error_.clear();
+    cached_val_key_ = rex::string::PathToUTF8(val.resolved_mount_path);
+    cached_val_ = val;
+    ApplyRuntimeSetting(GetTitleRuntime().GetTitlePaths().game_root, val.resolved_mount_path);
+    SaveSettingsToDisk();
+    if (mark_restart) {
+      game_root_changed_ = true;
+      pending_restart_ = true;
+    }
+    REXLOG_INFO("Verified game copy '{}' -> '{}' (TitleID {:08X})",
+                rex::string::PathToUTF8(raw_path), cached_val_key_, val.title_id);
+    return true;
+  }
 };
 
 std::string TomlEscapeSingleQuoted(std::string_view value) {
@@ -4589,56 +4689,47 @@ int RunRecompLauncherPrepare(const rex::CLIArgList& args) {
   const auto data_dir = RecompLauncherDataDir();
   const auto prepared_path = data_dir / "prepared.toml";
 
-  std::filesystem::path game_root;
-  if (std::filesystem::is_directory(game_path, ec)) {
-    if (std::filesystem::exists(game_path / "Default.xex", ec)) {
-      game_root = game_path;
-
-      const auto assets_dir = exe_dir / "assets";
-      const auto assets_real = std::filesystem::weakly_canonical(assets_dir, ec);
-      const auto game_real = std::filesystem::weakly_canonical(game_path, ec);
-      if (assets_real != game_real && !std::filesystem::exists(assets_dir / "Default.xex", ec)) {
-        std::filesystem::remove_all(assets_dir, ec);
-        const std::wstring cmd = L"mklink /J \"" + assets_dir.wstring() + L"\" \"" +
-                                 game_real.wstring() + L"\" >nul 2>&1";
-        if (_wsystem(cmd.c_str()) != 0) {
-          std::printf("progress 0.5 Copying link skipped (assets not linked); game_root saved\n");
-        }
-      }
-    } else if (std::filesystem::is_directory(game_path / "55530851" / "00007000", ec)) {
-      game_root = game_path;
-    } else {
-      std::printf("wrong-input game folder has no Default.xex; pick the extracted game folder\n");
-      return 2;
-    }
-  } else if (std::filesystem::is_regular_file(game_path, ec)) {
-    std::string ext = game_path.extension().string();
-    for (char& c : ext) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    if (ext != ".iso") {
-      std::printf("wrong-input game expected a disc image (.iso) or an extracted folder\n");
-      return 2;
-    }
-    game_root = game_path;
-  } else {
-    std::printf("wrong-input game path does not exist\n");
+  const auto val = applehead::copy::ValidateAndResolveGameCopy(game_path);
+  if (!val.ok) {
+    std::printf("wrong-input game %s\n", val.reason_en.c_str());
     return 2;
+  }
+
+  const std::filesystem::path game_root = val.resolved_mount_path;
+  if (val.format == applehead::copy::GameCopyFormat::kExtractedFolder) {
+    const auto assets_dir = exe_dir / "assets";
+    const auto assets_real = std::filesystem::weakly_canonical(assets_dir, ec);
+    const auto game_real = std::filesystem::weakly_canonical(game_root, ec);
+    if (assets_real != game_real && !std::filesystem::exists(assets_dir / "Default.xex", ec)) {
+      std::filesystem::remove_all(assets_dir, ec);
+      const std::wstring cmd = L"mklink /J \"" + assets_dir.wstring() + L"\" \"" +
+                               game_real.wstring() + L"\" >nul 2>&1";
+      if (_wsystem(cmd.c_str()) != 0) {
+        std::printf("progress 0.5 Copying link skipped (assets not linked); game_root saved\n");
+      }
+    }
   }
 
   std::printf("progress 0.5 Preparing...\n");
   std::fflush(stdout);
 
   const std::string game_root_utf8 = rex::string::PathToUTF8(game_root);
+  const char* fmt_tag = "extracted";
+  if (val.format == applehead::copy::GameCopyFormat::kDiscImageIso) {
+    fmt_tag = "iso";
+  } else if (val.format == applehead::copy::GameCopyFormat::kGodPackage) {
+    fmt_tag = "god";
+  }
   std::filesystem::create_directories(data_dir, ec);
   std::ofstream out(prepared_path);
   if (!out.is_open()) {
     std::printf("wrong-input game could not write prepared.toml in the data folder\n");
     return 2;
   }
-  out << "# Written by Applehead Re-Experience --prepare (RecompLauncher)\n";
+  out << "# Written by Applehead Re-Experience --prepare (RecompLauncher / Quiver)\n";
   out << "game_root = '" << TomlEscapeSingleQuoted(game_root_utf8) << "'\n";
   out << "title_id = '55530851'\n";
+  out << "format = '" << fmt_tag << "'\n";
   out.close();
 
   std::printf("progress 1 Already built\n");
@@ -4647,9 +4738,11 @@ int RunRecompLauncherPrepare(const rex::CLIArgList& args) {
 }
 
 rex::CLIArgList RewriteRecompLauncherPlayArgs(const rex::CLIArgList& args) {
-  const bool from_launcher =
-      args.Has("play") || args.Has("from_launcher") || applehead::updater::IsManagedByRecompLauncher();
-  if (!from_launcher) {
+  const bool has_data_env = applehead::updater::IsManagedByRecompLauncher();
+  const bool skip_hub = args.Has("play") || args.Has("from_launcher") ||
+                        applehead::updater::ShouldSkipOwnLauncherByEnv();
+  const bool rewrite = has_data_env || skip_hub;
+  if (!rewrite) {
     return args;
   }
   std::vector<std::string> tokens;
@@ -4679,7 +4772,7 @@ rex::CLIArgList RewriteRecompLauncherPlayArgs(const rex::CLIArgList& args) {
     tokens.push_back(tok);
   }
   const auto data_dir = RecompLauncherDataDir();
-  if (!has_app_root && applehead::updater::IsManagedByRecompLauncher()) {
+  if (!has_app_root && has_data_env) {
     std::error_code ec;
     std::filesystem::create_directories(data_dir, ec);
     tokens.push_back("--app.root=" + rex::string::PathToUTF8(data_dir));
@@ -4705,9 +4798,14 @@ rex::CLIArgList RewriteRecompLauncherPlayArgs(const rex::CLIArgList& args) {
     }
   }
   if (!game_value.empty() && !has_game_root) {
-    tokens.push_back("--title.game_root=" + game_value);
+    const auto val = applehead::copy::ValidateAndResolveGameCopy(game_value);
+    const std::string resolved = val.ok ? rex::string::PathToUTF8(val.resolved_mount_path)
+                                        : game_value;
+    tokens.push_back("--title.game_root=" + resolved);
   }
-  tokens.push_back("--applehead.skip_launcher=true");
+  if (skip_hub) {
+    tokens.push_back("--applehead.skip_launcher=true");
+  }
   return rex::CLIArgList::Parse(std::span<const std::string>(tokens));
 }
 

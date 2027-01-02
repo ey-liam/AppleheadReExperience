@@ -30,6 +30,7 @@ struct UpdateSnapshot {
 };
 
 bool IsManagedByRecompLauncher();
+bool ShouldSkipOwnLauncherByEnv();
 
 class AutoUpdater {
  public:
