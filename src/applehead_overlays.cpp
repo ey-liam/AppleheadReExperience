@@ -234,18 +234,19 @@ void AppleheadModalOverlays::DrawKinectTuner(ImGuiIO& io, bool es) {
     }
     return false;
   };
-  const bool nav_up = ImGui::IsKeyPressed(ImGuiKey_UpArrow, true) ||
-                      sample_pad_dir(0, (pad_state.buttons & rex::hid::kPadDPadUp) != 0 ||
-                                            ly > nav_thresh);
-  const bool nav_down = ImGui::IsKeyPressed(ImGuiKey_DownArrow, true) ||
-                        sample_pad_dir(1, (pad_state.buttons & rex::hid::kPadDPadDown) != 0 ||
-                                              ly < -nav_thresh);
-  const bool nav_left = ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true) ||
-                        sample_pad_dir(2, (pad_state.buttons & rex::hid::kPadDPadLeft) != 0 ||
-                                              lx < -nav_thresh);
-  const bool nav_right = ImGui::IsKeyPressed(ImGuiKey_RightArrow, true) ||
-                         sample_pad_dir(3, (pad_state.buttons & rex::hid::kPadDPadRight) != 0 ||
-                                               lx > nav_thresh);
+  const bool pad_dir_u =
+      sample_pad_dir(0, (pad_state.buttons & rex::hid::kPadDPadUp) != 0 || ly > nav_thresh);
+  const bool pad_dir_d =
+      sample_pad_dir(1, (pad_state.buttons & rex::hid::kPadDPadDown) != 0 || ly < -nav_thresh);
+  const bool pad_dir_l =
+      sample_pad_dir(2, (pad_state.buttons & rex::hid::kPadDPadLeft) != 0 || lx < -nav_thresh);
+  const bool pad_dir_r =
+      sample_pad_dir(3, (pad_state.buttons & rex::hid::kPadDPadRight) != 0 || lx > nav_thresh);
+  const bool nav_up = ImGui::IsKeyPressed(ImGuiKey_UpArrow, true) || pad_dir_u;
+  const bool nav_down = ImGui::IsKeyPressed(ImGuiKey_DownArrow, true) || pad_dir_d;
+  const bool nav_left = ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true) || pad_dir_l;
+  const bool nav_right = ImGui::IsKeyPressed(ImGuiKey_RightArrow, true) || pad_dir_r;
+  const bool pad_nav_moved = pad_dir_u || pad_dir_d || pad_dir_l || pad_dir_r;
 
   bool nav_moved = false;
   if (nav_up) {
@@ -266,14 +267,14 @@ void AppleheadModalOverlays::DrawKinectTuner(ImGuiIO& io, bool es) {
       nav_moved = true;
     }
   }
-  if (nav_moved && vib_on) {
+  if (nav_moved && pad_nav_moved && vib_on) {
     rumble_.Trigger(input_, active_pad_slot_, 0x0000, 0x2200, now_s, 0.028);
   }
 
+  const bool pad_confirm_now = (pad_pressed & confirm_mask) != 0;
   const bool nav_confirm = ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
                            ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
-                           ImGui::IsKeyPressed(ImGuiKey_Space, false) ||
-                           ((pad_pressed & confirm_mask) != 0);
+                           ImGui::IsKeyPressed(ImGuiKey_Space, false) || pad_confirm_now;
   if (nav_confirm) {
     if (tuner_focus_ == 4) {
       CloseAll();
@@ -290,7 +291,7 @@ void AppleheadModalOverlays::DrawKinectTuner(ImGuiIO& io, bool es) {
         "kinect_v1", "kinect_v2", "webcam", "virtual"};
     if (tuner_focus_ >= 0 && tuner_focus_ < 4 && cb_.set_sensor_mode) {
       cb_.set_sensor_mode(kTunerModes[static_cast<size_t>(tuner_focus_)]);
-      if (vib_on) {
+      if (pad_confirm_now && vib_on) {
         rumble_.Trigger(input_, active_pad_slot_, 0x2000, 0x4200, now_s, 0.055);
       }
     }

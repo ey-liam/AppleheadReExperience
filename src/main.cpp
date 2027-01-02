@@ -924,12 +924,10 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
                    (std::hypot(rx_cur, ry_cur) > dz));
 
     if (settings_->controller_glyphs.Get() == "auto") {
-      if (pad_active_now && input_) {
+      if (pad_active_now) {
         rex::hid::PadInfo pad_info{};
-        if (auto pinfo = input_->GetPadInfo(active_pad_slot_)) {
-          pad_info = *pinfo;
-          applehead::nui::SetControllerGlyphFamily(applehead::pad::DetectPadFamilyFromInfo(pad_info));
-        } else if (applehead::pad::FindFirstConnectedPadInfo(input_, pad_info)) {
+        if (applehead::pad::GetCachedPadInfo(active_pad_slot_, pad_info) ||
+            applehead::pad::FindFirstConnectedPadInfo(input_, pad_info)) {
           applehead::nui::SetControllerGlyphFamily(applehead::pad::DetectPadFamilyFromInfo(pad_info));
         }
       } else if (!pad_active_now &&
@@ -972,6 +970,7 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
     bool dm_back = false;
     bool dm_page_prev = false;
     bool dm_page_next = false;
+    bool pad_nav_any = false;
 
     if (applehead::gfx::IsFreeCameraEnabled()) {
       applehead::shape360::UpdateDirectMenuInput({.freecam_active = true});
@@ -1104,6 +1103,8 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
       dm_back = key_back_trig || pad_back_trig;
       dm_page_prev = pad_lb_trig;
       dm_page_next = pad_rb_trig;
+      pad_nav_any = pad_ok && (pad_up_trig || pad_dn_trig || pad_lt_trig || pad_rt_trig ||
+                               pad_confirm_trig || pad_back_trig || pad_lb_trig || pad_rb_trig);
 
       if (!hud.has_menu_buttons && !carousel_open &&
           (key_confirm_trig || pad_confirm_trig || (!main_menu_seen_ever_ && pad_start_trig))) {
@@ -1263,7 +1264,7 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
       dm_in.on_main_menu = hud.on_main_menu;
       const auto dm_fb = applehead::shape360::UpdateDirectMenuInput(dm_in);
 
-      if (!input_ || input_->GetSettings().vibration.Get()) {
+      if (pad_nav_any && (!input_ || input_->GetSettings().vibration.Get())) {
         if (dm_fb.confirmed) {
           rumble_.Trigger(input_, active_pad_slot_, 0x2200, 0x4500, now_s, 0.055);
         } else if (dm_fb.backed) {
@@ -1759,6 +1760,7 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
                      &modal_overlays_, [this]() { return IsSpanishLocalePreferred(); });
     hud_dialog_guard_ = GetUI().AddDialog(hud_dialog_);
 
+    applehead::pad::RefreshPadInfoBlocking(&GetInput());
     RefreshPadGlyphFamilySync();
     {
       const float dz = std::clamp(
@@ -1782,11 +1784,13 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
         }
         pad_probe_pending_ = false;
         lk.unlock();
+        applehead::pad::RefreshPadInfoBlocking(&GetInput());
         RefreshPadGlyphFamilySync();
       }
     });
     pad_conn_guard_ = GetInput().OnConnectionChange([this](rex::u32 user, bool) {
       if (user < rex::hid::IInputSystem::kMaxUsers) {
+        applehead::pad::RequestInfoRefresh();
         {
           std::lock_guard<std::mutex> lk(pad_probe_mtx_);
           pad_probe_pending_ = true;
@@ -4102,6 +4106,8 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       StartLauncherHub();
     }
 
+    applehead::pad::StartAsyncHost(&GetInput());
+
     return rex::Ok();
   }
 
@@ -4127,6 +4133,7 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     hud_dialog_guard_.Reset();
     hud_dialog_.Clear();
     modal_overlays_.Clear();
+    applehead::pad::StopAsyncHost();
     applehead::shape360::SetNativeOptionsCallbacks({});
     applehead::nui::SetOpenSettingsCallback({});
     applehead::nui::SetOpenKinectTunerCallback({});

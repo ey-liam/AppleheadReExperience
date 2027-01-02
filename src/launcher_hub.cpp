@@ -389,6 +389,7 @@ void LauncherHubDialog::Clear() {
 }
 
 void LauncherHubDialog::RefreshDevices() {
+  applehead::pad::RequestInfoRefresh();
   kinect_count_ = applehead::nui::ProbePhysicalKinectCount();
   kinect_v2_count_ = applehead::nui::ProbePhysicalKinectV2Count();
   webcam_devices_ = applehead::nui::webcam::ListCameras();
@@ -508,12 +509,13 @@ LauncherHubDialog::NavInput LauncherHubDialog::PollNavInput() {
 
   const bool vib_on = cb_.get_vibration ? cb_.get_vibration() : true;
   if (vib_on) {
-    if (nav.confirm) {
+    if ((pad_pressed & confirm_mask) != 0) {
       rumble_.Trigger(input_, active_pad_slot_, 0x2000, 0x4400, now_s, 0.055);
-    } else if (nav.back) {
+    } else if ((pad_pressed & back_mask) != 0) {
       rumble_.Trigger(input_, active_pad_slot_, 0x2600, 0x1000, now_s, 0.048);
-    } else if (nav.up || nav.down || nav.left || nav.right || nav.tab_prev || nav.tab_next ||
-               nav.sec_prev || nav.sec_next) {
+    } else if (pad_u || pad_d || pad_l || pad_r ||
+               (pad_pressed & (rex::hid::kPadLeftShoulder | rex::hid::kPadRightShoulder)) != 0 ||
+               lt_edge || rt_edge) {
       rumble_.Trigger(input_, active_pad_slot_, 0x0000, 0x2200, now_s, 0.028);
     }
   }

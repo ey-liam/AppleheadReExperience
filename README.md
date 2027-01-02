@@ -2,7 +2,7 @@
   <img src="docs/images/logo.svg" alt="Applehead Re-Experience" width="520" />
   <h1>Applehead Re-Experience</h1>
   <p>
-    <a href="https://github.com/ey-liam/AppleheadReExperience/releases"><img alt="Download for Windows" src="https://img.shields.io/badge/DOWNLOAD_FOR_WINDOWS-v0.2.1--BETA.4-1d6fb8?style=for-the-badge&logo=windows&logoColor=white" /></a>
+    <a href="https://github.com/ey-liam/AppleheadReExperience/releases"><img alt="Download for Windows" src="https://img.shields.io/badge/DOWNLOAD_FOR_WINDOWS-v0.2.2--BETA.5-1d6fb8?style=for-the-badge&logo=windows&logoColor=white" /></a>
     <a href="docs/BUILD-LINUX-MACOS.md"><img alt="Linux Support" src="https://img.shields.io/badge/LINUX-BETA_SOURCE-3b7a57?style=for-the-badge&logo=linux&logoColor=white" /></a>
     <a href="docs/BUILD-LINUX-MACOS.md"><img alt="macOS Support" src="https://img.shields.io/badge/MACOS-BETA_SOURCE-4b5563?style=for-the-badge&logo=apple&logoColor=white" /></a>
   </p>
@@ -37,7 +37,7 @@
 | Plataforma / Metodo | Estado | Como empezar |
 | --- | --- | --- |
 | **RecompLauncher / Quiver Launcher** | Recomendado (Win64) | Instala el juego desde el catalogo o importa `recomplauncher.json`, selecciona tu copia de Xbox 360 y pulsa **Play**. |
-| **Windows Portable (x64)** | Listo para jugar (`v0.2.1`) | Descarga el `.zip` desde [Releases](https://github.com/ey-liam/AppleheadReExperience/releases), extrae en una carpeta y abre `Applehead Re-Experience.exe`. |
+| **Windows Portable (x64)** | Listo para jugar (`v0.2.2`) | Descarga el `.zip` desde [Releases](https://github.com/ey-liam/AppleheadReExperience/releases), extrae en una carpeta y abre `Applehead Re-Experience.exe`. |
 | **Linux (x86-64 / ARM64)** | Beta (Codigo fuente) | Compila desde codigo fuente con Clang, Vulkan, SDL3 y V4L2. Consulta [docs/BUILD-LINUX-MACOS.md](docs/BUILD-LINUX-MACOS.md). |
 | **macOS (Apple Silicon / Intel)** | Beta (Codigo fuente) | Compila con Xcode Clang, MoltenVK y Homebrew SDL3 siguiendo [docs/BUILD-LINUX-MACOS.md](docs/BUILD-LINUX-MACOS.md). |
 
@@ -63,14 +63,11 @@ El Launcher Hub incluye un gestor de requisitos en **`Ajustes -> Requisitos`** y
 
 ---
 
-## Novedades de la Beta Publica `v0.2.1`
+## Novedades de la Beta Publica `v0.2.2`
 
-- **Estabilidad critica entre Launcher Hub y `NativeXRenderer` (Vulkan):** corregida la condicion de uso tras liberacion en texturas de Dear ImGui al pasar del Hub de inicio al motor del juego y actualizados los metadatos nativos de version (`v0.2.1`).
-- **Control y navegacion pulida con mandos (Xbox, PlayStation, Nintendo y Genericos):**
-  - Deteccion multi-puerto unificada (`SDL3 + XInput`), deteccion automatica de iconos segun el dispositivo activo y selector dedicado **`Controles -> Mando / Control`** con probador en vivo de joysticks, gatillos, botones y **vibracion tactil**.
-  - Navegacion espacial 2D en menus 3D del motor Yeti con activacion nativa del brillo Flash `"Hover"` / `"Idle"`, desplazamiento rapido de carruseles con `LB/RB`, boton `Start` contextual segun pantalla y control con ambos sticks analogicos mas poses en **Kinect Virtual**.
-  - Navegacion completa con mando en el **Configurador Kinect (`Y` / `Triangulo`)** y **Creditos**, mas ajuste de zona muerta (`15 %` - `38 %`) en Hub, menu `F2` y `recomplauncher.json`.
-- **Base completa de `v0.2.0`, `v0.1.1` y `v0.1.0`:**
+- **Correccion critica de congelamiento (`AppHangB1`) al pulsar `WASD` o navegar menus en vivo:** trasladadas las consultas de estado y vibracion de mandos (`InputSystem::GetPadInfo` / `SetVibration`) a un hilo asincrono dedicado (`AsyncPadHost` en `src/gamepad_host.h`), evitando el bloqueo cruzado con `InputSystem::state.mutex` y `SDL3InputDriver::Pump()` en `OnUIThread`, junto a disparo de vibracion exclusivo para mando fisico y orden seguro de arranque en `OnInit()`.
+- **Base completa de `v0.2.1`, `v0.2.0`, `v0.1.1` y `v0.1.0`:**
+  - Transicion estable Hub -> Vulkan (`NativeXRenderer`) sin errores de texturas de Dear ImGui y compatibilidad unificada `SDL3 + XInput` (`Xbox`, `PlayStation`, `Nintendo Switch`, genericos), navegacion 2D en menus 3D de Yeti, probador en vivo en `Controles -> Mando / Control` y Configurador Kinect (`Y` / `Triangulo`).
   - Soporte nativo para **Kinect v1 (SDK v1.8)**, **Kinect v2 (SDK v2.0)** y **Webcam en 3 niveles** (`Legacy Sensor`, motor integrado **ONNX Runtime + MoveNet IA** descargable en 1 clic y flujo de movimiento).
   - Gestor integrado de requisitos y SDKs oficiales en `Ajustes -> Requisitos`, soporte host Linux y macOS + CI en GitHub Actions, validador `TitleID 55530851` (carpeta extraida, GOD/SVOD e `.iso`), Modo Foto (`F8` / `L3 + R3`), packs en `mods/` y `textures/`, Auto-Actualizador y compatibilidad con **RecompLauncher Enhanced** y **Quiver Launcher**.
 

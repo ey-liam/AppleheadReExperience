@@ -2,6 +2,12 @@
 
 Todos los cambios relevantes de **Applehead Re-Experience** se registran en este archivo.
 
+## [0.2.2] - Beta Publica 5 (Desarrollo local: `0.2.2-alpha.1`)
+- **Estabilidad critica en menus (`AppHangB1` al presionar `WASD` / teclas o navegar con el juego activo)**:
+  - Introducido `AsyncPadHost` en `src/gamepad_host.h` para mover todas las llamadas a `InputSystem::GetPadInfo` y `InputSystem::SetVibration` fuera del hilo de interfaz (ImGui), exponiendo snapshots cacheados sin bloqueo y eliminando el abrazo mortal AB-BA (`InputSystem::state.mutex` vs `SDL3InputDriver::Pump() -> RunOnUIThread`) mientras el hilo PPC del juego ejecuta `XamInputGetState`.
+  - Separadas las entradas de teclado frente a mando en `VirtualKinectHudDialog` (`src/main.cpp`), `DrawKinectTuner` (`src/applehead_overlays.cpp`) y `LauncherHub::PollNavInput` (`src/launcher_hub.cpp`) para activar vibracion tactil solo ante pulsaciones de mando fisico y no al navegar con `WASD` o flechas.
+  - Ajustado el orden de arranque en `OnInit()` (`src/main.cpp`): `RefreshPadInfoBlocking(&GetInput())` corre en el hilo UI antes del bucle principal, y `StartAsyncHost(&GetInput())` se lanza al final de `OnInit()` despues de `StartLauncherHub()`, mientras `OnStop()` detiene limpiamente el hilo asincrono tras `BeginStop()`.
+
 ## [0.2.1] - Beta Publica 4 (Desarrollo local: `0.2.1-alpha.1`)
 - **Estabilidad critica en transicion Hub -> Vulkan (`NativeXRenderer`)**:
   - Invalidacion segura de texturas de Dear ImGui (`ImTextureData`) al cerrar el presenter previo del Launcher Hub y al desacoplar el titulo (`native_x_renderer/src/driver.cpp`, `docs/native_x_renderer_hub.patch`), eliminando la lectura tras liberacion (`0xC0000005` / `IM_ASSERT`) al iniciar el juego desde el Hub.
