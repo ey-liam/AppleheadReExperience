@@ -41,23 +41,26 @@ constexpr std::array<std::pair<int, int>, 19> kSkeletonBones = {{
 }};
 
 bool DrawActionButton(const char* id, const char* label, const ImVec2& size, bool primary,
-                      ImFont* font, float font_px, float rounding) {
+                      ImFont* font, float font_px, float rounding, bool focused = false) {
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const ImVec2 pos = ImGui::GetCursorScreenPos();
   const bool clicked = ImGui::InvisibleButton(id, size);
   const bool hovered = ImGui::IsItemHovered();
   const bool active = ImGui::IsItemActive();
 
-  const ImU32 bg = primary ? (active ? kAccent : (hovered ? kAccentHover : kAccent))
+  const ImU32 bg = primary ? (active ? kAccent : (hovered || focused ? kAccentHover : kAccent))
                            : (active ? IM_COL32(42, 62, 92, 245)
-                                     : (hovered ? IM_COL32(32, 48, 72, 238) : kCardBg));
-  const ImU32 border = primary ? IM_COL32(255, 255, 255, hovered ? 255 : 185)
-                               : (hovered ? kBorderAccent : kBorderSoft);
+                                     : (hovered || focused ? IM_COL32(34, 52, 78, 242) : kCardBg));
+  const ImU32 border =
+      focused ? IM_COL32(255, 255, 255, 255)
+              : (primary ? IM_COL32(255, 255, 255, hovered ? 255 : 185)
+                         : (hovered ? kBorderAccent : kBorderSoft));
   const ImU32 txt_col = primary ? kOnAccent : kTextPrimary;
 
   const ImVec2 pmax(pos.x + size.x, pos.y + size.y);
   dl->AddRectFilled(pos, pmax, bg, rounding);
-  dl->AddRect(pos, pmax, border, rounding, 0, primary && hovered ? 2.0f : 1.2f);
+  dl->AddRect(pos, pmax, border, rounding, 0,
+              focused ? 2.4f : (primary && hovered ? 2.0f : 1.2f));
 
   const ImVec2 tsz = font ? font->CalcTextSizeA(font_px, FLT_MAX, 0.0f, label)
                           : ImGui::CalcTextSize(label);
@@ -93,6 +96,7 @@ void AppleheadModalOverlays::Bind(rex::ui::IUISystem* ui, rex::hid::IInputSystem
 }
 
 void AppleheadModalOverlays::Clear() {
+  rumble_.Stop(input_);
   CloseAll();
   ui_ = nullptr;
   input_ = nullptr;
@@ -101,6 +105,9 @@ void AppleheadModalOverlays::Clear() {
 
 void AppleheadModalOverlays::SetModalOpen(bool kinect_open, bool credits_open, bool from_game_guide) {
   const bool want_block = kinect_open || credits_open;
+  if (!want_block) {
+    rumble_.Stop(input_);
+  }
   if (want_block && !holding_ui_block_ && input_) {
     input_->AcquireUIBlock();
     holding_ui_block_ = true;
@@ -122,15 +129,22 @@ void AppleheadModalOverlays::SetModalOpen(bool kinect_open, bool credits_open, b
   kinect_tuner_open_ = kinect_open;
   credits_open_ = credits_open;
   applehead::nui::SetPreviewCaptureEnabled(kinect_open);
-  if (input_) {
-    if (auto st = input_->GetStateForUI(0)) {
-      prev_pad_buttons_ = st->buttons;
-    }
+  rex::hid::PadState init_pad{};
+  if (applehead::pad::PollMergedPadForUI(input_, init_pad, &active_pad_slot_)) {
+    prev_pad_buttons_ = init_pad.buttons;
+  } else {
+    prev_pad_buttons_ = 0;
+  }
+  for (double& t : pad_next_repeat_s_) {
+    t = 0.0;
   }
 }
 
 void AppleheadModalOverlays::OpenKinectTuner(bool from_game_guide) {
   show_depth_view_ = false;
+  const std::string cur_mode = cb_.get_sensor_mode ? cb_.get_sensor_mode() : "kinect_v1";
+  tuner_focus_ = (cur_mode == "kinect_v2") ? 1
+                 : ((cur_mode == "webcam") ? 2 : ((cur_mode == "virtual") ? 3 : 0));
   SetModalOpen(true, false, from_game_guide);
 }
 
@@ -161,26 +175,125 @@ void AppleheadModalOverlays::DrawKinectTuner(ImGuiIO& io, bool es) {
   const float h = io.DisplaySize.y;
   const float scale = std::clamp(h / 720.0f, 0.80f, 1.85f);
 
+  rex::hid::PadState pad_state{};
   rex::u16 pad_pressed = 0;
-  if (input_) {
-    if (auto st = input_->GetStateForUI(0)) {
-      pad_pressed = static_cast<rex::u16>(st->buttons & ~prev_pad_buttons_);
-      prev_pad_buttons_ = st->buttons;
-    }
+  if (applehead::pad::PollMergedPadForUI(input_, pad_state, &active_pad_slot_)) {
+    pad_pressed = static_cast<rex::u16>(pad_state.buttons & ~prev_pad_buttons_);
+    prev_pad_buttons_ = pad_state.buttons;
+  } else {
+    prev_pad_buttons_ = 0;
   }
 
+  const double now_s = ImGui::GetTime();
+  rumble_.Tick(input_, now_s);
+  const bool vib_on = !input_ || input_->GetSettings().vibration.Get();
+
+  const auto glyph_fam = applehead::nui::GetControllerGlyphFamily();
   const bool swap_ab =
-      (applehead::nui::GetControllerGlyphFamily() == applehead::nui::ControllerGlyphFamily::kNintendo) &&
+      (glyph_fam == applehead::nui::ControllerGlyphFamily::kNintendo) &&
       applehead::nui::GetNintendoSwapAB();
+  const rex::u16 confirm_mask = swap_ab ? rex::hid::kPadB : rex::hid::kPadA;
   const rex::u16 back_mask = swap_ab ? rex::hid::kPadA : rex::hid::kPadB;
+
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
       (pad_pressed & back_mask) != 0 ||
       (pad_pressed & rex::hid::kPadBack) != 0) {
     CloseAll();
     return;
   }
-  if ((pad_pressed & rex::hid::kPadX) != 0 || ImGui::IsKeyPressed(ImGuiKey_Tab, false)) {
+  if ((pad_pressed & rex::hid::kPadStart) != 0 || ImGui::IsKeyPressed(ImGuiKey_F2, false)) {
+    CloseAll();
+    if (cb_.open_advanced_settings) {
+      cb_.open_advanced_settings();
+    }
+    return;
+  }
+  if ((pad_pressed & (rex::hid::kPadX | rex::hid::kPadLeftShoulder | rex::hid::kPadRightShoulder)) != 0 ||
+      ImGui::IsKeyPressed(ImGuiKey_Tab, false)) {
     show_depth_view_ = !show_depth_view_;
+    if (vib_on) {
+      rumble_.Trigger(input_, active_pad_slot_, 0x0000, 0x2800, now_s, 0.035);
+    }
+  }
+
+  const float lx = static_cast<float>(pad_state.thumb_lx) / 32767.0f;
+  const float ly = static_cast<float>(pad_state.thumb_ly) / 32767.0f;
+  const float nav_thresh = std::max(0.45f, applehead::nui::GetStickDeadzone() + 0.18f);
+  auto sample_pad_dir = [&](int slot, bool held) -> bool {
+    if (!held) {
+      pad_next_repeat_s_[slot] = 0.0;
+      return false;
+    }
+    if (pad_next_repeat_s_[slot] <= 0.0) {
+      pad_next_repeat_s_[slot] = now_s + 0.36;
+      return true;
+    }
+    if (now_s >= pad_next_repeat_s_[slot]) {
+      pad_next_repeat_s_[slot] = now_s + 0.105;
+      return true;
+    }
+    return false;
+  };
+  const bool nav_up = ImGui::IsKeyPressed(ImGuiKey_UpArrow, true) ||
+                      sample_pad_dir(0, (pad_state.buttons & rex::hid::kPadDPadUp) != 0 ||
+                                            ly > nav_thresh);
+  const bool nav_down = ImGui::IsKeyPressed(ImGuiKey_DownArrow, true) ||
+                        sample_pad_dir(1, (pad_state.buttons & rex::hid::kPadDPadDown) != 0 ||
+                                              ly < -nav_thresh);
+  const bool nav_left = ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true) ||
+                        sample_pad_dir(2, (pad_state.buttons & rex::hid::kPadDPadLeft) != 0 ||
+                                              lx < -nav_thresh);
+  const bool nav_right = ImGui::IsKeyPressed(ImGuiKey_RightArrow, true) ||
+                         sample_pad_dir(3, (pad_state.buttons & rex::hid::kPadDPadRight) != 0 ||
+                                               lx > nav_thresh);
+
+  bool nav_moved = false;
+  if (nav_up) {
+    tuner_focus_ = (tuner_focus_ >= 4) ? 3 : ((tuner_focus_ == 0) ? 4 : (tuner_focus_ - 1));
+    nav_moved = true;
+  } else if (nav_down) {
+    tuner_focus_ = (tuner_focus_ >= 4) ? 0 : (tuner_focus_ + 1);
+    nav_moved = true;
+  } else if (nav_left || nav_right) {
+    if (tuner_focus_ == 4 || tuner_focus_ == 5) {
+      tuner_focus_ = (tuner_focus_ == 4) ? 5 : 4;
+      nav_moved = true;
+    } else if (nav_right && tuner_focus_ < 4) {
+      tuner_focus_ = 5;
+      nav_moved = true;
+    } else if (nav_left) {
+      tuner_focus_ = 4;
+      nav_moved = true;
+    }
+  }
+  if (nav_moved && vib_on) {
+    rumble_.Trigger(input_, active_pad_slot_, 0x0000, 0x2200, now_s, 0.028);
+  }
+
+  const bool nav_confirm = ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
+                           ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
+                           ImGui::IsKeyPressed(ImGuiKey_Space, false) ||
+                           ((pad_pressed & confirm_mask) != 0);
+  if (nav_confirm) {
+    if (tuner_focus_ == 4) {
+      CloseAll();
+      return;
+    }
+    if (tuner_focus_ == 5) {
+      CloseAll();
+      if (cb_.open_advanced_settings) {
+        cb_.open_advanced_settings();
+      }
+      return;
+    }
+    static constexpr std::array<const char*, 4> kTunerModes = {
+        "kinect_v1", "kinect_v2", "webcam", "virtual"};
+    if (tuner_focus_ >= 0 && tuner_focus_ < 4 && cb_.set_sensor_mode) {
+      cb_.set_sensor_mode(kTunerModes[static_cast<size_t>(tuner_focus_)]);
+      if (vib_on) {
+        rumble_.Trigger(input_, active_pad_slot_, 0x2000, 0x4200, now_s, 0.055);
+      }
+    }
   }
 
   ImFont* title_font = ui_->GetDialogFont(rex::ui::DialogFont::kTitle);
@@ -468,12 +581,14 @@ void AppleheadModalOverlays::DrawKinectTuner(ImGuiIO& io, bool es) {
       const bool clicked = ImGui::InvisibleButton(bid.c_str(), ImVec2(right_w, card_h));
       const bool hov = ImGui::IsItemHovered();
       const bool sel = (cur_mode == mode_id);
+      const bool foc = (tuner_focus_ == idx);
 
       dl->AddRectFilled(ImVec2(right_x, y_top), ImVec2(right_x + right_w, y_top + card_h),
-                        sel ? kCardActive : (hov ? IM_COL32(24, 36, 56, 240) : kCardBg),
+                        sel ? kCardActive : ((hov || foc) ? IM_COL32(26, 40, 64, 244) : kCardBg),
                         10.0f * scale);
       dl->AddRect(ImVec2(right_x, y_top), ImVec2(right_x + right_w, y_top + card_h),
-                  sel ? kBorderAccent : kBorderSoft, 10.0f * scale, 0, sel ? 1.8f : 1.0f);
+                  foc ? IM_COL32(236, 246, 255, 255) : (sel ? kBorderAccent : kBorderSoft),
+                  10.0f * scale, 0, foc ? 2.4f : (sel ? 1.8f : 1.0f));
 
       dl->AddCircle(ImVec2(right_x + 18.0f * scale, y_top + 18.0f * scale), 5.8f * scale,
                     sel ? kAccent : kTextDim, 14, 1.6f);
@@ -499,7 +614,11 @@ void AppleheadModalOverlays::DrawKinectTuner(ImGuiIO& io, bool es) {
                     IM_COL32(178, 204, 230, 242), sub, nullptr, right_w - 42.0f * scale);
       }
       if (clicked && cb_.set_sensor_mode) {
+        tuner_focus_ = idx;
         cb_.set_sensor_mode(mode_id);
+        if (vib_on) {
+          rumble_.Trigger(input_, active_pad_slot_, 0x2000, 0x4200, now_s, 0.055);
+        }
       }
     };
 
@@ -589,19 +708,44 @@ void AppleheadModalOverlays::DrawKinectTuner(ImGuiIO& io, bool es) {
 
     const float btn_y = py + ph - 52.0f * scale;
     ImGui::SetCursorScreenPos(ImVec2(px + pad, btn_y));
-    if (DrawActionButton("##kt_close", es ? "Listo / Volver al juego (Esc / B)" : "Done / Back to Game (Esc / B)",
-                         ImVec2(260.0f * scale, 38.0f * scale), true, bold, 14.0f * scale,
-                         19.0f * scale)) {
+    if (DrawActionButton("##kt_close",
+                         es ? "Listo / Volver al juego (Esc / B)" : "Done / Back to Game (Esc / B)",
+                         ImVec2(255.0f * scale, 38.0f * scale), true, bold, 14.0f * scale,
+                         19.0f * scale, tuner_focus_ == 4)) {
       CloseAll();
     }
     ImGui::SameLine(0.0f, 12.0f * scale);
     if (DrawActionButton("##kt_adv", es ? "Abrir Ajustes Avanzados (F2)" : "Open Advanced Settings (F2)",
-                         ImVec2(245.0f * scale, 38.0f * scale), false, semibold, 13.5f * scale,
-                         19.0f * scale)) {
+                         ImVec2(240.0f * scale, 38.0f * scale), false, semibold, 13.5f * scale,
+                         19.0f * scale, tuner_focus_ == 5)) {
       CloseAll();
       if (cb_.open_advanced_settings) {
         cb_.open_advanced_settings();
       }
+    }
+
+    if (mono) {
+      const char* kt_hint = nullptr;
+      if (glyph_fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
+        kt_hint = es ? "[Cruceta] Mover  [X] Elegir  [Cuadrado] Vista  [Circulo] Volver"
+                     : "[D-Pad] Move  [X] Select  [Square] View  [Circle] Back";
+      } else if (glyph_fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
+        kt_hint = es ? (swap_ab ? "[Cruceta] Mover  [A] Elegir  [Y] Vista  [B] Volver"
+                                : "[Cruceta] Mover  [B] Elegir  [Y] Vista  [A] Volver")
+                     : (swap_ab ? "[D-Pad] Move  [A] Select  [Y] View  [B] Back"
+                                : "[D-Pad] Move  [B] Select  [Y] View  [A] Back");
+      } else if (glyph_fam == applehead::nui::ControllerGlyphFamily::kXbox ||
+                 glyph_fam == applehead::nui::ControllerGlyphFamily::kGeneric) {
+        kt_hint = es ? "[Cruceta] Mover  [A] Elegir  [X] Vista  [B] Volver"
+                     : "[D-Pad] Move  [A] Select  [X] View  [B] Back";
+      } else {
+        kt_hint = es ? "[Flechas] Mover  [Enter] Elegir  [Tab] Vista  [Esc] Volver"
+                     : "[Arrows] Move  [Enter] Select  [Tab] View  [Esc] Back";
+      }
+      const ImVec2 hsz = mono->CalcTextSizeA(10.5f * scale, FLT_MAX, 0.0f, kt_hint);
+      dl->AddText(mono, 10.5f * scale,
+                  ImVec2(px + pw - pad - hsz.x, btn_y + (38.0f * scale - hsz.y) * 0.5f), kTextDim,
+                  kt_hint);
     }
   }
   ImGui::End();
@@ -614,12 +758,13 @@ void AppleheadModalOverlays::DrawRecompCredits(ImGuiIO& io, bool es) {
   const float h = io.DisplaySize.y;
   const float scale = std::clamp(h / 720.0f, 0.80f, 1.85f);
 
+  rex::hid::PadState pad_state{};
   rex::u16 pad_pressed = 0;
-  if (input_) {
-    if (auto st = input_->GetStateForUI(0)) {
-      pad_pressed = static_cast<rex::u16>(st->buttons & ~prev_pad_buttons_);
-      prev_pad_buttons_ = st->buttons;
-    }
+  if (applehead::pad::PollMergedPadForUI(input_, pad_state, &active_pad_slot_)) {
+    pad_pressed = static_cast<rex::u16>(pad_state.buttons & ~prev_pad_buttons_);
+    prev_pad_buttons_ = pad_state.buttons;
+  } else {
+    prev_pad_buttons_ = 0;
   }
 
   const bool swap_ab =
@@ -644,13 +789,18 @@ void AppleheadModalOverlays::DrawRecompCredits(ImGuiIO& io, bool es) {
     return;
   }
 
+  const float ly = static_cast<float>(pad_state.thumb_ly) / 32767.0f;
+  const float dz = applehead::nui::GetStickDeadzone();
+  const bool pad_scroll_down = (pad_state.buttons & rex::hid::kPadDPadDown) != 0 || ly < -dz;
+  const bool pad_scroll_up = (pad_state.buttons & rex::hid::kPadDPadUp) != 0 || ly > dz;
+
   if (std::fabs(io.MouseWheel) > 0.01f) {
     credits_manual_scroll_ = true;
     credits_scroll_y_ = std::max(0.0f, credits_scroll_y_ - io.MouseWheel * 42.0f * scale);
-  } else if (ImGui::IsKeyDown(ImGuiKey_DownArrow)) {
+  } else if (ImGui::IsKeyDown(ImGuiKey_DownArrow) || pad_scroll_down) {
     credits_manual_scroll_ = true;
     credits_scroll_y_ += 180.0f * scale * io.DeltaTime;
-  } else if (ImGui::IsKeyDown(ImGuiKey_UpArrow)) {
+  } else if (ImGui::IsKeyDown(ImGuiKey_UpArrow) || pad_scroll_up) {
     credits_manual_scroll_ = true;
     credits_scroll_y_ = std::max(0.0f, credits_scroll_y_ - 180.0f * scale * io.DeltaTime);
   } else if (!credits_manual_scroll_) {

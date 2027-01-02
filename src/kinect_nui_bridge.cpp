@@ -209,10 +209,15 @@ struct BridgeState {
   std::atomic<bool> wave_key_was_down{false};
   std::atomic<bool> back_was_down{false};
   std::atomic<bool> nintendo_swap_ab{true};
+  std::atomic<float> stick_deadzone{0.22f};
   std::atomic<bool> pad_confirm_down{false};
   std::atomic<bool> pad_back_down{false};
   std::atomic<float> pad_lx{0.0f};
   std::atomic<float> pad_ly{0.0f};
+  std::atomic<float> pad_rx{0.0f};
+  std::atomic<float> pad_ry{0.0f};
+  std::atomic<rex::u8> pad_lt{0u};
+  std::atomic<rex::u8> pad_rt{0u};
   std::atomic<rex::u16> pad_buttons{0u};
   std::atomic<bool> hud_pointer_captured{false};
   std::atomic<bool> preview_capture_enabled{false};
@@ -901,6 +906,9 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
   bool aim_mouse = false;
   bool mouse_is_right = true;
   bool confirm_glove_ready = false;
+  bool pad_pose_held = false;
+  bool pad_arm_active = false;
+  bool pad_right_arm_pref = false;
   float cursor_nx = 0.5f;
   float cursor_ny = 0.5f;
   float mouse_ux = 0.0f;
@@ -918,6 +926,7 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
 
   const HostInputSnapshot host = ReadHostInputSnapshot(st);
   const bool freecam_active = applehead::gfx::IsFreeCameraEnabled();
+  const bool direct_nav = applehead::shape360::IsDirectMenuNavActive() && has_menu_buttons;
   if (overlay_open) {
     st.last_overlay_open_ms.store(elapsed_ms, std::memory_order_relaxed);
     st.f2_was_down.store(true, std::memory_order_relaxed);
@@ -948,7 +957,6 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
     if (!post_overlay_cooldown) {
       back_gesture = false;
       user_back_pressed = (back_down && !back_prev);
-      const bool direct_nav = applehead::shape360::IsDirectMenuNavActive() && has_menu_buttons;
 
       if (!direct_nav && !hud_captured &&
           st.mouse_cursor_control.load(std::memory_order_relaxed) && host.has_cursor) {
@@ -1053,6 +1061,14 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
         waving = true;
       }
 
+      const float dz = std::clamp(st.stick_deadzone.load(std::memory_order_relaxed), 0.05f, 0.65f);
+      const rex::u8 plt = st.pad_lt.load(std::memory_order_relaxed);
+      const rex::u8 prt = st.pad_rt.load(std::memory_order_relaxed);
+      const rex::u16 pbtn = st.pad_buttons.load(std::memory_order_relaxed);
+      const bool pad_gameplay = !freecam_active && !direct_nav && !has_menu_buttons &&
+                                !applehead::shape360::IsOptionsCarouselActive();
+      (void)dz;
+
       if (!freecam_active) {
         if (!direct_nav) {
           k_left = host.left_down || host.a_down;
@@ -1061,14 +1077,23 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
           k_down = host.down_down;
         }
 
-        if (host.k1_down) {
+        const bool pose_v = host.k1_down || (pad_gameplay && (pbtn & 0x4000u) != 0);
+        const bool pose_fedora = host.k2_down || (pad_gameplay && (pbtn & 0x8000u) != 0);
+        const bool pose_sky = host.k3_down || (pad_gameplay && (pbtn & 0x1000u) != 0);
+        const bool pose_crouch = host.k4_down || (pad_gameplay && (pbtn & 0x2000u) != 0);
+        const bool pose_lean_l = host.q_down || (pad_gameplay && (pbtn & 0x0100u) != 0);
+        const bool pose_lean_r = host.e_down || (pad_gameplay && (pbtn & 0x0200u) != 0);
+        pad_pose_held =
+            pose_v || pose_fedora || pose_sky || pose_crouch || pose_lean_l || pose_lean_r;
+
+        if (pose_v) {
           SetVec4(skel.SkeletonPositions[5], -0.34f, 0.54f, 2.39f);
           SetVec4(skel.SkeletonPositions[6], -0.44f, 0.72f, 2.29f);
           SetVec4(skel.SkeletonPositions[7], -0.48f, 0.82f, 2.25f);
           SetVec4(skel.SkeletonPositions[9], 0.34f, 0.54f, 2.39f);
           SetVec4(skel.SkeletonPositions[10], 0.44f, 0.72f, 2.29f);
           SetVec4(skel.SkeletonPositions[11], 0.48f, 0.82f, 2.25f);
-        } else if (host.k2_down) {
+        } else if (pose_fedora) {
           SetVec4(skel.SkeletonPositions[1], -0.05f, 0.08f, 2.55f);
           SetVec4(skel.SkeletonPositions[2], -0.08f, 0.41f, 2.53f);
           SetVec4(skel.SkeletonPositions[3], -0.08f, 0.64f, 2.50f);
@@ -1078,14 +1103,14 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
           SetVec4(skel.SkeletonPositions[5], -0.40f, 0.32f, 2.47f);
           SetVec4(skel.SkeletonPositions[6], -0.56f, 0.24f, 2.41f);
           SetVec4(skel.SkeletonPositions[7], -0.64f, 0.20f, 2.37f);
-        } else if (host.k3_down) {
+        } else if (pose_sky) {
           SetVec4(skel.SkeletonPositions[9], 0.30f, 0.58f, 2.40f);
           SetVec4(skel.SkeletonPositions[10], 0.42f, 0.84f, 2.31f);
           SetVec4(skel.SkeletonPositions[11], 0.46f, 0.94f, 2.27f);
           SetVec4(skel.SkeletonPositions[5], -0.32f, 0.14f, 2.51f);
           SetVec4(skel.SkeletonPositions[6], -0.18f, -0.06f, 2.49f);
           SetVec4(skel.SkeletonPositions[7], -0.14f, -0.10f, 2.51f);
-        } else if (host.k4_down) {
+        } else if (pose_crouch) {
           SetVec4(skel.SkeletonPositions[0], 0.00f, -0.18f, 2.55f);
           SetVec4(skel.SkeletonPositions[13], -0.22f, -0.56f, 2.51f);
           SetVec4(skel.SkeletonPositions[14], -0.28f, -0.90f, 2.59f);
@@ -1093,16 +1118,30 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
           SetVec4(skel.SkeletonPositions[17], 0.22f, -0.56f, 2.51f);
           SetVec4(skel.SkeletonPositions[18], 0.28f, -0.90f, 2.59f);
           SetVec4(skel.SkeletonPositions[19], 0.30f, -0.98f, 2.51f);
-        } else if (host.q_down) {
+        } else if (pose_lean_l) {
           SetVec4(skel.SkeletonPositions[0], -0.12f, -0.10f, 2.55f);
           SetVec4(skel.SkeletonPositions[5], -0.36f, 0.46f, 2.37f);
           SetVec4(skel.SkeletonPositions[6], -0.44f, 0.56f, 2.27f);
           SetVec4(skel.SkeletonPositions[7], -0.48f, 0.62f, 2.23f);
-        } else if (host.e_down) {
+        } else if (pose_lean_r) {
           SetVec4(skel.SkeletonPositions[0], 0.12f, -0.10f, 2.55f);
           SetVec4(skel.SkeletonPositions[9], 0.36f, 0.46f, 2.37f);
           SetVec4(skel.SkeletonPositions[10], 0.44f, 0.56f, 2.27f);
           SetVec4(skel.SkeletonPositions[11], 0.48f, 0.62f, 2.23f);
+        }
+        if (pad_gameplay && (plt > 110 || prt > 110)) {
+          const float kick = (static_cast<float>(prt) - static_cast<float>(plt)) / 255.0f;
+          SetVec4(skel.SkeletonPositions[0], kick * 0.10f, -0.12f, 2.55f);
+          if (plt > 110) {
+            SetVec4(skel.SkeletonPositions[13], -0.24f, -0.54f, 2.48f);
+            SetVec4(skel.SkeletonPositions[14], -0.34f, -0.86f, 2.42f);
+            SetVec4(skel.SkeletonPositions[15], -0.36f, -0.94f, 2.36f);
+          }
+          if (prt > 110) {
+            SetVec4(skel.SkeletonPositions[17], 0.24f, -0.54f, 2.48f);
+            SetVec4(skel.SkeletonPositions[18], 0.34f, -0.86f, 2.42f);
+            SetVec4(skel.SkeletonPositions[19], 0.36f, -0.94f, 2.36f);
+          }
         }
       }
     }
@@ -1169,6 +1208,37 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
     ExtendVirtualArm(skel, key_dx >= 0.0f, ux, uy, 0.66f);
   } else if (aim_mouse) {
     ExtendVirtualArm(skel, mouse_is_right, mouse_ux, mouse_uy, mouse_reach);
+  } else if (host.focused && !freecam_active && !direct_nav && !has_menu_buttons &&
+             !overlay_open && !applehead::shape360::IsOptionsCarouselActive() && !pad_pose_held &&
+             (std::hypot(st.pad_lx.load(std::memory_order_relaxed),
+                         st.pad_ly.load(std::memory_order_relaxed)) >
+                  std::clamp(st.stick_deadzone.load(std::memory_order_relaxed), 0.05f, 0.65f) ||
+              std::hypot(st.pad_rx.load(std::memory_order_relaxed),
+                         st.pad_ry.load(std::memory_order_relaxed)) >
+                  std::clamp(st.stick_deadzone.load(std::memory_order_relaxed), 0.05f, 0.65f))) {
+    const float dz_cur =
+        std::clamp(st.stick_deadzone.load(std::memory_order_relaxed), 0.05f, 0.65f);
+    const float denom = std::max(1.0f - dz_cur, 0.1f);
+    const float cur_lx = st.pad_lx.load(std::memory_order_relaxed);
+    const float cur_ly = st.pad_ly.load(std::memory_order_relaxed);
+    const float cur_rx = st.pad_rx.load(std::memory_order_relaxed);
+    const float cur_ry = st.pad_ry.load(std::memory_order_relaxed);
+    const float l_mag = std::hypot(cur_lx, cur_ly);
+    const float r_mag = std::hypot(cur_rx, cur_ry);
+    pad_arm_active = true;
+    pad_right_arm_pref = (r_mag >= l_mag);
+    if (l_mag > dz_cur) {
+      const float reach = 0.56f + 0.16f * std::clamp((l_mag - dz_cur) / denom, 0.0f, 1.0f);
+      const float lux = (cur_lx < 0.0f) ? (cur_lx / l_mag) : -0.25f;
+      const float luy = cur_ly / l_mag;
+      ExtendVirtualArm(skel, false, lux, luy, reach);
+    }
+    if (r_mag > dz_cur) {
+      const float reach = 0.56f + 0.16f * std::clamp((r_mag - dz_cur) / denom, 0.0f, 1.0f);
+      const float rux = (cur_rx > 0.0f) ? (cur_rx / r_mag) : 0.25f;
+      const float ruy = cur_ry / r_mag;
+      ExtendVirtualArm(skel, true, rux, ruy, reach);
+    }
   } else if (!back_gesture && st.auto_start_title.load(std::memory_order_relaxed)) {
     if (elapsed_ms >= 46500 && elapsed_ms <= 63000) {
       if (elapsed_ms < 49500) {
@@ -1202,9 +1272,10 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
   hud.active_virtual = !overlay_open;
   hud.has_menu_buttons = has_menu_buttons;
   hud.on_main_menu = IsMainMenuSnapshot(menu);
-  hud.aiming = aim_mouse || (key_mag > 0.01f);
+  hud.aiming = aim_mouse || (key_mag > 0.01f) || pad_arm_active;
   hud.hovered = menu.any_hovered;
-  hud.is_right_arm = (key_mag > 0.01f) ? (key_dx >= 0.0f) : mouse_is_right;
+  hud.is_right_arm =
+      pad_arm_active ? pad_right_arm_pref : ((key_mag > 0.01f) ? (key_dx >= 0.0f) : mouse_is_right);
   hud.confirm_glove_ready = confirm_glove_ready;
   hud.cursor_nx = cursor_nx;
   hud.cursor_ny = cursor_ny;
@@ -2418,10 +2489,23 @@ bool GetNintendoSwapAB() {
   return State().nintendo_swap_ab.load(std::memory_order_relaxed);
 }
 
-void UpdateGamepadSnapshot(float lx, float ly, rex::u16 buttons, bool nintendo_family) {
+void SetStickDeadzone(float dz) {
+  State().stick_deadzone.store(std::clamp(dz, 0.05f, 0.65f), std::memory_order_relaxed);
+}
+
+float GetStickDeadzone() {
+  return State().stick_deadzone.load(std::memory_order_relaxed);
+}
+
+void UpdateGamepadSnapshot(float lx, float ly, float rx, float ry, rex::u8 lt, rex::u8 rt,
+                           rex::u16 buttons, bool nintendo_family) {
   auto& st = State();
   st.pad_lx.store(lx, std::memory_order_relaxed);
   st.pad_ly.store(ly, std::memory_order_relaxed);
+  st.pad_rx.store(rx, std::memory_order_relaxed);
+  st.pad_ry.store(ry, std::memory_order_relaxed);
+  st.pad_lt.store(lt, std::memory_order_relaxed);
+  st.pad_rt.store(rt, std::memory_order_relaxed);
   st.pad_buttons.store(buttons, std::memory_order_relaxed);
   const bool swap = nintendo_family && st.nintendo_swap_ab.load(std::memory_order_relaxed);
   const bool a_raw = (buttons & 0x1000u) != 0;

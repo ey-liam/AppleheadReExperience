@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <format>
 
 #include <imgui.h>
@@ -379,6 +380,7 @@ void LauncherHubDialog::ReleasePreviewMic() {
 }
 
 void LauncherHubDialog::Clear() {
+  rumble_.Stop(input_);
   ReleasePreviewMic();
   ui_ = nullptr;
   audio_ = nullptr;
@@ -424,18 +426,19 @@ LauncherHubDialog::NavInput LauncherHubDialog::PollNavInput() {
   rex::u16 pad_pressed = 0;
   bool lt_edge = false;
   bool rt_edge = false;
-  if (input_) {
-    if (auto st = input_->GetStateForUI(0)) {
-      pad = *st;
-      pad_pressed = static_cast<rex::u16>(pad.buttons & ~prev_pad_buttons_);
-      prev_pad_buttons_ = pad.buttons;
-      const bool lt = (pad.left_trigger > 140);
-      const bool rt = (pad.right_trigger > 140);
-      lt_edge = lt && !prev_lt_down_;
-      rt_edge = rt && !prev_rt_down_;
-      prev_lt_down_ = lt;
-      prev_rt_down_ = rt;
-    }
+  if (applehead::pad::PollMergedPadForUI(input_, pad, &active_pad_slot_)) {
+    pad_pressed = static_cast<rex::u16>(pad.buttons & ~prev_pad_buttons_);
+    prev_pad_buttons_ = pad.buttons;
+    const bool lt = (pad.left_trigger > 140);
+    const bool rt = (pad.right_trigger > 140);
+    lt_edge = lt && !prev_lt_down_;
+    rt_edge = rt && !prev_rt_down_;
+    prev_lt_down_ = lt;
+    prev_rt_down_ = rt;
+  } else {
+    prev_pad_buttons_ = 0;
+    prev_lt_down_ = false;
+    prev_rt_down_ = false;
   }
 
   const auto fam = applehead::nui::GetControllerGlyphFamily();
@@ -444,9 +447,13 @@ LauncherHubDialog::NavInput LauncherHubDialog::PollNavInput() {
       is_nintendo && cb_.get_nintendo_swap_ab && cb_.get_nintendo_swap_ab();
   const float lx = static_cast<float>(pad.thumb_lx) / 32767.0f;
   const float ly = static_cast<float>(pad.thumb_ly) / 32767.0f;
-  applehead::nui::UpdateGamepadSnapshot(lx, ly, pad.buttons, is_nintendo);
+  const float rx = static_cast<float>(pad.thumb_rx) / 32767.0f;
+  const float ry = static_cast<float>(pad.thumb_ry) / 32767.0f;
+  applehead::nui::UpdateGamepadSnapshot(lx, ly, rx, ry, pad.left_trigger, pad.right_trigger,
+                                        pad.buttons, is_nintendo);
 
   const double now_s = ImGui::GetTime();
+  rumble_.Tick(input_, now_s);
   auto sample_pad_dir = [&](int slot, bool held) -> bool {
     if (!held) {
       pad_next_repeat_s_[slot] = 0.0;
@@ -463,13 +470,15 @@ LauncherHubDialog::NavInput LauncherHubDialog::PollNavInput() {
     return false;
   };
 
-  const bool pad_u = sample_pad_dir(0, (pad.buttons & rex::hid::kPadDPadUp) != 0 || ly > 0.45f);
+  const float nav_thresh = std::max(0.45f, applehead::nui::GetStickDeadzone() + 0.18f);
+  const bool pad_u =
+      sample_pad_dir(0, (pad.buttons & rex::hid::kPadDPadUp) != 0 || ly > nav_thresh);
   const bool pad_d =
-      sample_pad_dir(1, (pad.buttons & rex::hid::kPadDPadDown) != 0 || ly < -0.45f);
+      sample_pad_dir(1, (pad.buttons & rex::hid::kPadDPadDown) != 0 || ly < -nav_thresh);
   const bool pad_l =
-      sample_pad_dir(2, (pad.buttons & rex::hid::kPadDPadLeft) != 0 || lx < -0.45f);
+      sample_pad_dir(2, (pad.buttons & rex::hid::kPadDPadLeft) != 0 || lx < -nav_thresh);
   const bool pad_r =
-      sample_pad_dir(3, (pad.buttons & rex::hid::kPadDPadRight) != 0 || lx > 0.45f);
+      sample_pad_dir(3, (pad.buttons & rex::hid::kPadDPadRight) != 0 || lx > nav_thresh);
 
   const rex::u16 confirm_mask = swap_ab ? rex::hid::kPadB : rex::hid::kPadA;
   const rex::u16 back_mask = swap_ab ? rex::hid::kPadA : rex::hid::kPadB;
@@ -496,6 +505,18 @@ LauncherHubDialog::NavInput LauncherHubDialog::PollNavInput() {
       ImGui::IsKeyPressed(ImGuiKey_E, false) || ((pad_pressed & rex::hid::kPadRightShoulder) != 0);
   nav.sec_prev = ImGui::IsKeyPressed(ImGuiKey_Z, false) || lt_edge;
   nav.sec_next = ImGui::IsKeyPressed(ImGuiKey_C, false) || rt_edge;
+
+  const bool vib_on = cb_.get_vibration ? cb_.get_vibration() : true;
+  if (vib_on) {
+    if (nav.confirm) {
+      rumble_.Trigger(input_, active_pad_slot_, 0x2000, 0x4400, now_s, 0.055);
+    } else if (nav.back) {
+      rumble_.Trigger(input_, active_pad_slot_, 0x2600, 0x1000, now_s, 0.048);
+    } else if (nav.up || nav.down || nav.left || nav.right || nav.tab_prev || nav.tab_next ||
+               nav.sec_prev || nav.sec_next) {
+      rumble_.Trigger(input_, active_pad_slot_, 0x0000, 0x2200, now_s, 0.028);
+    }
+  }
   return nav;
 }
 
@@ -635,7 +656,7 @@ bool LauncherHubDialog::Draw(ImGuiIO& io) {
   const bool has_game = cb_.has_valid_game_root ? cb_.has_valid_game_root() : true;
 
   const bool want_mic_preview = has_game && !ui_->IsSettingsMenuOpen() &&
-                                (active_tab_ == 0 || (active_tab_ == 1 && selected_device_ == 4));
+                                (active_tab_ == 0 || (active_tab_ == 1 && selected_device_ == 5));
   EnsureMicPreviewState(want_mic_preview);
   PollMicPreviewLevel();
 
@@ -888,8 +909,10 @@ void LauncherHubDialog::DrawTopBar(float w, float scale, bool es, ImFont* bold, 
                 dev_txt.c_str());
   }
   if (dev_click) {
+    rex::hid::PadInfo pad_info{};
+    const bool has_pad = applehead::pad::FindFirstConnectedPadInfo(input_, pad_info);
     active_tab_ = 1;
-    selected_device_ = v2_active ? 1 : (v1_active ? 0 : (wc_active ? 2 : 3));
+    selected_device_ = v2_active ? 1 : (v1_active ? 0 : (wc_active ? 2 : (has_pad ? 4 : 3)));
   }
 }
 
@@ -1356,7 +1379,7 @@ void LauncherHubDialog::DrawHomeTab(float w, float h, float scale, bool es, ImFo
   draw_summary_card(
       1, es ? "MICRÓFONO (CANTO)" : "MICROPHONE (SINGING)", mic_disp,
       es ? "Elige Kinect, USB GH/RB, laptop o headset" : "Pick Kinect, USB GH/RB, laptop or headset",
-      mic_on ? kStatusGreen : kTextDim, 1, 4, -1, true);
+      mic_on ? kStatusGreen : kTextDim, 1, 5, -1, true);
 
   const int active_mods = static_cast<int>(
       std::count_if(mods_.begin(), mods_.end(), [](const mods::ModEntry& m) { return m.enabled; }));
@@ -1372,17 +1395,17 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
                                         ImFont* bold, ImFont* semibold, ImFont* regular,
                                         ImFont* mono, const NavInput& nav) {
   if (nav.sec_prev) {
-    selected_device_ = (selected_device_ + 4) % 5;
+    selected_device_ = (selected_device_ + 5) % 6;
     controls_row_ = 0;
   } else if (nav.sec_next) {
-    selected_device_ = (selected_device_ + 1) % 5;
+    selected_device_ = (selected_device_ + 1) % 6;
     controls_row_ = 0;
   }
 
   const int max_rows = (selected_device_ == 0) ? 3
                        : ((selected_device_ == 1) ? 1
                        : ((selected_device_ == 2) ? 2
-                       : ((selected_device_ == 3) ? 2 : 4)));
+                       : ((selected_device_ == 3) ? 3 : 4)));
 
   if (controls_pane_ == 0) {
     if (nav.back) {
@@ -1390,10 +1413,10 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
       return;
     }
     if (nav.up) {
-      selected_device_ = (selected_device_ + 4) % 5;
+      selected_device_ = (selected_device_ + 5) % 6;
       controls_row_ = 0;
     } else if (nav.down) {
-      selected_device_ = (selected_device_ + 1) % 5;
+      selected_device_ = (selected_device_ + 1) % 6;
       controls_row_ = 0;
     } else if (nav.right || nav.confirm) {
       controls_pane_ = 1;
@@ -1445,11 +1468,19 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
   const bool legacy_active = applehead::nui::webcam::IsLegacySensorBridgeActive();
   const bool ai_ready = applehead::nui::webcam::IsAiModelReady();
 
+  rex::hid::PadInfo conn_pad_info{};
+  rex::u32 conn_pad_slot = 0u;
+  const bool pad_connected =
+      applehead::pad::FindFirstConnectedPadInfo(input_, conn_pad_info, &conn_pad_slot);
+  const auto pad_family_disp =
+      pad_connected ? applehead::pad::DetectPadFamilyFromInfo(conn_pad_info)
+                    : applehead::nui::ControllerGlyphFamily::kKeyboard;
+
   auto draw_dev_tile = [&](int idx, const char* title, const std::string& sub, bool active_dot) {
-    const float ty = top_y + 42.0f * scale + static_cast<float>(idx) * 66.0f * scale;
+    const float ty = top_y + 42.0f * scale + static_cast<float>(idx) * 58.0f * scale;
     const float tx = left_x + 12.0f * scale;
     const float tw = left_w - 24.0f * scale;
-    const float th = 58.0f * scale;
+    const float th = 51.0f * scale;
     ImGui::SetCursorScreenPos(ImVec2(tx, ty));
     const std::string bid = std::format("##devtile_{}", idx);
     if (ImGui::InvisibleButton(bid.c_str(), ImVec2(tw, th))) {
@@ -1467,12 +1498,12 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
                 foc ? kBorderFocus : (sel ? kBorderAccent : kBorderSoft), 10.0f * scale, 0,
                 foc ? 2.0f : (sel ? 1.6f : 1.0f));
     if (bold) {
-      dl->AddText(bold, 14.5f * scale, ImVec2(tx + 14.0f * scale, ty + 10.0f * scale),
+      dl->AddText(bold, 14.0f * scale, ImVec2(tx + 14.0f * scale, ty + 8.0f * scale),
                   kTextPrimary, title);
     }
     if (regular) {
       std::string trunc = TruncateLabel(sub, 25);
-      dl->AddText(regular, 12.0f * scale, ImVec2(tx + 14.0f * scale, ty + 31.0f * scale),
+      dl->AddText(regular, 11.8f * scale, ImVec2(tx + 14.0f * scale, ty + 27.0f * scale),
                   sel ? kAccentFill : kTextDim, trunc.c_str());
     }
     if (active_dot) {
@@ -1508,7 +1539,12 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
                 sensor_mode == "virtual" ||
                     (sensor_mode == "kinect_v1" && kinect_count_ == 0) ||
                     (sensor_mode == "kinect_v2" && kinect_v2_count_ == 0));
-  draw_dev_tile(4, es ? "Microfono" : "Microphone",
+  std::string pad_tile_sub = es ? "Sin mando conectado" : "No controller connected";
+  if (pad_connected) {
+    pad_tile_sub = applehead::pad::DescribePadFromInfo(conn_pad_info, es);
+  }
+  draw_dev_tile(4, es ? "Mando / Control" : "Gamepad / Controller", pad_tile_sub, pad_connected);
+  draw_dev_tile(5, es ? "Microfono" : "Microphone",
                 !mic_active ? (es ? "Desactivado" : "Disabled")
                             : (cur_mic == "default" ? (es ? "Predeterminado" : "Windows Default")
                                                     : cur_mic),
@@ -1786,6 +1822,309 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
     };
   } else if (selected_device_ == 3) {
     draw_mid_header(
+        es ? "EMULACIÓN LIGERA - SIN CÁMARA FÍSICA" : "LIGHTWEIGHT EMULATION - NO CAMERA NEEDED",
+        es ? "Kinect Virtual" : "Virtual Kinect",
+        es ? "Juega menús y canciones con Mouse, Mando o Teclado"
+           : "Play menus and songs with Mouse, Gamepad or Keyboard");
+
+    check_scroll_row(0);
+    const bool foc0 = (controls_pane_ == 1 && controls_row_ == 0);
+    if (DrawSwitchRow("vk_force_row",
+                      es ? "Usar siempre Kinect Virtual" : "Always Use Virtual Kinect",
+                      force_virt,
+                      es ? "Ignora sensores Kinect v1/v2 o webcam incluso si están conectados"
+                         : "Forces Virtual Kinect even when a physical sensor is connected",
+                      mid_w, scale, bold, regular, es, foc0) ||
+        (foc0 && key_delta != 0)) {
+      if (cb_.set_force_virtual_kinect) {
+        cb_.set_force_virtual_kinect(!force_virt);
+        if (cb_.save_settings) cb_.save_settings();
+      }
+    }
+
+    const bool mouse_ctrl = cb_.get_mouse_cursor_control ? cb_.get_mouse_cursor_control() : true;
+    check_scroll_row(1);
+    const bool foc1 = (controls_pane_ == 1 && controls_row_ == 1);
+    if (DrawSwitchRow("vk_mouse_row",
+                      es ? "Control de mano con Mouse" : "Mouse Hand Control",
+                      mouse_ctrl,
+                      es ? "Permite apuntar y confirmar botones con clic directo sin mantener pulsado"
+                         : "Point and click radial menus directly without holding buttons",
+                      mid_w, scale, bold, regular, es, foc1) ||
+        (foc1 && key_delta != 0)) {
+      if (cb_.set_mouse_cursor_control) {
+        cb_.set_mouse_cursor_control(!mouse_ctrl);
+        if (cb_.save_settings) cb_.save_settings();
+      }
+    }
+
+    const bool hud_on = cb_.get_show_virtual_hud ? cb_.get_show_virtual_hud() : true;
+    check_scroll_row(2);
+    const bool foc2 = (controls_pane_ == 1 && controls_row_ == 2);
+    if (DrawSwitchRow("vk_hud_row",
+                      es ? "Barra de íconos y guía en pantalla" : "Floating HUD & Key Prompts",
+                      hud_on,
+                      es ? "Muestra íconos de Ajustes/Kinect/Pausa, foco de mando y botones activos"
+                         : "Shows top-left Settings/Kinect/Pause icons and controller prompt hints",
+                      mid_w, scale, bold, regular, es, foc2) ||
+        (foc2 && key_delta != 0)) {
+      if (cb_.set_show_virtual_hud) {
+        cb_.set_show_virtual_hud(!hud_on);
+        if (cb_.save_settings) cb_.save_settings();
+      }
+    }
+
+    help_title = es ? "Controles de Kinect Virtual" : "Virtual Kinect Controls";
+    help_body = es ? "Dentro del juego:\n"
+                     "- Menús: Cruceta/Stick izq, Flechas o Clic directo; A/Enter confirma, B/Esc vuelve.\n"
+                     "- Bailando con Mando: Stick Izquierdo mueve brazo izquierdo, Stick Derecho mueve brazo derecho, A/B/X/Y/LB/RB/LT/RT activan poses MJ.\n"
+                     "- Cámara libre (Modo Foto): F8 o L3+R3."
+                   : "In-game:\n"
+                     "- Menus: D-Pad/Left Stick, Arrows or Mouse click; A/Enter confirms, B/Esc backs out.\n"
+                     "- Dancing on Gamepad: Left Stick steers left arm, Right Stick steers right arm, face/bumpers/triggers perform MJ poses.\n"
+                     "- Free Camera: F8 or L3+R3.";
+    right_options = {
+        {es ? "Kinect Virtual activo" : "Virtual Kinect Active", sensor_mode == "virtual" || force_virt},
+        {es ? "Control directo con Mouse" : "Direct Mouse Control", mouse_ctrl},
+        {es ? "HUD y guía en pantalla" : "On-screen HUD & Hints", hud_on},
+    };
+  } else if (selected_device_ == 4) {
+    draw_mid_header(
+        es ? "SDL3 + XINPUT - COMPATIBILIDAD MULTI-MANDO"
+           : "SDL3 + XINPUT - MULTI-CONTROLLER SUPPORT",
+        es ? "Mando / Control" : "Gamepad / Controller",
+        es ? "Compatible con Xbox, PlayStation DualSense/DS4, Nintendo Switch Pro y Genéricos"
+           : "Supports Xbox, PlayStation DualSense/DS4, Nintendo Switch Pro & Generic pads");
+
+    static constexpr std::array<const char*, 5> kGlyphModes = {
+        "auto", "xbox", "playstation", "nintendo", "keyboard"};
+    const std::string cur_glyph = cb_.get_controller_glyphs ? cb_.get_controller_glyphs() : "auto";
+    int g_idx = 0;
+    for (int i = 0; i < 5; ++i) {
+      if (cur_glyph == kGlyphModes[static_cast<size_t>(i)]) {
+        g_idx = i;
+        break;
+      }
+    }
+    const std::array<const char*, 5> glyph_labels = {
+        es ? "Automático (USB/Bluetooth)" : "Auto (Detect Connected)",
+        "Xbox (A / B / X / Y)",
+        "PlayStation (X / O / [] / /\\)",
+        "Nintendo Switch (A / B / X / Y)",
+        es ? "Teclado y Ratón" : "Keyboard & Mouse",
+    };
+    int delta = 0;
+    check_scroll_row(0);
+    const bool foc0 = (controls_pane_ == 1 && controls_row_ == 0);
+    if (DrawStepperRow("pad_glyphs_row",
+                       es ? "Estilo de iconos de botones" : "Button Prompt Style",
+                       glyph_labels[static_cast<size_t>(g_idx)],
+                       es ? "Personaliza los símbolos mostrados en el Hub, Configurador Kinect y menús"
+                          : "Choose button icons shown across Hub, Kinect Tuner and game menus",
+                       mid_w, scale, bold, regular, delta, foc0) ||
+        (foc0 && key_delta != 0)) {
+      const int step = (delta != 0) ? delta : key_delta;
+      const int next_g = (g_idx + step + 5) % 5;
+      if (cb_.set_controller_glyphs) {
+        cb_.set_controller_glyphs(kGlyphModes[static_cast<size_t>(next_g)]);
+        if (cb_.save_settings) cb_.save_settings();
+      }
+    }
+
+    const bool nint_swap = cb_.get_nintendo_swap_ab ? cb_.get_nintendo_swap_ab() : true;
+    check_scroll_row(1);
+    const bool foc1 = (controls_pane_ == 1 && controls_row_ == 1);
+    if (DrawSwitchRow("pad_nintendo_row",
+                      es ? "Confirmar con A / Volver con B en Nintendo"
+                         : "Nintendo A Confirm / B Back Layout",
+                      nint_swap,
+                      es ? "Respeta el botón derecho (A) para confirmar en Switch Pro y Joy-Con"
+                         : "Matches Nintendo Switch physical right-A confirm and bottom-B back",
+                      mid_w, scale, bold, regular, es, foc1) ||
+        (foc1 && key_delta != 0)) {
+      if (cb_.set_nintendo_swap_ab) {
+        cb_.set_nintendo_swap_ab(!nint_swap);
+        if (cb_.save_settings) cb_.save_settings();
+      }
+    }
+
+    static constexpr std::array<int, 4> kDzPcts = {15, 22, 30, 38};
+    static constexpr std::array<const char*, 4> kDzLabels = {"15 %", "22 %", "30 %", "38 %"};
+    const int cur_dz = cb_.get_stick_deadzone ? cb_.get_stick_deadzone() : 22;
+    int dz_idx = 1;
+    int best_dz_diff = 1000;
+    for (int i = 0; i < 4; ++i) {
+      const int d = std::abs(cur_dz - kDzPcts[static_cast<size_t>(i)]);
+      if (d < best_dz_diff) {
+        best_dz_diff = d;
+        dz_idx = i;
+      }
+    }
+    int dz_delta = 0;
+    check_scroll_row(2);
+    const bool foc2 = (controls_pane_ == 1 && controls_row_ == 2);
+    if (DrawStepperRow("pad_dz_row",
+                       es ? "Zona muerta de joysticks" : "Analog Stick Deadzone",
+                       kDzLabels[static_cast<size_t>(dz_idx)],
+                       es ? "Sube a 30-38 % si tu stick tiene drift en menús o cámara libre"
+                          : "Raise to 30-38 % if your thumbsticks drift in menus or free-cam",
+                       mid_w, scale, bold, regular, dz_delta, foc2) ||
+        (foc2 && key_delta != 0)) {
+      const int step = (dz_delta != 0) ? dz_delta : key_delta;
+      const int next_dz = std::clamp(dz_idx + step, 0, 3);
+      if (cb_.set_stick_deadzone) {
+        cb_.set_stick_deadzone(kDzPcts[static_cast<size_t>(next_dz)]);
+        if (cb_.save_settings) cb_.save_settings();
+      }
+    }
+
+    const bool vib_enabled = cb_.get_vibration ? cb_.get_vibration() : true;
+    check_scroll_row(3);
+    const bool foc3 = (controls_pane_ == 1 && controls_row_ == 3);
+    if (DrawSwitchRow("pad_vib_row",
+                      es ? "Vibración táctil en menús" : "Tactile Menu Rumble",
+                      vib_enabled,
+                      es ? "Pulso suave al desplazarte, confirmar o volver con el control"
+                         : "Subtle haptic pulse when navigating, confirming or going back",
+                      mid_w, scale, bold, regular, es, foc3) ||
+        (foc3 && key_delta != 0)) {
+      if (cb_.set_vibration) {
+        cb_.set_vibration(!vib_enabled);
+        if (cb_.save_settings) cb_.save_settings();
+      }
+    }
+
+    rex::hid::PadState live_pad{};
+    rex::u32 live_slot = active_pad_slot_;
+    const bool live_ok = applehead::pad::PollMergedPadForUI(input_, live_pad, &live_slot);
+    const float dz_frac = std::clamp(static_cast<float>(cur_dz) / 100.0f, 0.05f, 0.65f);
+
+    const ImVec2 tp = ImGui::GetCursorScreenPos();
+    const float th = 148.0f * scale;
+    mdl->AddRectFilled(tp, ImVec2(tp.x + mid_w, tp.y + th), kGlassCard, 10.0f * scale);
+    mdl->AddRect(tp, ImVec2(tp.x + mid_w, tp.y + th),
+                 live_ok ? kBorderAccent : kBorderSoft, 10.0f * scale);
+
+    if (bold) {
+      mdl->AddText(bold, 14.0f * scale, ImVec2(tp.x + 16.0f * scale, tp.y + 12.0f * scale),
+                   kTextPrimary,
+                   live_ok ? std::format("{} (Slot #{})", pad_tile_sub, live_slot).c_str()
+                           : (es ? "Probador en vivo - Conecta un mando USB o Bluetooth"
+                                 : "Live Tester - Connect a USB or Bluetooth gamepad"));
+    }
+
+    ImGui::SetCursorScreenPos(ImVec2(tp.x + mid_w - 166.0f * scale, tp.y + 9.0f * scale));
+    if (DrawPillButton("##test_rumble_btn", es ? "Probar vibración" : "Test Rumble",
+                       ImVec2(150.0f * scale, 26.0f * scale), false, false, semibold,
+                       11.5f * scale, 7.0f * scale) ||
+        (nav.reset && live_ok)) {
+      if (live_ok) {
+        rumble_.Trigger(input_, live_slot, 0x5500, 0x7200, ImGui::GetTime(), 0.24);
+      }
+    }
+
+    const float gauge_r = 28.0f * scale;
+    const ImVec2 l_center(tp.x + 54.0f * scale, tp.y + 82.0f * scale);
+    const ImVec2 r_center(tp.x + 132.0f * scale, tp.y + 82.0f * scale);
+    auto draw_stick_gauge = [&](const ImVec2& c, float sx, float sy, const char* cap) {
+      mdl->AddCircleFilled(c, gauge_r, IM_COL32(10, 16, 26, 235), 24);
+      mdl->AddCircle(c, gauge_r, kBorderSoft, 24, 1.3f);
+      mdl->AddCircle(c, gauge_r * dz_frac, IM_COL32(205, 231, 255, 70), 20, 1.0f);
+      const float mag = std::hypot(sx, sy);
+      const bool active = (mag > dz_frac);
+      const ImVec2 dot(c.x + sx * (gauge_r - 5.0f * scale),
+                       c.y - sy * (gauge_r - 5.0f * scale));
+      mdl->AddLine(c, dot, active ? kAccentFill : kTextDim, 1.6f * scale);
+      mdl->AddCircleFilled(dot, 4.5f * scale, active ? kStatusGreen : kAccentFill, 12);
+      if (mono) {
+        const ImVec2 csz = mono->CalcTextSizeA(10.5f * scale, FLT_MAX, 0.0f, cap);
+        mdl->AddText(mono, 10.5f * scale,
+                     ImVec2(c.x - csz.x * 0.5f, c.y + gauge_r + 6.0f * scale), kTextDim, cap);
+      }
+    };
+    const float plx = static_cast<float>(live_pad.thumb_lx) / 32767.0f;
+    const float ply = static_cast<float>(live_pad.thumb_ly) / 32767.0f;
+    const float prx = static_cast<float>(live_pad.thumb_rx) / 32767.0f;
+    const float pry = static_cast<float>(live_pad.thumb_ry) / 32767.0f;
+    draw_stick_gauge(l_center, plx, ply, "LS");
+    draw_stick_gauge(r_center, prx, pry, "RS");
+
+    const float tr_x = tp.x + 186.0f * scale;
+    const float tr_w = 78.0f * scale;
+    auto draw_trig_bar = [&](float y, const char* lbl, rex::u8 val) {
+      if (mono) mdl->AddText(mono, 10.5f * scale, ImVec2(tr_x, y), kTextDim, lbl);
+      const float bx = tr_x + 24.0f * scale;
+      const float bw = tr_w - 24.0f * scale;
+      const float bh = 10.0f * scale;
+      mdl->AddRectFilled(ImVec2(bx, y + 2.0f * scale), ImVec2(bx + bw, y + 2.0f * scale + bh),
+                         IM_COL32(18, 28, 44, 240), 4.0f * scale);
+      const float f = bw * (static_cast<float>(val) / 255.0f);
+      if (f > 1.0f) {
+        mdl->AddRectFilled(ImVec2(bx, y + 2.0f * scale), ImVec2(bx + f, y + 2.0f * scale + bh),
+                           (val > 110) ? kStatusGreen : kAccentFill, 4.0f * scale);
+      }
+    };
+    draw_trig_bar(tp.y + 60.0f * scale, "LT", live_pad.left_trigger);
+    draw_trig_bar(tp.y + 82.0f * scale, "RT", live_pad.right_trigger);
+
+    struct PadBtnDef {
+      rex::u16 mask;
+      const char* lbl;
+    };
+    const std::array<PadBtnDef, 12> kBtnDefs = {{
+        {rex::hid::kPadA, "A"},
+        {rex::hid::kPadB, "B"},
+        {rex::hid::kPadX, "X"},
+        {rex::hid::kPadY, "Y"},
+        {rex::hid::kPadLeftShoulder, "LB"},
+        {rex::hid::kPadRightShoulder, "RB"},
+        {rex::hid::kPadStart, "START"},
+        {rex::hid::kPadBack, "BACK"},
+        {rex::hid::kPadDPadUp, "UP"},
+        {rex::hid::kPadDPadDown, "DN"},
+        {rex::hid::kPadDPadLeft, "LF"},
+        {rex::hid::kPadDPadRight, "RT"},
+    }};
+    float pill_x = tp.x + 282.0f * scale;
+    float pill_y = tp.y + 52.0f * scale;
+    for (size_t i = 0; i < kBtnDefs.size(); ++i) {
+      const bool down = (live_pad.buttons & kBtnDefs[i].mask) != 0;
+      const float pw = (std::strlen(kBtnDefs[i].lbl) > 2) ? (44.0f * scale) : (26.0f * scale);
+      if (pill_x + pw > tp.x + mid_w - 14.0f * scale) {
+        pill_x = tp.x + 282.0f * scale;
+        pill_y += 28.0f * scale;
+      }
+      mdl->AddRectFilled(ImVec2(pill_x, pill_y), ImVec2(pill_x + pw, pill_y + 22.0f * scale),
+                         down ? kAccentFill : IM_COL32(20, 30, 46, 220), 6.0f * scale);
+      mdl->AddRect(ImVec2(pill_x, pill_y), ImVec2(pill_x + pw, pill_y + 22.0f * scale),
+                   down ? kBorderFocus : kBorderSoft, 6.0f * scale);
+      if (mono) {
+        const ImVec2 bsz = mono->CalcTextSizeA(10.0f * scale, FLT_MAX, 0.0f, kBtnDefs[i].lbl);
+        mdl->AddText(mono, 10.0f * scale,
+                     ImVec2(pill_x + (pw - bsz.x) * 0.5f,
+                            pill_y + (22.0f * scale - bsz.y) * 0.5f),
+                     down ? kOnAccent : kTextDim, kBtnDefs[i].lbl);
+      }
+      pill_x += pw + 5.0f * scale;
+    }
+
+    ImGui::SetCursorScreenPos(tp);
+    ImGui::Dummy(ImVec2(mid_w, th + 6.0f * scale));
+
+    help_title = es ? "Mandos soportados" : "Supported Controllers";
+    help_body = es ? "Soporte multi-slot automático vía SDL3 y XInput. Pulsa cualquier botón o mueve los joysticks para probar tu mando en tiempo real."
+                   : "Automatic multi-slot SDL3 + XInput support. Press buttons or move sticks to test your controller live.";
+    right_options = {
+        {es ? "Detección automática (SDL3/XInput)" : "Auto Detection (SDL3/XInput)", cur_glyph == "auto"},
+        {"Xbox (360 / One / Series)",
+         pad_family_disp == applehead::nui::ControllerGlyphFamily::kXbox},
+        {"PlayStation (DualShock 4 / DualSense)",
+         pad_family_disp == applehead::nui::ControllerGlyphFamily::kPlayStation},
+        {"Nintendo Switch (Pro / Joy-Con)",
+         pad_family_disp == applehead::nui::ControllerGlyphFamily::kNintendo},
+    };
+  } else if (selected_device_ == 5) {
+    draw_mid_header(
         es ? "ASIGNACIÓN - CANTO USB XBOX 360" : "ASSIGNMENT - XBOX 360 USB SINGING",
         es ? "Micrófono" : "Microphone",
         es ? "Se aplica directo al pulsar Jugar" : "Applies directly when you click Play");
@@ -1990,7 +2329,7 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
       const ImVec2 p = ImGui::GetCursorScreenPos();
       const float rw = right_w - 38.0f * scale;
       const float rh = 28.0f * scale;
-      if (selected_device_ == 3 && audio_) {
+      if (selected_device_ == 5 && audio_) {
         const std::string oid = std::format("##mic_opt_{}", i);
         if (ImGui::InvisibleButton(oid.c_str(), ImVec2(rw, rh))) {
           auto& as = audio_->GetSettings();
@@ -2782,7 +3121,7 @@ void LauncherHubDialog::DrawSettingsTab(float w, float h, float scale, bool es, 
                   : "Jumps to Controls -> Microphone with live dBFS meter.",
                es ? "Ir ahora" : "Open", [this]() {
                  active_tab_ = 1;
-                 selected_device_ = 3;
+                 selected_device_ = 5;
                  controls_pane_ = 1;
                  controls_row_ = 0;
                });

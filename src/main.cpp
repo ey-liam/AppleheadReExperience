@@ -68,6 +68,7 @@
 #include "applehead_overlays.h"
 #include "auto_updater.h"
 #include "game_copy_validator.h"
+#include "gamepad_host.h"
 #include "generated/default/AppleheadReExperience_init.h"
 #include "kinect_nui_bridge.h"
 #include "launcher_hub.h"
@@ -132,6 +133,10 @@ class AppleheadSettings final : public rex::SettingOwner {
               "Skip the Pre-Launch Hub and boot straight into the game");
   REX_SETTING(bool, nintendo_swap_ab, true,
               "Swap A/B confirm and back buttons to match Nintendo controller labels");
+  REX_SETTING(std::string, controller_glyphs, "auto",
+              "Controller button prompts: auto, xbox, playstation, nintendo, or keyboard");
+  REX_SETTING(rex::i32, stick_deadzone_pct, 22,
+              "Analog stick deadzone percentage (10 to 50)");
   REX_SETTING(std::string, mic_device, "default",
               "Singing microphone: '' (disabled), 'default' (Windows default), or device name");
   REX_SETTING(bool, log_menu_buttons, false,
@@ -777,14 +782,21 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
 
   void SetSuppressed(bool suppressed) { suppressed_ = suppressed; }
 
+  void RequestImGuiTextureReset() {
+    reset_imgui_textures_pending_.store(true, std::memory_order_release);
+  }
+
   void EnqueueUiAction(std::function<void()> fn) {
     std::lock_guard<std::mutex> lock(pending_mtx_);
     pending_actions_.push_back(std::move(fn));
   }
 
   void Clear() {
+    rumble_.Stop(input_);
     applehead::nui::SetHudPointerCaptured(false);
     suppressed_ = false;
+    reset_imgui_textures_pending_.store(false, std::memory_order_relaxed);
+    main_menu_seen_ever_ = false;
     ui_ = nullptr;
     graphics_ = nullptr;
     input_ = nullptr;
@@ -798,6 +810,16 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
   bool NeedsContinuousPaint() const override { return true; }
 
   bool Draw(ImGuiIO& io) override {
+    if (reset_imgui_textures_pending_.exchange(false, std::memory_order_acq_rel)) {
+      if (ImGui::GetCurrentContext()) {
+        for (ImTextureData* tex : ImGui::GetPlatformIO().Textures) {
+          if (tex && tex->Status == ImTextureStatus_OK) {
+            tex->SetTexID(ImTextureID_Invalid);
+            tex->SetStatus(ImTextureStatus_WantCreate);
+          }
+        }
+      }
+    }
     {
       std::vector<std::function<void()>> actions;
       {
@@ -810,6 +832,7 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
     }
     applehead::achievements::TickFrame(ui_);
     if (suppressed_ || !ui_ || !settings_) {
+      rumble_.Stop(input_);
       applehead::nui::SetHudPointerCaptured(false);
       return true;
     }
@@ -853,6 +876,7 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
 #endif
 
     if (modal_overlays_ && modal_overlays_->IsAnyOpen()) {
+      rumble_.Stop(input_);
       applehead::nui::SetHudPointerCaptured(true);
       applehead::shape360::UpdateDirectMenuInput({.overlay_open = true});
       modal_overlays_->Draw(io);
@@ -860,6 +884,7 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
     }
 
     if (ui_->IsAnyOverlayVisible() || ui_->IsSettingsMenuOpen() || ui_->IsGameMenuOpen()) {
+      rumble_.Stop(input_);
       applehead::nui::SetHudPointerCaptured(false);
       applehead::shape360::UpdateDirectMenuInput({.overlay_open = true});
       return true;
@@ -867,6 +892,9 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
 
     const auto hud = applehead::nui::GetVirtualHudState();
     const bool carousel_open = applehead::shape360::IsOptionsCarouselActive();
+    if (hud.on_main_menu || hud.has_menu_buttons || carousel_open) {
+      main_menu_seen_ever_ = true;
+    }
     if (native_x_renderer::Renders()) {
       native_x_renderer::SetMainActivity(!hud.has_menu_buttons && !hud.on_main_menu &&
                                          !carousel_open);
@@ -875,24 +903,52 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
     rex::u16 pad_buttons = 0;
     rex::u16 pad_just_pressed = 0;
     rex::hid::PadState pad_state{};
-    if (input_) {
-      if (auto st = input_->GetStateForUI(0)) {
-        pad_state = *st;
-        pad_buttons = st->buttons;
-        pad_just_pressed = static_cast<rex::u16>(pad_buttons & ~prev_pad_buttons_);
-      }
+    const bool pad_ok =
+        applehead::pad::PollMergedPadForUI(input_, pad_state, &active_pad_slot_);
+    if (pad_ok) {
+      pad_buttons = pad_state.buttons;
+      pad_just_pressed = static_cast<rex::u16>(pad_buttons & ~prev_pad_buttons_);
     }
     prev_pad_buttons_ = pad_buttons;
+
+    const double now_s = ImGui::GetTime();
+    rumble_.Tick(input_, now_s);
+    const float dz = applehead::nui::GetStickDeadzone();
+    const float lx_cur = static_cast<float>(pad_state.thumb_lx) / 32767.0f;
+    const float ly_cur = static_cast<float>(pad_state.thumb_ly) / 32767.0f;
+    const float rx_cur = static_cast<float>(pad_state.thumb_rx) / 32767.0f;
+    const float ry_cur = static_cast<float>(pad_state.thumb_ry) / 32767.0f;
+    const bool pad_active_now =
+        pad_ok && ((pad_buttons != 0u) || (pad_state.left_trigger > 25u) ||
+                   (pad_state.right_trigger > 25u) || (std::hypot(lx_cur, ly_cur) > dz) ||
+                   (std::hypot(rx_cur, ry_cur) > dz));
+
+    if (settings_->controller_glyphs.Get() == "auto") {
+      if (pad_active_now && input_) {
+        rex::hid::PadInfo pad_info{};
+        if (auto pinfo = input_->GetPadInfo(active_pad_slot_)) {
+          pad_info = *pinfo;
+          applehead::nui::SetControllerGlyphFamily(applehead::pad::DetectPadFamilyFromInfo(pad_info));
+        } else if (applehead::pad::FindFirstConnectedPadInfo(input_, pad_info)) {
+          applehead::nui::SetControllerGlyphFamily(applehead::pad::DetectPadFamilyFromInfo(pad_info));
+        }
+      } else if (!pad_active_now &&
+                 (ImGui::IsKeyPressed(ImGuiKey_UpArrow, false) ||
+                  ImGui::IsKeyPressed(ImGuiKey_DownArrow, false) ||
+                  ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false) ||
+                  ImGui::IsKeyPressed(ImGuiKey_RightArrow, false) ||
+                  ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
+                  ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
+        applehead::nui::SetControllerGlyphFamily(applehead::nui::ControllerGlyphFamily::kKeyboard);
+      }
+    }
 
     const auto glyph_fam = applehead::nui::GetControllerGlyphFamily();
     const bool is_nintendo_pad =
         (glyph_fam == applehead::nui::ControllerGlyphFamily::kNintendo);
     const bool swap_ab = is_nintendo_pad && applehead::nui::GetNintendoSwapAB();
-    {
-      const float lx = static_cast<float>(pad_state.thumb_lx) / 32767.0f;
-      const float ly = static_cast<float>(pad_state.thumb_ly) / 32767.0f;
-      applehead::nui::UpdateGamepadSnapshot(lx, ly, pad_buttons, is_nintendo_pad);
-    }
+    applehead::nui::UpdateGamepadSnapshot(lx_cur, ly_cur, rx_cur, ry_cur, pad_state.left_trigger,
+                                          pad_state.right_trigger, pad_buttons, is_nintendo_pad);
 
     const bool l3_r3_chord =
         ((pad_buttons & (rex::hid::kPadLeftThumb | rex::hid::kPadRightThumb)) ==
@@ -914,6 +970,8 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
     bool dm_right = false;
     bool dm_confirm = false;
     bool dm_back = false;
+    bool dm_page_prev = false;
+    bool dm_page_next = false;
 
     if (applehead::gfx::IsFreeCameraEnabled()) {
       applehead::shape360::UpdateDirectMenuInput({.freecam_active = true});
@@ -958,9 +1016,10 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
         fov_d += 0.65f * dt;
       }
 
-      auto stick_norm = [](rex::i16 v) -> float {
+      const float fc_dz = std::max(0.12f, dz * 0.75f);
+      auto stick_norm = [fc_dz](rex::i16 v) -> float {
         const float f = static_cast<float>(v) / 32767.0f;
-        return (std::fabs(f) > 0.16f) ? f : 0.0f;
+        return (std::fabs(f) > fc_dz) ? f : 0.0f;
       };
       fwd += stick_norm(pad_state.thumb_ly) * move_speed;
       rgt += stick_norm(pad_state.thumb_lx) * move_speed;
@@ -988,9 +1047,6 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
         return true;
       }
     } else {
-      const float lx_n = static_cast<float>(pad_state.thumb_lx) / 32767.0f;
-      const float ly_n = static_cast<float>(pad_state.thumb_ly) / 32767.0f;
-      const double now_s = ImGui::GetTime();
       auto sample_pad_dir = [&](int slot, bool held_now) -> bool {
         if (!held_now) {
           pad_next_repeat_s_[slot] = 0.0;
@@ -1007,10 +1063,11 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
         return false;
       };
 
-      const bool dir_u = (pad_buttons & rex::hid::kPadDPadUp) != 0 || ly_n > 0.45f;
-      const bool dir_d = (pad_buttons & rex::hid::kPadDPadDown) != 0 || ly_n < -0.45f;
-      const bool dir_l = (pad_buttons & rex::hid::kPadDPadLeft) != 0 || lx_n < -0.45f;
-      const bool dir_r = (pad_buttons & rex::hid::kPadDPadRight) != 0 || lx_n > 0.45f;
+      const float nav_thresh = std::max(0.45f, dz + 0.18f);
+      const bool dir_u = (pad_buttons & rex::hid::kPadDPadUp) != 0 || ly_cur > nav_thresh;
+      const bool dir_d = (pad_buttons & rex::hid::kPadDPadDown) != 0 || ly_cur < -nav_thresh;
+      const bool dir_l = (pad_buttons & rex::hid::kPadDPadLeft) != 0 || lx_cur < -nav_thresh;
+      const bool dir_r = (pad_buttons & rex::hid::kPadDPadRight) != 0 || lx_cur > nav_thresh;
       const bool pad_up_trig = sample_pad_dir(0, dir_u);
       const bool pad_dn_trig = sample_pad_dir(1, dir_d);
       const bool pad_lt_trig = sample_pad_dir(2, dir_l);
@@ -1023,6 +1080,9 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
 
       const bool pad_confirm_trig = (pad_just_pressed & confirm_mask) != 0;
       const bool pad_back_trig = (pad_just_pressed & back_mask) != 0;
+      const bool pad_lb_trig = (pad_just_pressed & rex::hid::kPadLeftShoulder) != 0;
+      const bool pad_rb_trig = (pad_just_pressed & rex::hid::kPadRightShoulder) != 0;
+      const bool pad_start_trig = (pad_just_pressed & rex::hid::kPadStart) != 0;
       const bool key_confirm_trig =
           ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
           ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
@@ -1042,13 +1102,17 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
                  (allow_wasd && ImGui::IsKeyPressed(ImGuiKey_D, true)) || pad_rt_trig;
       dm_confirm = key_confirm_trig || pad_confirm_trig;
       dm_back = key_back_trig || pad_back_trig;
+      dm_page_prev = pad_lb_trig;
+      dm_page_next = pad_rb_trig;
 
       if (!hud.has_menu_buttons && !carousel_open &&
-          (key_confirm_trig || pad_confirm_trig || (pad_just_pressed & rex::hid::kPadStart) != 0)) {
+          (key_confirm_trig || pad_confirm_trig || (!main_menu_seen_ever_ && pad_start_trig))) {
         applehead::nui::TriggerVirtualWaveNow();
-      } else if ((pad_just_pressed & rex::hid::kPadStart) != 0) {
+      } else if (pad_start_trig) {
         if (carousel_open) {
           applehead::shape360::RequestOptionsCarouselConfirm();
+        } else if (hud.on_main_menu) {
+          ui_->OpenSettingsMenu(0u);
         } else if (!hud.has_menu_buttons) {
           applehead::nui::TriggerGuidePauseNow();
         }
@@ -1186,6 +1250,8 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
       dm_in.move_right = dm_right;
       dm_in.confirm = dm_confirm;
       dm_in.back = dm_back;
+      dm_in.page_prev = dm_page_prev;
+      dm_in.page_next = dm_page_next;
       dm_in.mouse_moved = mouse_moved && !toolbar_hovered;
       dm_in.mouse_click = mouse_click && !toolbar_hovered;
       dm_in.mouse_nx = mnx;
@@ -1195,7 +1261,17 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
       dm_in.overlay_open = false;
       dm_in.freecam_active = false;
       dm_in.on_main_menu = hud.on_main_menu;
-      applehead::shape360::UpdateDirectMenuInput(dm_in);
+      const auto dm_fb = applehead::shape360::UpdateDirectMenuInput(dm_in);
+
+      if (!input_ || input_->GetSettings().vibration.Get()) {
+        if (dm_fb.confirmed) {
+          rumble_.Trigger(input_, active_pad_slot_, 0x2200, 0x4500, now_s, 0.055);
+        } else if (dm_fb.backed) {
+          rumble_.Trigger(input_, active_pad_slot_, 0x2600, 0x1000, now_s, 0.048);
+        } else if (dm_fb.focus_moved || dm_fb.scrolled) {
+          rumble_.Trigger(input_, active_pad_slot_, 0x0000, 0x2200, now_s, 0.025);
+        }
+      }
 
       if (!hud.has_menu_buttons && !carousel_open && mouse_click && !toolbar_hovered &&
           !applehead::shape360::IsDirectMenuNavActive()) {
@@ -1212,7 +1288,8 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
         const float box_w = focus_vis.is_carousel ? (140.0f * scale) : (108.0f * scale);
         const float box_h = focus_vis.is_carousel ? (32.0f * scale) : (26.0f * scale);
         const float len = 14.0f * scale;
-        const ImU32 col_outer = IM_COL32(205, 231, 255, 225);
+        const ImU32 col_outer =
+            focus_vis.has_native_glow ? IM_COL32(205, 231, 255, 130) : IM_COL32(205, 231, 255, 225);
         const ImU32 col_inner = IM_COL32(245, 249, 253, 255);
         const float x0 = fc.x - box_w;
         const float y0 = fc.y - box_h;
@@ -1226,24 +1303,37 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
         dl->AddLine(ImVec2(x0, y1), ImVec2(x0 + len, y1), col_outer, 2.4f * scale);
         dl->AddLine(ImVec2(x1 - len, y1), ImVec2(x1, y1), col_outer, 2.4f * scale);
         dl->AddLine(ImVec2(x1, y1 - len), ImVec2(x1, y1), col_outer, 2.4f * scale);
-        dl->AddCircleFilled(fc, 3.6f * scale, col_inner, 14);
-        dl->AddCircle(fc, 8.5f * scale, col_outer, 20, 1.5f * scale);
+        if (!focus_vis.has_native_glow) {
+          dl->AddCircleFilled(fc, 3.6f * scale, col_inner, 14);
+          dl->AddCircle(fc, 8.5f * scale, col_outer, 20, 1.5f * scale);
+        }
       }
 
       if (dl && (focus_vis.visible || hud.has_menu_buttons || carousel_open)) {
         const char* hint = nullptr;
         if (glyph_fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
-          hint = es ? "[Cruceta] Mover  -  [X] Elegir  -  [Circulo] Atras  -  [Clic] Directo"
-                    : "[D-Pad] Move  -  [X] Select  -  [Circle] Back  -  [Click] Direct";
+          hint = focus_vis.is_carousel
+                     ? (es ? "[Cruceta / L1-R1] Desplazar  -  [X] Elegir  -  [Circulo] Atras"
+                           : "[D-Pad / L1-R1] Scroll  -  [X] Select  -  [Circle] Back")
+                     : (es ? "[Cruceta] Mover  -  [X] Elegir  -  [Circulo] Atras  -  [Clic] Directo"
+                           : "[D-Pad] Move  -  [X] Select  -  [Circle] Back  -  [Click] Direct");
         } else if (glyph_fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
-          hint = es ? (swap_ab ? "[Cruceta] Mover  -  [A] Elegir  -  [B] Atras  -  [Clic] Directo"
-                               : "[Cruceta] Mover  -  [B] Elegir  -  [A] Atras  -  [Clic] Directo")
-                    : (swap_ab ? "[D-Pad] Move  -  [A] Select  -  [B] Back  -  [Click] Direct"
-                               : "[D-Pad] Move  -  [B] Select  -  [A] Back  -  [Click] Direct");
+          hint = focus_vis.is_carousel
+                     ? (es ? (swap_ab ? "[Cruceta / L-R] Desplazar  -  [A] Elegir  -  [B] Atras"
+                                      : "[Cruceta / L-R] Desplazar  -  [B] Elegir  -  [A] Atras")
+                           : (swap_ab ? "[D-Pad / L-R] Scroll  -  [A] Select  -  [B] Back"
+                                      : "[D-Pad / L-R] Scroll  -  [B] Select  -  [A] Back"))
+                     : (es ? (swap_ab ? "[Cruceta] Mover  -  [A] Elegir  -  [B] Atras  -  [Clic] Directo"
+                                      : "[Cruceta] Mover  -  [B] Elegir  -  [A] Atras  -  [Clic] Directo")
+                           : (swap_ab ? "[D-Pad] Move  -  [A] Select  -  [B] Back  -  [Click] Direct"
+                                      : "[D-Pad] Move  -  [B] Select  -  [A] Back  -  [Click] Direct"));
         } else if (glyph_fam == applehead::nui::ControllerGlyphFamily::kXbox ||
                    glyph_fam == applehead::nui::ControllerGlyphFamily::kGeneric) {
-          hint = es ? "[Cruceta] Mover  -  [A] Elegir  -  [B] Atras  -  [Clic] Directo"
-                    : "[D-Pad] Move  -  [A] Select  -  [B] Back  -  [Click] Direct";
+          hint = focus_vis.is_carousel
+                     ? (es ? "[Cruceta / LB-RB] Desplazar  -  [A] Elegir  -  [B] Atras"
+                           : "[D-Pad / LB-RB] Scroll  -  [A] Select  -  [B] Back")
+                     : (es ? "[Cruceta] Mover  -  [A] Elegir  -  [B] Atras  -  [Clic] Directo"
+                           : "[D-Pad] Move  -  [A] Select  -  [B] Back  -  [Click] Direct");
         } else {
           hint = es ? "[Flechas] Mover  -  [Enter / Clic] Elegir  -  [Esc] Atras"
                     : "[Arrows] Move  -  [Enter / Click] Select  -  [Esc] Back";
@@ -1307,9 +1397,13 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
   rex::hid::IInputSystem* input_ = nullptr;
   AppleheadSettings* settings_ = nullptr;
   applehead::overlays::AppleheadModalOverlays* modal_overlays_ = nullptr;
+  rex::u32 active_pad_slot_ = 0u;
   rex::u16 prev_pad_buttons_ = 0;
   bool prev_l3_r3_ = false;
   double pad_next_repeat_s_[4] = {0.0, 0.0, 0.0, 0.0};
+  applehead::pad::GamepadRumblePulse rumble_;
+  std::atomic<bool> reset_imgui_textures_pending_{false};
+  bool main_menu_seen_ever_ = false;
   float prev_mouse_x_ = -1.0f;
   float prev_mouse_y_ = -1.0f;
   std::function<bool()> is_spanish_fn_;
@@ -1377,6 +1471,16 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
         [](const bool& value) { applehead::gfx::SetYetiReflectionsEnabled(value); });
     nintendo_swap_ab_guard_ = applehead_settings_.nintendo_swap_ab.Bind(
         [](const bool& value) { applehead::nui::SetNintendoSwapAB(value); });
+    stick_deadzone_guard_ =
+        applehead_settings_.stick_deadzone_pct.Bind([this](const rex::i32& pct) {
+          const float dz = std::clamp(static_cast<float>(pct) / 100.0f, 0.05f, 0.65f);
+          applehead::nui::SetStickDeadzone(dz);
+          auto& hs = GetInput().GetSettings();
+          ApplyRuntimeSetting(hs.left_stick_deadzone, static_cast<double>(dz));
+          ApplyRuntimeSetting(hs.right_stick_deadzone, static_cast<double>(dz));
+        });
+    controller_glyphs_guard_ = applehead_settings_.controller_glyphs.Bind(
+        [this](const std::string&) { RefreshPadGlyphFamilySync(); });
 
     if (const auto auto_game_root = FindDefaultGameRoot(); !auto_game_root.empty()) {
       REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "title.game_root",
@@ -1545,6 +1649,8 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       effective_mic = (saved_apu_mic == "none") ? "" : saved_apu_mic;
     }
     ApplyRegistryText(rex::SettingLayer::kTitle, "apu.usb_microphone_1", effective_mic);
+    REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "hid.drivers", "sdl3,xinput"));
+    REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "hid.shared_pads", "true"));
 
     return TitleApp::OnConfigure(settings);
   }
@@ -1655,6 +1761,14 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
 
     RefreshPadGlyphFamilySync();
     {
+      const float dz = std::clamp(
+          static_cast<float>(applehead_settings_.stick_deadzone_pct.Get()) / 100.0f, 0.05f, 0.65f);
+      applehead::nui::SetStickDeadzone(dz);
+      auto& hs = GetInput().GetSettings();
+      ApplyRuntimeSetting(hs.left_stick_deadzone, static_cast<double>(dz));
+      ApplyRuntimeSetting(hs.right_stick_deadzone, static_cast<double>(dz));
+    }
+    {
       std::lock_guard<std::mutex> lk(pad_probe_mtx_);
       pad_probe_stop_ = false;
       pad_probe_pending_ = false;
@@ -1672,7 +1786,7 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       }
     });
     pad_conn_guard_ = GetInput().OnConnectionChange([this](rex::u32 user, bool) {
-      if (user == 0) {
+      if (user < rex::hid::IInputSystem::kMaxUsers) {
         {
           std::lock_guard<std::mutex> lk(pad_probe_mtx_);
           pad_probe_pending_ = true;
@@ -3584,6 +3698,65 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
           .default_index = 1,
       });
       kinect.rows.push_back({
+          .kind = rex::ui::GameMenuRow::Kind::kChoice,
+          .label = es ? "Estilo de iconos de mando" : "Controller Button Prompts",
+          .hint = es ? "Fuerza iconos Xbox, PlayStation, Nintendo o detección automática"
+                     : "Force Xbox, PlayStation, Nintendo, Keyboard or Auto-detect icons",
+          .values = {es ? "Automático" : "Auto", "Xbox", "PlayStation", "Nintendo Switch",
+                     es ? "Teclado" : "Keyboard"},
+          .get = [this]() -> rex::i32 {
+            static constexpr std::array<const char*, 5> kGlyphs = {
+                "auto", "xbox", "playstation", "nintendo", "keyboard"};
+            return FindStringIndex(kGlyphs, applehead_settings_.controller_glyphs.Get(), 0);
+          },
+          .set = [this](rex::i32 idx) {
+            static constexpr std::array<const char*, 5> kGlyphs = {
+                "auto", "xbox", "playstation", "nintendo", "keyboard"};
+            const size_t i = static_cast<size_t>(std::clamp<rex::i32>(idx, 0, 4));
+            ApplyRuntimeSetting(applehead_settings_.controller_glyphs, std::string(kGlyphs[i]));
+          },
+          .default_index = 0,
+      });
+      kinect.rows.push_back({
+          .kind = rex::ui::GameMenuRow::Kind::kChoice,
+          .label = es ? "Zona muerta de joysticks" : "Analog Stick Deadzone",
+          .hint = es ? "Ajusta el umbral para evitar movimientos fantasma en menús y cámara libre"
+                     : "Prevents thumbstick drift in menus and free-camera mode",
+          .values = {"15 %", "22 %", "30 %", "38 %"},
+          .get = [this]() -> rex::i32 {
+            static constexpr std::array<int, 4> kDz = {15, 22, 30, 38};
+            const int cur = applehead_settings_.stick_deadzone_pct.Get();
+            int best = 1;
+            int diff = 1000;
+            for (int i = 0; i < 4; ++i) {
+              const int d = std::abs(cur - kDz[static_cast<size_t>(i)]);
+              if (d < diff) {
+                diff = d;
+                best = i;
+              }
+            }
+            return best;
+          },
+          .set = [this](rex::i32 idx) {
+            static constexpr std::array<int, 4> kDz = {15, 22, 30, 38};
+            const size_t i = static_cast<size_t>(std::clamp<rex::i32>(idx, 0, 3));
+            ApplyRuntimeSetting(applehead_settings_.stick_deadzone_pct,
+                                static_cast<rex::i32>(kDz[i]));
+          },
+          .default_index = 1,
+      });
+      kinect.rows.push_back({
+          .kind = rex::ui::GameMenuRow::Kind::kSwitch,
+          .label = es ? "Vibración táctil en menús" : "Tactile Menu Vibration",
+          .hint = es ? "Activa o silencia pulsos de vibración del control"
+                     : "Enable or mute controller haptic vibration feedback",
+          .get = [this]() -> rex::i32 { return GetInput().GetSettings().vibration.Get() ? 1 : 0; },
+          .set = [this](rex::i32 v) {
+            ApplyRuntimeSetting(GetInput().GetSettings().vibration, v != 0);
+          },
+          .default_index = 1,
+      });
+      kinect.rows.push_back({
           .kind = rex::ui::GameMenuRow::Kind::kGroup,
           .label = es ? "GUÍA RÁPIDA DE CONTROLES" : "QUICK CONTROLS GUIDE",
       });
@@ -3979,6 +4152,7 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     launcher_hub_.ReleasePreviewMic();
     hub_dialog_guard_.Reset();
     launcher_hub_.Clear();
+    hud_dialog_.RequestImGuiTextureReset();
     in_hub_ = false;
     hud_dialog_.SetSuppressed(false);
 
@@ -4185,6 +4359,22 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     cb.get_nintendo_swap_ab = [this]() { return applehead_settings_.nintendo_swap_ab.Get(); };
     cb.set_nintendo_swap_ab = [this](bool v) {
       ApplyRuntimeSetting(applehead_settings_.nintendo_swap_ab, v);
+      SaveSettingsToDisk();
+    };
+    cb.get_controller_glyphs = [this]() { return applehead_settings_.controller_glyphs.Get(); };
+    cb.set_controller_glyphs = [this](const std::string& g) {
+      ApplyRuntimeSetting(applehead_settings_.controller_glyphs, g);
+      SaveSettingsToDisk();
+    };
+    cb.get_stick_deadzone = [this]() { return applehead_settings_.stick_deadzone_pct.Get(); };
+    cb.set_stick_deadzone = [this](int pct) {
+      ApplyRuntimeSetting(applehead_settings_.stick_deadzone_pct,
+                          std::clamp<rex::i32>(pct, 10, 50));
+      SaveSettingsToDisk();
+    };
+    cb.get_vibration = [this]() { return GetInput().GetSettings().vibration.Get(); };
+    cb.set_vibration = [this](bool v) {
+      ApplyRuntimeSetting(GetInput().GetSettings().vibration, v);
       SaveSettingsToDisk();
     };
 
@@ -4743,21 +4933,28 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
   }
 
   void RefreshPadGlyphFamilySync() {
+    const std::string pref = applehead_settings_.controller_glyphs.Get();
+    if (pref == "xbox") {
+      applehead::nui::SetControllerGlyphFamily(applehead::nui::ControllerGlyphFamily::kXbox);
+      return;
+    }
+    if (pref == "playstation") {
+      applehead::nui::SetControllerGlyphFamily(
+          applehead::nui::ControllerGlyphFamily::kPlayStation);
+      return;
+    }
+    if (pref == "nintendo") {
+      applehead::nui::SetControllerGlyphFamily(applehead::nui::ControllerGlyphFamily::kNintendo);
+      return;
+    }
+    if (pref == "keyboard") {
+      applehead::nui::SetControllerGlyphFamily(applehead::nui::ControllerGlyphFamily::kKeyboard);
+      return;
+    }
     applehead::nui::ControllerGlyphFamily fam = applehead::nui::ControllerGlyphFamily::kKeyboard;
-    if (auto info = GetInput().GetPadInfo(0)) {
-      using rex::hid::PadType;
-      if (info->type == PadType::kPS3 || info->type == PadType::kPS4 ||
-          info->type == PadType::kPS5 || info->vendor == 0x054Cu) {
-        fam = applehead::nui::ControllerGlyphFamily::kPlayStation;
-      } else if (info->type == PadType::kSwitchPro || info->type == PadType::kSwitchJoyCon ||
-                 info->vendor == 0x057Eu) {
-        fam = applehead::nui::ControllerGlyphFamily::kNintendo;
-      } else if (info->type == PadType::kX360 || info->type == PadType::kXOne ||
-                 info->vendor == 0x045Eu) {
-        fam = applehead::nui::ControllerGlyphFamily::kXbox;
-      } else if (info->type != PadType::kUnknown) {
-        fam = applehead::nui::ControllerGlyphFamily::kGeneric;
-      }
+    rex::hid::PadInfo info{};
+    if (applehead::pad::FindFirstConnectedPadInfo(&GetInput(), info)) {
+      fam = applehead::pad::DetectPadFamilyFromInfo(info);
     }
     applehead::nui::SetControllerGlyphFamily(fam);
   }
@@ -4784,6 +4981,8 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
   rex::ScopeGuard yeti_particles_guard_;
   rex::ScopeGuard yeti_reflections_guard_;
   rex::ScopeGuard nintendo_swap_ab_guard_;
+  rex::ScopeGuard stick_deadzone_guard_;
+  rex::ScopeGuard controller_glyphs_guard_;
   bool quit_prompt_open_ = false;
   bool game_root_changed_ = false;
   bool shader_cache_cleared_ = false;

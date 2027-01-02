@@ -2,6 +2,20 @@
 
 Todos los cambios relevantes de **Applehead Re-Experience** se registran en este archivo.
 
+## [0.2.1] - Beta Publica 4 (Desarrollo local: `0.2.1-alpha.1`)
+- **Estabilidad critica en transicion Hub -> Vulkan (`NativeXRenderer`)**:
+  - Invalidacion segura de texturas de Dear ImGui (`ImTextureData`) al cerrar el presenter previo del Launcher Hub y al desacoplar el titulo (`native_x_renderer/src/driver.cpp`, `docs/native_x_renderer_hub.patch`), eliminando la lectura tras liberacion (`0xC0000005` / `IM_ASSERT`) al iniciar el juego desde el Hub.
+  - Registro de propiedad en vivo (`live_textures_`) en `Overlay` (`native_x_renderer/src/overlay.h` y `overlay.cpp`) y reinicio preventivo del atlas de texturas en `VirtualKinectHudDialog::Draw()`.
+  - Correccion de `resources/applehead.rc` para usar las macros `APPLEHEAD_VERSION_MAJOR/MINOR/PATCH/TWEAK` y reportar `0.2.1` / `0.2.1-alpha.1` en propiedades de Windows y volcados de diagnostico.
+- **Compatibilidad pulida y control nativo completo con mandos (`Xbox`, `PlayStation`, `Nintendo Switch`, `SDL3 Genericos`)**:
+  - Polling unificado multi-slot (`0..3`) en `src/gamepad_host.h` junto a `hid.shared_pads=true`, `hid.drivers=sdl3,xinput` y reaccion a conexion/desconexion en los 4 puertos de jugador.
+  - Cambio dinamico automatico entre iconos de **Xbox**, **PlayStation**, **Nintendo Switch** y **Teclado** segun el ultimo dispositivo activo (con opcion de forzado manual en el Hub, menu avanzado y `recomplauncher.json`).
+  - Navegacion espacial 2D en `src/shape360_menu_mod.cpp` con ajuste de borde (`wrap-around`), desplazamiento rapido con `LB` / `RB` en carruseles y disparo de estados nativos Flash `"Hover"` / `"Idle"` en botones 3D del motor Yeti.
+  - Control dual de brazos (Stick Izquierdo y Stick Derecho simultaneos) y poses de baile en **Kinect Virtual** durante canciones (`A/B/X/Y`, `LB/RB`, `LT/RT`), ademas de comportamiento contextual del boton `Start` (Inicio -> Wave, Menu Principal -> Ajustes, Carrusel -> Confirmar, Cancion -> Pausa).
+  - Vibracion tactil sutil en menus del juego, Hub y **Configurador Kinect (`Y`)**, ademas de navegacion completa con mando en `DrawKinectTuner` y scroll por stick/cruceta en `DrawRecompCredits`.
+- **Correccion del Launcher Hub (`Controles`)**:
+  - Solucionada la desalineacion de indices entre la columna de dispositivos y el panel central, agregando la nueva pestana **`Mando / Control`** con probador en vivo (joysticks, gatillos, botones y boton **Probar vibracion**), selector de iconos y zona muerta configurable (`15 %` - `38 %`).
+
 ## [0.2.0] - Beta Publica 3 (Desarrollo local: `0.2.0-alpha.1`)
 - **Soporte nativo para Kinect v2 (Xbox One / Windows `Kinect20.dll`)**:
   - Puente COM dinamico sin librerias estaticas del SDK (`src/kinect_v2_backend.cpp`) con deteccion en vivo, remapeo anatomico de 25 a 20 articulaciones del formato Xbox 360 (`SpineShoulder -> SHOULDER_CENTER`), video a color `1080p -> 640x480` y mapa combinado de profundidad + mascara corporal `512x424 -> 320x240` para proyectar tu silueta dentro del escenario.

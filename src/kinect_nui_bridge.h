@@ -254,7 +254,12 @@ void TriggerGuidePauseNow();
 
 void SetNintendoSwapAB(bool swap);
 bool GetNintendoSwapAB();
-void UpdateGamepadSnapshot(float lx, float ly, rex::u16 buttons, bool nintendo_family);
+void SetStickDeadzone(float dz);
+float GetStickDeadzone();
+void UpdateGamepadSnapshot(float lx, float ly, float rx, float ry, rex::u8 lt, rex::u8 rt, rex::u16 buttons, bool nintendo_family);
+inline void UpdateGamepadSnapshot(float lx, float ly, rex::u16 buttons, bool nintendo_family) {
+  UpdateGamepadSnapshot(lx, ly, 0.0f, 0.0f, 0, 0, buttons, nintendo_family);
+}
 bool IsGamepadBackDown();
 bool IsGamepadConfirmDown();
 void GetGamepadUiAxes(float& out_lx, float& out_ly, rex::u16& out_buttons);

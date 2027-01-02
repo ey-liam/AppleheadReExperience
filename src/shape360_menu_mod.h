@@ -44,6 +44,7 @@ struct DirectMenuFocusVisual {
   bool is_options_btn = false;
   bool is_back = false;
   bool is_carousel = false;
+  bool has_native_glow = false;
   int zone_count = 0;
 };
 
@@ -54,6 +55,8 @@ struct DirectMenuInputFrame {
   bool move_right = false;
   bool confirm = false;
   bool back = false;
+  bool page_prev = false;
+  bool page_next = false;
   bool mouse_moved = false;
   bool mouse_click = false;
   float mouse_nx = 0.5f;
@@ -63,6 +66,13 @@ struct DirectMenuInputFrame {
   bool overlay_open = false;
   bool freecam_active = false;
   bool on_main_menu = false;
+};
+
+struct DirectMenuInputFeedback {
+  bool focus_moved = false;
+  bool confirmed = false;
+  bool backed = false;
+  bool scrolled = false;
 };
 
 void SetNativeOptionsCallbacks(NativeOptionsCallbacks callbacks);
@@ -100,7 +110,7 @@ void OnFlashGotoAndPlayLabel(rex::u8* base, rex::u32 fh_ptr, rex::u32 cstr_addr)
 void OnCircularTriggerZoneEvalPost(PPCContext& ctx, rex::u8* base, rex::u32 zone_addr);
 void OnCircularTriggerStateStepPre(PPCContext& ctx, rex::u8* base, rex::u32 st_obj_addr);
 void OnAnyCarouselTick(rex::u8* base, rex::u32 carousel_addr);
-void UpdateDirectMenuInput(const DirectMenuInputFrame& in);
+DirectMenuInputFeedback UpdateDirectMenuInput(const DirectMenuInputFrame& in);
 bool IsDirectMenuNavActive();
 bool HasActiveDirectMenuBackZone();
 void RequestNativeBackNavigation();

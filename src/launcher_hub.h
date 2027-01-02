@@ -15,6 +15,7 @@
 #include <rex/ui/ui_system.h>
 
 #include "auto_updater.h"
+#include "gamepad_host.h"
 #include "mod_manager.h"
 
 namespace applehead::hub {
@@ -60,6 +61,12 @@ struct HubCallbacks {
   std::function<void(bool)> set_achievement_toasts;
   std::function<bool()> get_nintendo_swap_ab;
   std::function<void(bool)> set_nintendo_swap_ab;
+  std::function<std::string()> get_controller_glyphs;
+  std::function<void(const std::string&)> set_controller_glyphs;
+  std::function<int()> get_stick_deadzone;
+  std::function<void(int)> set_stick_deadzone;
+  std::function<bool()> get_vibration;
+  std::function<void(bool)> set_vibration;
 
   std::function<int()> get_display_mode;
   std::function<void(int)> set_display_mode;
@@ -210,10 +217,12 @@ class LauncherHubDialog final : public rex::ui::DialogBase {
   std::vector<mods::ModEntry> mods_;
   std::chrono::steady_clock::time_point last_hw_poll_{};
 
+  rex::u32 active_pad_slot_ = 0u;
   rex::u16 prev_pad_buttons_ = 0;
   bool prev_lt_down_ = false;
   bool prev_rt_down_ = false;
   double pad_next_repeat_s_[4] = {0.0, 0.0, 0.0, 0.0};
+  applehead::pad::GamepadRumblePulse rumble_;
 
   std::unique_ptr<rex::apu::IAudioRecording> preview_mic_;
   std::string preview_mic_device_;

@@ -8,6 +8,8 @@
 #include <rex/hid/input_system.h>
 #include <rex/ui/ui_system.h>
 
+#include "gamepad_host.h"
+
 namespace applehead::overlays {
 
 struct OverlayCallbacks {
@@ -49,7 +51,11 @@ class AppleheadModalOverlays {
   bool show_depth_view_ = false;
   float credits_scroll_y_ = 0.0f;
   bool credits_manual_scroll_ = false;
+  int tuner_focus_ = 0;
   rex::u16 prev_pad_buttons_ = 0;
+  double pad_next_repeat_s_[4] = {0.0, 0.0, 0.0, 0.0};
+  rex::u32 active_pad_slot_ = 0u;
+  applehead::pad::GamepadRumblePulse rumble_;
 };
 
 }

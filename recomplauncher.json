@@ -338,6 +338,33 @@
       "defaults": { "applehead/nintendo_swap_ab": "true" }
     },
     {
+      "id": "controller_glyphs",
+      "label": "Controller prompts",
+      "group": "Controls & Audio",
+      "help": "Overrides on-screen controller button prompts, or automatically matches connected USB/Bluetooth gamepads.",
+      "choices": [
+        { "label": "Auto-detect", "set": { "applehead/controller_glyphs": "\"auto\"" } },
+        { "label": "Xbox", "set": { "applehead/controller_glyphs": "\"xbox\"" } },
+        { "label": "PlayStation", "set": { "applehead/controller_glyphs": "\"playstation\"" } },
+        { "label": "Nintendo Switch", "set": { "applehead/controller_glyphs": "\"nintendo\"" } },
+        { "label": "Keyboard & Mouse", "set": { "applehead/controller_glyphs": "\"keyboard\"" } }
+      ],
+      "defaults": { "applehead/controller_glyphs": "\"auto\"" }
+    },
+    {
+      "id": "stick_deadzone_pct",
+      "label": "Analog stick deadzone",
+      "group": "Controls & Audio",
+      "help": "Analog thumbstick deadzone percentage used in menus, Virtual Kinect dance controls and free camera.",
+      "choices": [
+        { "label": "15%", "set": { "applehead/stick_deadzone_pct": "15" } },
+        { "label": "22% (Recommended)", "set": { "applehead/stick_deadzone_pct": "22" } },
+        { "label": "30%", "set": { "applehead/stick_deadzone_pct": "30" } },
+        { "label": "38%", "set": { "applehead/stick_deadzone_pct": "38" } }
+      ],
+      "defaults": { "applehead/stick_deadzone_pct": "22" }
+    },
+    {
       "id": "language",
       "label": "Language",
       "group": "Controls & Audio",
