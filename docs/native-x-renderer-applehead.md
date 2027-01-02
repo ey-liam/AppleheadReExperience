@@ -1,4 +1,4 @@
-# NativeXRenderer — Integración en Applehead Re-Experience
+# NativeXRenderer  --  Integración en Applehead Re-Experience
 
 Documento técnico de seguimiento siguiendo [`native_x_renderer/docs/integrating-a-game.md`](../native_x_renderer/docs/integrating-a-game.md).
 
@@ -12,22 +12,22 @@ Documento técnico de seguimiento siguiendo [`native_x_renderer/docs/integrating
 | Escena | Backend / Configuración | FPS (HUD) | CPU total (%) | Hilos CPU | Uso GPU 3D (%) | Intervalo / GPU ms |
 |---|---|---:|---:|---:|---:|---|
 | Menú Principal | Xenos D3D12 (`1x` 720p + FXAA) | **46 FPS** | 11.2 % | 1.79 | **99.4 %** | Saturación Xenos |
-| Menú Principal | NativeXRenderer Vulkan (`1.5x` 1080p nativo + SMAA) | **52 FPS** (+13 %) | 13.1 % | 2.09 | 96.0 % | `16.67–17.84 ms` |
+| Menú Principal | NativeXRenderer Vulkan (`1.5x` 1080p nativo + SMAA) | **52 FPS** (+13 %) | 13.1 % | 2.09 | 96.0 % | `16.67-17.84 ms` |
 | Menú Principal | NativeXRenderer Vulkan (`1.0x` 720p + SMAA + NIS `0.5`) | **60 FPS** (+30 %) | 13.9 % | 2.22 | 87.7 % | `16.67 ms` clavados |
 | Gameplay (*Bad*) | Xenos D3D12 (`1x` 720p + FXAA) | **35 FPS** | 14.5 % | 2.31 | **98.9 %** | Saturación Xenos |
 | Gameplay (*Bad*) | NativeXRenderer Vulkan (`1.5x` 1080p nativo + SMAA) | **45 FPS** (+28.6 %) | 18.1 % | 2.90 | 96.4 % | `22.03 ms` (`19.24 ms` GPU) |
 | Gameplay (*Bad*) | NativeXRenderer Vulkan (`1.0x` 720p + SMAA + NIS `0.5`) | **60 FPS** (+71 %) | 20.7 % | 3.31 | 94.2 % | `17.03 ms` (`15.88 ms` GPU) |
 
-**Conclusión (`alpha.5`):** El CPU en D3D12 rondaba el 11–15 %, mientras la GPU integrada estaba saturada al **~99 %** por la emulación Xenos. Al activar `NativeXRenderer` (Vulkan directo vía DiligentCore) a igualdad de píxeles internos (`1.0x = 1280x720`) con `SMAA` + `NIS` (`sharpness = 0.5`), el juego alcanza **60 FPS** en Menú y en Gameplay 3D pesado (*Bad*).
+**Conclusión (`alpha.5`):** El CPU en D3D12 rondaba el 11-15 %, mientras la GPU integrada estaba saturada al **~99 %** por la emulación Xenos. Al activar `NativeXRenderer` (Vulkan directo vía DiligentCore) a igualdad de píxeles internos (`1.0x = 1280x720`) con `SMAA` + `NIS` (`sharpness = 0.5`), el juego alcanza **60 FPS** en Menú y en Gameplay 3D pesado (*Bad*).
 
 ### Actualización `alpha.6`: Frame pacing (1 % low), audio, Hor+, efectos Yeti y estabilidad `pipeline_storage`
 
 | Métrica medida (`1.0x`, Ryzen 7 5825U / Vega 8) | Baseline anterior (sin tuning) | `alpha.6` optimizado | Log de verificación |
 |---|---:|---:|---|
-| **1 % low FPS en *Bad* (p99 frame interval)** | `23.2–37.7 FPS` | **`56.7–57.9 FPS`** (`17.20–17.63 ms`) | `verify_a6_audio_perf.log`, `verify_a6_boot1/2.log` |
-| **CPU del renderizador / Espera GPU** | `9.08 ms/frame` | **`1.30–2.35 ms/frame`** · GPU wait **`0.00 ms`** | `verify_a6_audio_perf.log` (frames `2400–4200`) |
+| **1 % low FPS en *Bad* (p99 frame interval)** | `23.2-37.7 FPS` | **`56.7-57.9 FPS`** (`17.20-17.63 ms`) | `verify_a6_audio_perf.log`, `verify_a6_boot1/2.log` |
+| **CPU del renderizador / Espera GPU** | `9.08 ms/frame` | **`1.30-2.35 ms/frame`** · GPU wait **`0.00 ms`** | `verify_a6_audio_perf.log` (frames `2400-4200`) |
 | **Huecos de audio XMA (60 s / ventana 30 s)** | `74` totales / `24` en 30 s | **`6` totales / `3` en 30 s** (`0.0 %` vacíos) | `verify_a6_audio_perf.log` (`2500 us`, cola `12`) |
-| **Texturas volcadas a DDS (`texture_dump`)** | — | **`448` `.dds` generados** en `texture_dump/` | Verificación `alpha.6` |
+| **Texturas volcadas a DDS (`texture_dump`)** |  --  | **`448` `.dds` generados** en `texture_dump/` | Verificación `alpha.6` |
 | **Arranque con caché `55530851.pipelines` (`512 KB`)** | Crash worker `0xc0000005` | **`2/2` arranques limpios (`0` crashes)** | `verify_a6_boot1.log`, `verify_a6_boot2.log` |
 
 ---
@@ -35,7 +35,7 @@ Documento técnico de seguimiento siguiendo [`native_x_renderer/docs/integrating
 ## 1. Cableado del proyecto (CMake, ATL shim y `TitleApp`)
 - Enlazado `native_x_renderer` (`0.12.1`) en `CMakeLists.txt`, agregando `cmake/nxr_atl_compat/atlbase.h` (shim mínimo `CComPtr<T>` sin modificar el submódulo `diligent-core`) y copia automática de runtime (`nvngx_dlss.dll`, `amd_fidelityfx_vk.dll`).
 - Integración en `AppleheadreexperienceApp` (`src/main.cpp`): `OnRegisterModules`, `GetRequirements` (`gpu.driver = "native"` y modo tool headless), `OnConfigure` (`RegisterSettings`, `SetProfile`, puente `applehead.gpu_backend` antes de congelar `kInitOnly`) y `OnInit` (`Describe`, `RunToolMode`).
-- Activado por defecto vía `gpu_backend = "native"` (`native_x_renderer.enabled = true`, `resolution_scale = 1.0`, `antialiasing = "smaa"`, `scaling = "nis"`, `sharpness = 0.5`, `present_mode = "vsync"`, `record_thread = "true"`, `display_queue_drain = "true"`, `present_with_swaps = "true"`, `unscaled_screen_fractions = "true"`, `ao = "off"`, `ao_resolution = "half"` y `texture_replacements = "textures"`), dejando **Direct3D 12 (Xenos)** y **Vulkan (Xenos)** disponibles como respaldo en `Configuración → Gráficos` o mediante `--native_x_renderer.enabled=false`.
+- Activado por defecto vía `gpu_backend = "native"` (`native_x_renderer.enabled = true`, `resolution_scale = 1.0`, `antialiasing = "smaa"`, `scaling = "nis"`, `sharpness = 0.5`, `present_mode = "vsync"`, `record_thread = "true"`, `display_queue_drain = "true"`, `present_with_swaps = "true"`, `unscaled_screen_fractions = "true"`, `ao = "off"`, `ao_resolution = "half"` y `texture_replacements = "textures"`), dejando **Direct3D 12 (Xenos)** y **Vulkan (Xenos)** disponibles como respaldo en `Configuración -> Gráficos` o mediante `--native_x_renderer.enabled=false`.
 - **Guarda SEH en compilación/traducción de shaders (`native_x_renderer/src/shaders.{h,cpp}`):** añadida `TranslateProtected(...)` (`__try/__except (0xC0000005u)`) y recreación automática de `SPIRVShaderTranslator` en `ShaderCache::Worker()`, protegiendo tanto el análisis (`AnalyzeProtected`) como la traducción paralela cuando Yeti envía microcódigo transitorio inválido o se recarga `55530851.pipelines`.
 
 ---
@@ -56,13 +56,13 @@ Implementado en [`src/native_x_renderer_profile.cpp`](../src/native_x_renderer_p
   - Estado y superficies: `write_back_block = 11024`, `fence_counter = 11036`, `flags = 11068`, `vertex_declaration = 12120`, `index_buffer = 12684`, `render_targets = 12688`, `depth_stencil = 12704`, `vertex_buffers = 12708`, `textures = 12792`, `viewport = 12896`, `pixel_shader = 12940`, `vertex_shader = 12944`, `predication_mask = 12960`, `tile_count = 12996`, `tile_rects = 13000`, `inline_draw_end = 13716`.
 - **`ObjectLayout` verificado:** `texture_fetch = 28`, `surface_info = 24`, `surface_color_depth_info = 28`, `surface_size = 36`, `surface_width_minus_one = {18, 14}`, `surface_height_minus_one = {3, 15}`, `buffer_address = 24`, `buffer_size = 28`.
 - **Hooks XDK y casos especiales:**
-  - `BeginZPass` (`0x82580168`) y `EndZPass` (`0x82580460`) — Yeti utiliza Z-prepass (`BeginZPass`/`EndZPass`), no predicated tiling (`BeginTiling`/`EndTiling`).
-  - `REX_HOOK_RAW(sub_8257CAF8)` — remapea los registros de llamadores directos al helper interno `ResolveEx` (`r8->r6`, `r9->r7`, `r10->r8`, `[sp+84]->r9`, `[sp+92]->r10`).
+  - `BeginZPass` (`0x82580168`) y `EndZPass` (`0x82580460`)  --  Yeti utiliza Z-prepass (`BeginZPass`/`EndZPass`), no predicated tiling (`BeginTiling`/`EndTiling`).
+  - `REX_HOOK_RAW(sub_8257CAF8)`  --  remapea los registros de llamadores directos al helper interno `ResolveEx` (`r8->r6`, `r9->r7`, `r10->r8`, `[sp+84]->r9`, `[sp+92]->r10`).
   - **`REX_HOOK_RAW(sub_825723E0)` (`SetVertexShaderConstantF` + Hor+):** detecta matrices de proyección perspectiva 16:9 (`LooksLikePerspective`, `0.48 < ||x||/||y|| < 0.65`) fuera de pases HUD, escala temporalmente el eje X por `1.0 / AspectFactor()` al enviar al GPU y restaura la memoria guest justo al salir (mantiene intactos mapas de sombras cuadrados y UI).
   - **`REX_HOOK_RAW(sub_82F872C8)` y `REX_HOOK_RAW(sub_82F812A8)`:** envuelven los pases 2D/HUD con `SetGameAspectBox(true/false)` para no estirar letras ni pictos en `21:9` / `32:9`.
   - **`REX_HOOK_RAW(sub_82F897C8)`:** control en vivo de **Desenfoque / Bloom (Yeti)** (`original`, `reduced` poniendo a `0` `[r3+192]` pasadas extra, u `off`).
   - **`REX_HOOK_RAW(sub_82F89C30)`:** interruptor en vivo para el pase de **Reflejos planares del escenario (Yeti)**.
-  - **`scene_resolve_caller = 0x82f694d4` / `scene_resolve_outer_caller = 0x82f8d46c`** — punto único tras el pase 3D principal (`1280x720`) y previo al post-proceso/HUD, lo que permite aplicar **SMAA** y **XeGTAO** sin afectar textos ni interfaz.
+  - **`scene_resolve_caller = 0x82f694d4` / `scene_resolve_outer_caller = 0x82f8d46c`**  --  punto único tras el pase 3D principal (`1280x720`) y previo al post-proceso/HUD, lo que permite aplicar **SMAA** y **XeGTAO** sin afectar textos ni interfaz.
 
 ---
 

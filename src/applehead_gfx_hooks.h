@@ -6,7 +6,6 @@ enum class YetiBlurMode : int {
   kOriginal = 0,
   kReduced = 1,
   kOff = 2,
-  kNoPostFx = 3,
 };
 
 enum class YetiParticleMode : int {
@@ -47,5 +46,6 @@ void ResetFreeCamera();
 void StepFreeCamera(float forward_cm, float right_cm, float up_cm, float yaw_delta_deg,
                     float pitch_delta_deg, float roll_delta_deg, float fov_delta);
 FreeCameraSnapshot GetFreeCameraSnapshot();
+bool ProjectWorldPointToScreen(float wx, float wy, float wz, float& out_nx, float& out_ny);
 
 }

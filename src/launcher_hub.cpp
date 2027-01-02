@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <format>
@@ -24,14 +25,19 @@ constexpr ImU32 kBgTop = IM_COL32(8, 12, 20, 255);
 constexpr ImU32 kBgBottom = IM_COL32(13, 21, 35, 255);
 constexpr ImU32 kGlassCard = IM_COL32(18, 27, 42, 224);
 constexpr ImU32 kGlassCardActive = IM_COL32(28, 43, 66, 240);
+constexpr ImU32 kGlassSectionActive = IM_COL32(30, 48, 72, 232);
 constexpr ImU32 kBorderSoft = IM_COL32(205, 231, 255, 40);
 constexpr ImU32 kBorderAccent = IM_COL32(205, 231, 255, 195);
+constexpr ImU32 kBorderFocus = IM_COL32(245, 249, 253, 255);
 constexpr ImU32 kAccentFill = IM_COL32(205, 231, 255, 255);
 constexpr ImU32 kAccentHover = IM_COL32(230, 244, 255, 255);
 constexpr ImU32 kOnAccent = IM_COL32(11, 21, 34, 255);
 constexpr ImU32 kTextPrimary = IM_COL32(245, 249, 253, 255);
 constexpr ImU32 kTextMuted = IM_COL32(174, 196, 220, 235);
 constexpr ImU32 kTextDim = IM_COL32(126, 150, 178, 220);
+constexpr ImU32 kBadgeBg = IM_COL32(58, 92, 134, 245);
+constexpr ImU32 kBadgeText = IM_COL32(242, 248, 255, 255);
+constexpr ImU32 kTagBorder = IM_COL32(205, 231, 255, 65);
 constexpr ImU32 kStatusGreen = IM_COL32(102, 224, 158, 255);
 constexpr ImU32 kStatusIce = IM_COL32(166, 216, 255, 255);
 constexpr ImU32 kStatusWarn = IM_COL32(250, 200, 110, 255);
@@ -39,27 +45,182 @@ constexpr ImU32 kStatusWarn = IM_COL32(250, 200, 110, 255);
 constexpr std::array<double, 5> kMicGains = {-12.0, -6.0, 0.0, 6.0, 12.0};
 constexpr std::array<const char*, 5> kMicGainLabels = {"-12 dB", "-6 dB", "0 dB", "+6 dB", "+12 dB"};
 
+struct OptionMeta {
+  std::string label;
+  bool recommended = false;
+  bool is_default = false;
+};
+
+struct SettingsRowModel {
+  bool is_group = false;
+  std::string id;
+  std::string label;
+  std::string group_note;
+  std::string eyebrow;
+  std::string depends_on_label;
+  std::string help;
+  std::string value_text;
+  bool is_dependent = false;
+  bool is_recommended = false;
+  bool is_modified = false;
+  bool is_action = false;
+  bool disabled = false;
+  int current_opt = 0;
+  int default_opt = 0;
+  std::vector<OptionMeta> options;
+  std::function<void(int delta)> on_step;
+  std::function<void(int opt_idx)> on_set_opt;
+  std::function<void()> on_reset;
+  std::function<void()> on_press;
+};
+
+std::string TruncateLabel(const std::string& src, size_t max_chars) {
+  if (src.size() <= max_chars || max_chars < 4) return src;
+  return src.substr(0, max_chars - 3) + "...";
+}
+
+void DrawBadgePill(ImDrawList* dl, ImVec2 top_right_or_left, bool align_right, const char* text,
+                   ImU32 bg_col, ImU32 txt_col, ImU32 border_col, ImFont* font, float px,
+                   float scale, float* out_width = nullptr) {
+  const ImVec2 tsz =
+      font ? font->CalcTextSizeA(px, FLT_MAX, 0.0f, text) : ImGui::CalcTextSize(text);
+  const float pw = tsz.x + 12.0f * scale;
+  const float ph = tsz.y + 5.0f * scale;
+  const float x0 = align_right ? (top_right_or_left.x - pw) : top_right_or_left.x;
+  const float y0 = top_right_or_left.y - ph * 0.5f;
+  dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + pw, y0 + ph), bg_col, 4.0f * scale);
+  if (border_col != 0) {
+    dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + pw, y0 + ph), border_col, 4.0f * scale, 0, 1.0f);
+  }
+  const ImVec2 tp(x0 + 6.0f * scale, y0 + 2.5f * scale);
+  if (font) {
+    dl->AddText(font, px, tp, txt_col, text);
+  } else {
+    dl->AddText(tp, txt_col, text);
+  }
+  if (out_width) *out_width = pw;
+}
+
+void DrawSectionVectorIcon(ImDrawList* dl, int section_idx, ImVec2 center, float r, ImU32 col,
+                           float scale) {
+  const float lw = std::max(1.2f, 1.5f * scale);
+  switch (section_idx) {
+    case 0: {
+      const float x0 = center.x - r;
+      const float x1 = center.x + r;
+      const std::array<float, 3> ys = {center.y - r * 0.55f, center.y, center.y + r * 0.55f};
+      const std::array<float, 3> kx = {center.x - r * 0.25f, center.x + r * 0.35f,
+                                       center.x - r * 0.10f};
+      for (size_t i = 0; i < 3; ++i) {
+        dl->AddLine(ImVec2(x0, ys[i]), ImVec2(x1, ys[i]), col, lw);
+        dl->AddCircleFilled(ImVec2(kx[i], ys[i]), r * 0.22f, col, 12);
+      }
+      break;
+    }
+    case 1: {
+      dl->AddRect(ImVec2(center.x - r, center.y - r * 0.72f),
+                  ImVec2(center.x + r, center.y + r * 0.48f), col, 2.0f * scale, 0, lw);
+      dl->AddLine(ImVec2(center.x, center.y + r * 0.48f),
+                  ImVec2(center.x, center.y + r * 0.85f), col, lw);
+      dl->AddLine(ImVec2(center.x - r * 0.48f, center.y + r * 0.85f),
+                  ImVec2(center.x + r * 0.48f, center.y + r * 0.85f), col, lw);
+      break;
+    }
+    case 2: {
+      dl->AddRect(ImVec2(center.x - r, center.y - r * 0.75f),
+                  ImVec2(center.x + r, center.y + r * 0.75f), col, 2.0f * scale, 0, lw);
+      dl->AddCircleFilled(ImVec2(center.x - r * 0.40f, center.y - r * 0.25f), r * 0.16f, col, 10);
+      dl->AddLine(ImVec2(center.x - r * 0.78f, center.y + r * 0.55f),
+                  ImVec2(center.x - r * 0.10f, center.y - r * 0.05f), col, lw);
+      dl->AddLine(ImVec2(center.x - r * 0.10f, center.y - r * 0.05f),
+                  ImVec2(center.x + r * 0.22f, center.y + r * 0.30f), col, lw);
+      dl->AddLine(ImVec2(center.x + r * 0.22f, center.y + r * 0.30f),
+                  ImVec2(center.x + r * 0.52f, center.y - r * 0.18f), col, lw);
+      dl->AddLine(ImVec2(center.x + r * 0.52f, center.y - r * 0.18f),
+                  ImVec2(center.x + r * 0.82f, center.y + r * 0.55f), col, lw);
+      break;
+    }
+    case 3: {
+      const float s = r * 0.92f;
+      const float m = r * 0.26f;
+      const std::array<ImVec2, 8> pts = {
+          ImVec2(center.x, center.y - s),
+          ImVec2(center.x + m, center.y - m),
+          ImVec2(center.x + s, center.y),
+          ImVec2(center.x + m, center.y + m),
+          ImVec2(center.x, center.y + s),
+          ImVec2(center.x - m, center.y + m),
+          ImVec2(center.x - s, center.y),
+          ImVec2(center.x - m, center.y - m),
+      };
+      dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), col, ImDrawFlags_Closed, lw);
+      break;
+    }
+    case 4: {
+      const std::array<ImVec2, 6> spk = {
+          ImVec2(center.x - r * 0.85f, center.y - r * 0.30f),
+          ImVec2(center.x - r * 0.42f, center.y - r * 0.30f),
+          ImVec2(center.x + r * 0.05f, center.y - r * 0.72f),
+          ImVec2(center.x + r * 0.05f, center.y + r * 0.72f),
+          ImVec2(center.x - r * 0.42f, center.y + r * 0.30f),
+          ImVec2(center.x - r * 0.85f, center.y + r * 0.30f),
+      };
+      dl->AddPolyline(spk.data(), static_cast<int>(spk.size()), col, ImDrawFlags_Closed, lw);
+      dl->PathArcTo(ImVec2(center.x + r * 0.15f, center.y), r * 0.48f, -0.78f, 0.78f, 10);
+      dl->PathStroke(col, ImDrawFlags_None, lw);
+      dl->PathArcTo(ImVec2(center.x + r * 0.15f, center.y), r * 0.82f, -0.78f, 0.78f, 12);
+      dl->PathStroke(col, ImDrawFlags_None, lw);
+      break;
+    }
+    case 5: {
+      const std::array<ImVec2, 6> fld = {
+          ImVec2(center.x - r * 0.90f, center.y - r * 0.65f),
+          ImVec2(center.x - r * 0.25f, center.y - r * 0.65f),
+          ImVec2(center.x - r * 0.05f, center.y - r * 0.40f),
+          ImVec2(center.x + r * 0.90f, center.y - r * 0.40f),
+          ImVec2(center.x + r * 0.90f, center.y + r * 0.70f),
+          ImVec2(center.x - r * 0.90f, center.y + r * 0.70f),
+      };
+      dl->AddPolyline(fld.data(), static_cast<int>(fld.size()), col, ImDrawFlags_Closed, lw);
+      break;
+    }
+    default: {
+      dl->AddLine(ImVec2(center.x, center.y - r * 0.78f),
+                  ImVec2(center.x, center.y + r * 0.36f), col, lw);
+      dl->AddLine(ImVec2(center.x - r * 0.42f, center.y - r * 0.04f),
+                  ImVec2(center.x, center.y + r * 0.38f), col, lw);
+      dl->AddLine(ImVec2(center.x + r * 0.42f, center.y - r * 0.04f),
+                  ImVec2(center.x, center.y + r * 0.38f), col, lw);
+      dl->AddLine(ImVec2(center.x - r * 0.75f, center.y + r * 0.75f),
+                  ImVec2(center.x + r * 0.75f, center.y + r * 0.75f), col, lw);
+      break;
+    }
+  }
+}
+
 bool DrawPillButton(const char* id, const char* label, const ImVec2& size, bool primary,
-                    ImFont* font, float font_px, float rounding, bool play_icon = false) {
+                    bool focused, ImFont* font, float font_px, float rounding,
+                    bool play_icon = false) {
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const ImVec2 pos = ImGui::GetCursorScreenPos();
   const bool clicked = ImGui::InvisibleButton(id, size);
   const bool hovered = ImGui::IsItemHovered();
   const bool active = ImGui::IsItemActive();
 
-  ImU32 bg = primary ? (active ? kAccentFill : (hovered ? kAccentHover : kAccentFill))
+  ImU32 bg = primary ? (active ? kAccentFill : ((hovered || focused) ? kAccentHover : kAccentFill))
                      : (active ? IM_COL32(42, 62, 92, 245)
-                               : (hovered ? IM_COL32(32, 48, 72, 235) : kGlassCard));
-  ImU32 border = primary ? IM_COL32(255, 255, 255, hovered ? 255 : 180)
-                         : (hovered ? kBorderAccent : kBorderSoft);
+                               : ((hovered || focused) ? IM_COL32(34, 52, 78, 240) : kGlassCard));
+  ImU32 border = focused ? kBorderFocus
+                         : (primary ? IM_COL32(255, 255, 255, hovered ? 255 : 185)
+                                    : (hovered ? kBorderAccent : kBorderSoft));
   ImU32 txt_col = primary ? kOnAccent : kTextPrimary;
 
   const ImVec2 pmax(pos.x + size.x, pos.y + size.y);
   dl->AddRectFilled(pos, pmax, bg, rounding);
-  dl->AddRect(pos, pmax, border, rounding, 0, primary && hovered ? 2.2f : 1.3f);
+  dl->AddRect(pos, pmax, border, rounding, 0, focused ? 2.2f : (primary && hovered ? 2.0f : 1.2f));
 
-  const ImVec2 tsz = font ? font->CalcTextSizeA(font_px, FLT_MAX, 0.0f, label)
-                          : ImGui::CalcTextSize(label);
+  const ImVec2 tsz =
+      font ? font->CalcTextSizeA(font_px, FLT_MAX, 0.0f, label) : ImGui::CalcTextSize(label);
   const float icon_w = play_icon ? (font_px * 0.95f) : 0.0f;
   const float total_w = icon_w + tsz.x;
   const float start_x = pos.x + (size.x - total_w) * 0.5f;
@@ -81,7 +242,7 @@ bool DrawPillButton(const char* id, const char* label, const ImVec2& size, bool 
 
 bool DrawStepperRow(const char* id, const char* label, const char* value, const char* hint,
                     float width, float scale, ImFont* bold, ImFont* regular, int& out_delta,
-                    bool* out_hovered = nullptr) {
+                    bool focused = false, bool* out_hovered = nullptr) {
   out_delta = 0;
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const float h = (hint && *hint) ? (56.0f * scale) : (44.0f * scale);
@@ -95,14 +256,16 @@ bool DrawStepperRow(const char* id, const char* label, const char* value, const 
     *out_hovered = hovered;
   }
 
-  dl->AddRectFilled(pos, pmax, hovered ? kGlassCardActive : kGlassCard, 10.0f * scale);
-  dl->AddRect(pos, pmax, hovered ? kBorderAccent : kBorderSoft, 10.0f * scale, 0,
-              hovered ? 1.5f : 1.0f);
+  dl->AddRectFilled(pos, pmax, (hovered || focused) ? kGlassCardActive : kGlassCard,
+                    10.0f * scale);
+  dl->AddRect(pos, pmax, focused ? kBorderFocus : (hovered ? kBorderAccent : kBorderSoft),
+              10.0f * scale, 0, focused ? 1.8f : (hovered ? 1.4f : 1.0f));
 
   const float label_px = 15.0f * scale;
   const float hint_px = 12.0f * scale;
   const float pad_x = 16.0f * scale;
-  const float text_y = (hint && *hint) ? (pos.y + 9.0f * scale) : (pos.y + (h - label_px) * 0.5f);
+  const float text_y =
+      (hint && *hint) ? (pos.y + 9.0f * scale) : (pos.y + (h - label_px) * 0.5f);
   if (bold) {
     dl->AddText(bold, label_px, ImVec2(pos.x + pad_x, text_y), kTextPrimary, label);
   }
@@ -116,8 +279,8 @@ bool DrawStepperRow(const char* id, const char* label, const char* value, const 
   const float vx = pmax.x - pad_x - vsz.x;
   const float vy = pos.y + (h - vsz.y) * 0.5f;
   if (bold) {
-    dl->AddText(bold, 14.5f * scale, ImVec2(vx, vy), hovered ? kAccentHover : kAccentFill,
-                val_str.c_str());
+    dl->AddText(bold, 14.5f * scale, ImVec2(vx, vy),
+                (hovered || focused) ? kAccentHover : kAccentFill, val_str.c_str());
   }
 
   if (row_clicked) {
@@ -137,25 +300,55 @@ bool DrawStepperRow(const char* id, const char* label, const char* value, const 
 }
 
 bool DrawSwitchRow(const char* id, const char* label, bool value, const char* hint, float width,
-                   float scale, ImFont* bold, ImFont* regular, bool es,
+                   float scale, ImFont* bold, ImFont* regular, bool es, bool focused = false,
                    bool* out_hovered = nullptr) {
   int delta = 0;
   const char* vtext = value ? (es ? "Activado" : "On") : (es ? "Desactivado" : "Off");
-  return DrawStepperRow(id, label, vtext, hint, width, scale, bold, regular, delta, out_hovered);
+  return DrawStepperRow(id, label, vtext, hint, width, scale, bold, regular, delta, focused,
+                        out_hovered);
+}
+
+void DrawKeyCap(ImDrawList* dl, ImVec2 pos, float h, const char* label, ImFont* mono, float px,
+                float scale, float* out_w = nullptr) {
+  const ImVec2 tsz =
+      mono ? mono->CalcTextSizeA(px, FLT_MAX, 0.0f, label) : ImGui::CalcTextSize(label);
+  const float w = std::max(h, tsz.x + 12.0f * scale);
+  dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), IM_COL32(20, 30, 48, 220), 5.0f * scale);
+  dl->AddRect(pos, ImVec2(pos.x + w, pos.y + h), kTagBorder, 5.0f * scale, 0, 1.0f);
+  const ImVec2 tp(pos.x + (w - tsz.x) * 0.5f, pos.y + (h - tsz.y) * 0.5f);
+  if (mono) {
+    dl->AddText(mono, px, tp, kTextPrimary, label);
+  } else {
+    dl->AddText(tp, kTextPrimary, label);
+  }
+  if (out_w) *out_w = w;
 }
 
 }
 
 void LauncherHubDialog::Bind(rex::ui::IUISystem* ui, rex::apu::IAudioSystem* audio,
-                             HubCallbacks callbacks) {
+                             rex::hid::IInputSystem* input, HubCallbacks callbacks) {
   ui_ = ui;
   audio_ = audio;
+  input_ = input;
   cb_ = std::move(callbacks);
   action_ = HubAction::kStillOpen;
   active_tab_ = 0;
+  home_focus_ = 0;
+  onboarding_focus_ = 0;
   selected_device_ = 0;
-  focused_mic_row_ = 0;
+  controls_pane_ = 0;
+  controls_row_ = 0;
+  mods_row_ = 0;
+  settings_section_ = 2;
+  settings_pane_ = 1;
+  settings_row_ = 0;
+  scroll_focus_into_view_ = false;
   cache_cleared_feedback_ = false;
+  prev_pad_buttons_ = 0;
+  prev_lt_down_ = false;
+  prev_rt_down_ = false;
+  for (double& t : pad_next_repeat_s_) t = 0.0;
   RefreshDevices();
   updater_.StartBackgroundCheck();
 }
@@ -172,6 +365,7 @@ void LauncherHubDialog::Clear() {
   ReleasePreviewMic();
   ui_ = nullptr;
   audio_ = nullptr;
+  input_ = nullptr;
   cb_ = {};
 }
 
@@ -181,10 +375,104 @@ void LauncherHubDialog::RefreshDevices() {
   if (audio_) {
     rec_devices_ = audio_->ListRecordingDevices();
   }
-  if (cb_.get_exe_dir) {
-    mods_ = mods::ScanMods(cb_.get_exe_dir());
+  if (cb_.list_audio_output_devices) {
+    playback_devices_ = cb_.list_audio_output_devices();
+  }
+  std::filesystem::path data_dir;
+  if (cb_.get_data_dir) {
+    data_dir = cb_.get_data_dir();
+  } else if (cb_.get_exe_dir) {
+    data_dir = cb_.get_exe_dir();
+  }
+  if (!data_dir.empty()) {
+    mods_ = mods::ScanMods(data_dir);
   }
   last_hw_poll_ = std::chrono::steady_clock::now();
+}
+
+LauncherHubDialog::NavInput LauncherHubDialog::PollNavInput() {
+  NavInput nav{};
+  if (!ui_ || ui_->IsSettingsMenuOpen() || ui_->IsAnyOverlayVisible()) {
+    return nav;
+  }
+
+  rex::hid::PadState pad{};
+  rex::u16 pad_pressed = 0;
+  bool lt_edge = false;
+  bool rt_edge = false;
+  if (input_) {
+    if (auto st = input_->GetStateForUI(0)) {
+      pad = *st;
+      pad_pressed = static_cast<rex::u16>(pad.buttons & ~prev_pad_buttons_);
+      prev_pad_buttons_ = pad.buttons;
+      const bool lt = (pad.left_trigger > 140);
+      const bool rt = (pad.right_trigger > 140);
+      lt_edge = lt && !prev_lt_down_;
+      rt_edge = rt && !prev_rt_down_;
+      prev_lt_down_ = lt;
+      prev_rt_down_ = rt;
+    }
+  }
+
+  const auto fam = applehead::nui::GetControllerGlyphFamily();
+  const bool is_nintendo = (fam == applehead::nui::ControllerGlyphFamily::kNintendo);
+  const bool swap_ab =
+      is_nintendo && cb_.get_nintendo_swap_ab && cb_.get_nintendo_swap_ab();
+  const float lx = static_cast<float>(pad.thumb_lx) / 32767.0f;
+  const float ly = static_cast<float>(pad.thumb_ly) / 32767.0f;
+  applehead::nui::UpdateGamepadSnapshot(lx, ly, pad.buttons, is_nintendo);
+
+  const double now_s = ImGui::GetTime();
+  auto sample_pad_dir = [&](int slot, bool held) -> bool {
+    if (!held) {
+      pad_next_repeat_s_[slot] = 0.0;
+      return false;
+    }
+    if (pad_next_repeat_s_[slot] <= 0.0) {
+      pad_next_repeat_s_[slot] = now_s + 0.36;
+      return true;
+    }
+    if (now_s >= pad_next_repeat_s_[slot]) {
+      pad_next_repeat_s_[slot] = now_s + 0.095;
+      return true;
+    }
+    return false;
+  };
+
+  const bool pad_u = sample_pad_dir(0, (pad.buttons & rex::hid::kPadDPadUp) != 0 || ly > 0.45f);
+  const bool pad_d =
+      sample_pad_dir(1, (pad.buttons & rex::hid::kPadDPadDown) != 0 || ly < -0.45f);
+  const bool pad_l =
+      sample_pad_dir(2, (pad.buttons & rex::hid::kPadDPadLeft) != 0 || lx < -0.45f);
+  const bool pad_r =
+      sample_pad_dir(3, (pad.buttons & rex::hid::kPadDPadRight) != 0 || lx > 0.45f);
+
+  const rex::u16 confirm_mask = swap_ab ? rex::hid::kPadB : rex::hid::kPadA;
+  const rex::u16 back_mask = swap_ab ? rex::hid::kPadA : rex::hid::kPadB;
+
+  nav.up = ImGui::IsKeyPressed(ImGuiKey_UpArrow, true) ||
+           ImGui::IsKeyPressed(ImGuiKey_W, true) || pad_u;
+  nav.down = ImGui::IsKeyPressed(ImGuiKey_DownArrow, true) ||
+             ImGui::IsKeyPressed(ImGuiKey_S, true) || pad_d;
+  nav.left = ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true) ||
+             ImGui::IsKeyPressed(ImGuiKey_A, true) || pad_l;
+  nav.right = ImGui::IsKeyPressed(ImGuiKey_RightArrow, true) ||
+              ImGui::IsKeyPressed(ImGuiKey_D, true) || pad_r;
+  nav.confirm = ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
+                ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
+                ImGui::IsKeyPressed(ImGuiKey_Space, false) ||
+                ((pad_pressed & confirm_mask) != 0);
+  nav.back = ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+             ImGui::IsKeyPressed(ImGuiKey_Backspace, false) ||
+             ((pad_pressed & back_mask) != 0);
+  nav.reset = ImGui::IsKeyPressed(ImGuiKey_F, false) || ((pad_pressed & rex::hid::kPadX) != 0);
+  nav.tab_prev =
+      ImGui::IsKeyPressed(ImGuiKey_Q, false) || ((pad_pressed & rex::hid::kPadLeftShoulder) != 0);
+  nav.tab_next =
+      ImGui::IsKeyPressed(ImGuiKey_E, false) || ((pad_pressed & rex::hid::kPadRightShoulder) != 0);
+  nav.sec_prev = ImGui::IsKeyPressed(ImGuiKey_Z, false) || lt_edge;
+  nav.sec_next = ImGui::IsKeyPressed(ImGuiKey_C, false) || rt_edge;
+  return nav;
 }
 
 void LauncherHubDialog::EnsureMicPreviewState(bool want_open) {
@@ -244,9 +532,8 @@ void LauncherHubDialog::PollMicPreviewLevel() {
   }
   const auto& as = audio_->GetSettings();
   const float gain = static_cast<float>(std::pow(10.0, as.usb_microphone_1_gain.Get() / 20.0));
-  const rex::u32 only =
-      static_cast<rex::u32>(std::clamp<rex::i32>(as.usb_microphone_1_channel.Get(), 0,
-                                                 static_cast<rex::i32>(ch)));
+  const rex::u32 only = static_cast<rex::u32>(
+      std::clamp<rex::i32>(as.usb_microphone_1_channel.Get(), 0, static_cast<rex::i32>(ch)));
   float peak = 0.0f;
   for (rex::u32 i = 0; i < got; ++i) {
     const rex::i16* frame = &buf[static_cast<size_t>(i) * ch];
@@ -266,7 +553,6 @@ void LauncherHubDialog::PollMicPreviewLevel() {
   }
   const float dbfs = 20.0f * std::log10(std::max(peak, 0.00003f));
   mic_level_dbfs_ = dbfs;
-
   const float norm = std::clamp((dbfs + 60.0f) / 60.0f, 0.0f, 1.0f);
   mic_level_smooth_ = std::max(norm, mic_level_smooth_ * 0.82f);
 }
@@ -311,6 +597,9 @@ bool LauncherHubDialog::Draw(ImGuiIO& io) {
     if (audio_) {
       rec_devices_ = audio_->ListRecordingDevices();
     }
+    if (cb_.list_audio_output_devices) {
+      playback_devices_ = cb_.list_audio_output_devices();
+    }
     last_hw_poll_ = now;
   }
 
@@ -322,6 +611,17 @@ bool LauncherHubDialog::Draw(ImGuiIO& io) {
   EnsureMicPreviewState(want_mic_preview);
   PollMicPreviewLevel();
 
+  const NavInput nav = PollNavInput();
+  if (has_game) {
+    if (nav.tab_prev) {
+      active_tab_ = (active_tab_ + 3) % 4;
+      scroll_focus_into_view_ = true;
+    } else if (nav.tab_next) {
+      active_tab_ = (active_tab_ + 1) % 4;
+      scroll_focus_into_view_ = true;
+    }
+  }
+
   const float w = io.DisplaySize.x;
   const float h = io.DisplaySize.y;
   const float scale = std::clamp(h / 720.0f, 0.80f, 1.85f);
@@ -331,34 +631,6 @@ bool LauncherHubDialog::Draw(ImGuiIO& io) {
   ImFont* semi_font = ui_->GetDialogFont(rex::ui::DialogFont::kSemiBold);
   ImFont* reg_font = ui_->GetDialogFont(rex::ui::DialogFont::kRegular);
   ImFont* mono_font = ui_->GetDialogFont(rex::ui::DialogFont::kMono);
-
-  if (!ui_->IsSettingsMenuOpen() && !ui_->IsAnyOverlayVisible()) {
-    if (has_game) {
-      if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) {
-        active_tab_ = (active_tab_ + 5) % 6;
-      } else if (ImGui::IsKeyPressed(ImGuiKey_E, false)) {
-        active_tab_ = (active_tab_ + 1) % 6;
-      } else if (active_tab_ == 1 && ImGui::IsKeyPressed(ImGuiKey_DownArrow, false)) {
-        selected_device_ = (selected_device_ + 1) % 4;
-      } else if (active_tab_ == 1 && ImGui::IsKeyPressed(ImGuiKey_UpArrow, false)) {
-        selected_device_ = (selected_device_ + 3) % 4;
-      } else if (active_tab_ == 0 && ImGui::IsKeyPressed(ImGuiKey_Enter, false)) {
-        ReleasePreviewMic();
-        if (cb_.save_settings) cb_.save_settings();
-        action_ = HubAction::kPlay;
-        return false;
-      }
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-      if (active_tab_ != 0) {
-        active_tab_ = 0;
-      } else {
-        ReleasePreviewMic();
-        action_ = HubAction::kQuit;
-        return false;
-      }
-    }
-  }
 
   ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
   ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
@@ -383,47 +655,43 @@ bool LauncherHubDialog::Draw(ImGuiIO& io) {
 
     dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(w, h), kBgTop, IM_COL32(12, 22, 38, 255),
                                 kBgBottom, IM_COL32(7, 11, 18, 255));
-
-    dl->AddCircleFilled(ImVec2(w * 0.78f, h * 0.28f), h * 0.52f, IM_COL32(150, 205, 255, 18), 48);
-    dl->AddCircleFilled(ImVec2(w * 0.78f, h * 0.28f), h * 0.28f, IM_COL32(205, 232, 255, 20), 40);
-
+    dl->AddCircleFilled(ImVec2(w * 0.78f, h * 0.28f), h * 0.52f, IM_COL32(150, 205, 255, 16), 48);
+    dl->AddCircleFilled(ImVec2(w * 0.78f, h * 0.28f), h * 0.28f, IM_COL32(205, 232, 255, 18), 40);
     dl->AddLine(ImVec2(w * 0.42f, -40.0f), ImVec2(w * 1.05f, h + 40.0f),
-                IM_COL32(205, 231, 255, 16), 90.0f * scale);
+                IM_COL32(205, 231, 255, 14), 90.0f * scale);
     dl->AddLine(ImVec2(w * 1.02f, -40.0f), ImVec2(w * 0.36f, h + 40.0f),
-                IM_COL32(180, 220, 255, 14), 70.0f * scale);
+                IM_COL32(180, 220, 255, 12), 70.0f * scale);
 
     dl->AddLine(ImVec2(40.0f * scale, h - 54.0f * scale),
                 ImVec2(w - 40.0f * scale, h - 54.0f * scale), IM_COL32(205, 231, 255, 32), 1.0f);
 
     if (!has_game) {
-      DrawOnboarding(w, h, scale, es, title_font, bold_font, semi_font, reg_font);
+      DrawOnboarding(w, h, scale, es, title_font, bold_font, semi_font, reg_font, nav);
     } else {
       DrawTopBar(w, scale, es, bold_font, semi_font, mono_font);
 
       switch (active_tab_) {
         case 0:
-          DrawHomeTab(w, h, scale, es, title_font, bold_font, semi_font, reg_font, mono_font);
+          DrawHomeTab(w, h, scale, es, title_font, bold_font, semi_font, reg_font, mono_font, nav);
           break;
         case 1:
-          DrawControlsTab(w, h, scale, es, title_font, bold_font, semi_font, reg_font, mono_font);
+          DrawControlsTab(w, h, scale, es, title_font, bold_font, semi_font, reg_font, mono_font,
+                          nav);
           break;
         case 2:
-          DrawGraphicsTab(w, h, scale, es, title_font, bold_font, semi_font, reg_font);
+          DrawModsTab(w, h, scale, es, title_font, bold_font, semi_font, reg_font, mono_font, nav);
           break;
         case 3:
-          DrawAudioTab(w, h, scale, es, title_font, bold_font, semi_font, reg_font);
-          break;
-        case 4:
-          DrawModsTab(w, h, scale, es, title_font, bold_font, semi_font, reg_font, mono_font);
-          break;
-        case 5:
         default:
-          DrawSettingsTab(w, h, scale, es, title_font, bold_font, semi_font, reg_font);
+          DrawSettingsTab(w, h, scale, es, title_font, bold_font, semi_font, reg_font, mono_font,
+                          nav);
           break;
       }
 
       DrawFooterBar(w, h, scale, es, semi_font, mono_font);
     }
+    ImGui::SetCursorScreenPos(ImVec2(0.0f, 0.0f));
+    ImGui::Dummy(ImVec2(0.0f, 0.0f));
   }
   ImGui::End();
 
@@ -439,44 +707,52 @@ void LauncherHubDialog::DrawTopBar(float w, float scale, bool es, ImFont* bold, 
   const float left_x = 44.0f * scale;
   const float pill_h = 40.0f * scale;
 
-  const std::array<const char*, 6> tabs = {
-      es ? "Inicio" : "Home",     es ? "Controles" : "Controls",
-      es ? "Gráficos" : "Graphics", "Audio",
-      "Mods",                     es ? "Ajustes" : "Settings",
+  const auto fam = applehead::nui::GetControllerGlyphFamily();
+  const char* prev_key = (fam == applehead::nui::ControllerGlyphFamily::kPlayStation)
+                             ? "L1"
+                             : ((fam != applehead::nui::ControllerGlyphFamily::kKeyboard) ? "LB" : "Q");
+  const char* next_key = (fam == applehead::nui::ControllerGlyphFamily::kPlayStation)
+                             ? "R1"
+                             : ((fam != applehead::nui::ControllerGlyphFamily::kKeyboard) ? "RB" : "E");
+
+  const std::array<const char*, 4> tabs = {
+      es ? "Inicio" : "Home",
+      es ? "Controles" : "Controls",
+      "Mods",
+      es ? "Ajustes" : "Settings",
   };
 
-  float cur_x = left_x + 36.0f * scale;
-  std::array<float, 6> tab_w{};
+  float cur_x = left_x + 44.0f * scale;
+  std::array<float, 4> tab_w{};
   for (size_t i = 0; i < tabs.size(); ++i) {
     const ImVec2 tsz = semibold ? semibold->CalcTextSizeA(14.5f * scale, FLT_MAX, 0.0f, tabs[i])
                                 : ImGui::CalcTextSize(tabs[i]);
-    tab_w[i] = tsz.x + 28.0f * scale;
+    tab_w[i] = tsz.x + 30.0f * scale;
     cur_x += tab_w[i] + 4.0f * scale;
   }
-  const float nav_total_w = (cur_x - left_x) + 34.0f * scale;
+  const float nav_total_w = (cur_x - left_x) + 42.0f * scale;
 
   dl->AddRectFilled(ImVec2(left_x, top_y), ImVec2(left_x + nav_total_w, top_y + pill_h),
-                    IM_COL32(14, 21, 34, 220), pill_h * 0.5f);
+                    IM_COL32(14, 21, 34, 224), pill_h * 0.5f);
   dl->AddRect(ImVec2(left_x, top_y), ImVec2(left_x + nav_total_w, top_y + pill_h), kBorderSoft,
               pill_h * 0.5f, 0, 1.2f);
 
-  const float qx = left_x + 12.0f * scale;
-  const float qy = top_y + 9.0f * scale;
-  const float qsz = 22.0f * scale;
-  dl->AddRect(ImVec2(qx, qy), ImVec2(qx + qsz, qy + qsz), kBorderSoft, 5.0f * scale);
-  if (mono) {
-    dl->AddText(mono, 12.0f * scale, ImVec2(qx + 6.5f * scale, qy + 4.0f * scale), kTextDim, "Q");
-  }
+  const float cap_h = 22.0f * scale;
+  float cap_w = 24.0f * scale;
+  DrawKeyCap(dl, ImVec2(left_x + 12.0f * scale, top_y + 9.0f * scale), cap_h, prev_key, mono,
+             11.5f * scale, scale, &cap_w);
 
-  float tx = left_x + 40.0f * scale;
-  for (int i = 0; i < 6; ++i) {
+  float tx = left_x + 18.0f * scale + cap_w;
+  for (int i = 0; i < 4; ++i) {
     const bool selected = (active_tab_ == i);
     ImGui::SetCursorScreenPos(ImVec2(tx, top_y + 4.0f * scale));
     const std::string bid = std::format("##navtab_{}", i);
-    const bool clicked = ImGui::InvisibleButton(bid.c_str(), ImVec2(tab_w[i], pill_h - 8.0f * scale));
+    const bool clicked =
+        ImGui::InvisibleButton(bid.c_str(), ImVec2(tab_w[i], pill_h - 8.0f * scale));
     const bool hovered = ImGui::IsItemHovered();
     if (clicked) {
       active_tab_ = i;
+      scroll_focus_into_view_ = true;
     }
     if (selected) {
       dl->AddRectFilled(ImVec2(tx, top_y + 4.0f * scale),
@@ -497,23 +773,13 @@ void LauncherHubDialog::DrawTopBar(float w, float scale, bool es, ImFont* bold, 
     tx += tab_w[i] + 4.0f * scale;
   }
 
-  const float ex = left_x + nav_total_w - 32.0f * scale;
-  dl->AddRect(ImVec2(ex, qy), ImVec2(ex + qsz, qy + qsz), kBorderSoft, 5.0f * scale);
-  if (mono) {
-    dl->AddText(mono, 12.0f * scale, ImVec2(ex + 6.5f * scale, qy + 4.0f * scale), kTextDim, "E");
-  }
+  const float ex = left_x + nav_total_w - 36.0f * scale;
+  DrawKeyCap(dl, ImVec2(ex, top_y + 9.0f * scale), cap_h, next_key, mono, 11.5f * scale, scale);
 
-  const bool force_virt = cb_.get_force_virtual_kinect && cb_.get_force_virtual_kinect();
-  const bool real_active = !force_virt && kinect_count_ > 0;
-  const std::string sensor_txt =
-      real_active ? (es ? "Kinect v1 conectado" : "Kinect v1 Connected")
-                  : (es ? "Virtual Kinect (Mouse)" : "Virtual Kinect (Mouse)");
   const std::string player_name = cb_.get_player_name ? cb_.get_player_name() : "User";
   const std::string profile_txt = player_name.empty() ? "User" : player_name;
-
-  const ImVec2 prof_sz =
-      bold ? bold->CalcTextSizeA(14.0f * scale, FLT_MAX, 0.0f, profile_txt.c_str())
-           : ImGui::CalcTextSize(profile_txt.c_str());
+  const ImVec2 prof_sz = bold ? bold->CalcTextSizeA(14.0f * scale, FLT_MAX, 0.0f, profile_txt.c_str())
+                              : ImGui::CalcTextSize(profile_txt.c_str());
   const float prof_w = prof_sz.x + 48.0f * scale;
   const float prof_x = w - 44.0f * scale - prof_w;
 
@@ -528,7 +794,8 @@ void LauncherHubDialog::DrawTopBar(float w, float scale, bool es, ImFont* bold, 
   const float av_r = 12.0f * scale;
   const ImVec2 av_c(prof_x + 20.0f * scale, top_y + pill_h * 0.5f);
   dl->AddCircleFilled(av_c, av_r, kAccentFill, 20);
-  const char initial[2] = {static_cast<char>(std::toupper(static_cast<unsigned char>(profile_txt[0]))), 0};
+  const char initial[2] = {
+      static_cast<char>(std::toupper(static_cast<unsigned char>(profile_txt[0]))), 0};
   if (bold) {
     const ImVec2 isz = bold->CalcTextSizeA(13.0f * scale, FLT_MAX, 0.0f, initial);
     dl->AddText(bold, 13.0f * scale, ImVec2(av_c.x - isz.x * 0.5f, av_c.y - isz.y * 0.5f),
@@ -541,41 +808,63 @@ void LauncherHubDialog::DrawTopBar(float w, float scale, bool es, ImFont* bold, 
     TriggerNameEdit(es);
   }
 
-  const ImVec2 sens_sz =
-      semibold ? semibold->CalcTextSizeA(13.5f * scale, FLT_MAX, 0.0f, sensor_txt.c_str())
-               : ImGui::CalcTextSize(sensor_txt.c_str());
-  const float sens_w = sens_sz.x + 40.0f * scale;
-  const float sens_x = prof_x - 10.0f * scale - sens_w;
+  const bool force_virt = cb_.get_force_virtual_kinect && cb_.get_force_virtual_kinect();
+  const bool real_active = !force_virt && kinect_count_ > 0;
+  std::string dev_txt;
+  if (real_active) {
+    dev_txt = es ? "Kinect v1 conectado" : "Kinect v1 Connected";
+  } else if (fam == applehead::nui::ControllerGlyphFamily::kXbox) {
+    dev_txt = es ? "Mando Xbox" : "Xbox Controller";
+  } else if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
+    dev_txt = es ? "Mando PlayStation" : "PlayStation Pad";
+  } else if (fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
+    dev_txt = es ? "Mando Nintendo" : "Nintendo Controller";
+  } else if (fam == applehead::nui::ControllerGlyphFamily::kGeneric) {
+    dev_txt = es ? "Mando generico" : "Generic Gamepad";
+  } else {
+    dev_txt = es ? "Teclado y raton" : "Keyboard & Mouse";
+  }
 
-  ImGui::SetCursorScreenPos(ImVec2(sens_x, top_y));
-  const bool sens_click = ImGui::InvisibleButton("##sensor_chip", ImVec2(sens_w, pill_h));
-  const bool sens_hov = ImGui::IsItemHovered();
-  dl->AddRectFilled(ImVec2(sens_x, top_y), ImVec2(sens_x + sens_w, top_y + pill_h),
-                    sens_hov ? kGlassCardActive : kGlassCard, pill_h * 0.5f);
-  dl->AddRect(ImVec2(sens_x, top_y), ImVec2(sens_x + sens_w, top_y + pill_h),
-              sens_hov ? kBorderAccent : kBorderSoft, pill_h * 0.5f);
-  dl->AddCircleFilled(ImVec2(sens_x + 17.0f * scale, top_y + pill_h * 0.5f), 4.5f * scale,
+  const ImVec2 dev_sz =
+      semibold ? semibold->CalcTextSizeA(13.5f * scale, FLT_MAX, 0.0f, dev_txt.c_str())
+               : ImGui::CalcTextSize(dev_txt.c_str());
+  const float dev_w = dev_sz.x + 40.0f * scale;
+  const float dev_x = prof_x - 10.0f * scale - dev_w;
+
+  ImGui::SetCursorScreenPos(ImVec2(dev_x, top_y));
+  const bool dev_click = ImGui::InvisibleButton("##sensor_chip", ImVec2(dev_w, pill_h));
+  const bool dev_hov = ImGui::IsItemHovered();
+  dl->AddRectFilled(ImVec2(dev_x, top_y), ImVec2(dev_x + dev_w, top_y + pill_h),
+                    dev_hov ? kGlassCardActive : kGlassCard, pill_h * 0.5f);
+  dl->AddRect(ImVec2(dev_x, top_y), ImVec2(dev_x + dev_w, top_y + pill_h),
+              dev_hov ? kBorderAccent : kBorderSoft, pill_h * 0.5f);
+  dl->AddCircleFilled(ImVec2(dev_x + 17.0f * scale, top_y + pill_h * 0.5f), 4.5f * scale,
                       real_active ? kStatusGreen : kStatusIce, 12);
   if (semibold) {
     dl->AddText(semibold, 13.5f * scale,
-                ImVec2(sens_x + 29.0f * scale, top_y + (pill_h - sens_sz.y) * 0.5f), kTextPrimary,
-                sensor_txt.c_str());
+                ImVec2(dev_x + 29.0f * scale, top_y + (pill_h - dev_sz.y) * 0.5f), kTextPrimary,
+                dev_txt.c_str());
   }
-  if (sens_click) {
+  if (dev_click) {
     active_tab_ = 1;
     selected_device_ = real_active ? 0 : 1;
   }
 }
 
 void LauncherHubDialog::DrawOnboarding(float w, float h, float scale, bool es, ImFont* title_font,
-                                       ImFont* bold, ImFont* semibold, ImFont* regular) {
+                                       ImFont* bold, ImFont* semibold, ImFont* regular,
+                                       const NavInput& nav) {
+  if (nav.left || nav.up) onboarding_focus_ = 0;
+  if (nav.right || nav.down) onboarding_focus_ = 1;
+
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const float lx = 72.0f * scale;
   float y = h * 0.17f;
 
   if (semibold) {
     dl->AddText(semibold, 13.0f * scale, ImVec2(lx, y), kAccentFill,
-                es ? "PRIMER ARRANQUE - APPLEHEAD RE-EXPERIENCE" : "FIRST LAUNCH - APPLEHEAD RE-EXPERIENCE");
+                es ? "PRIMER ARRANQUE - APPLEHEAD RE-EXPERIENCE"
+                   : "FIRST LAUNCH - APPLEHEAD RE-EXPERIENCE");
   }
   y += 26.0f * scale;
   if (title_font) {
@@ -609,26 +898,58 @@ void LauncherHubDialog::DrawOnboarding(float w, float h, float scale, bool es, I
   y += ch + 28.0f * scale;
 
   ImGui::SetCursorScreenPos(ImVec2(lx, y));
-  if (DrawPillButton("##pick_game_btn", es ? "Seleccionar carpeta del juego" : "Select Game Folder",
-                     ImVec2(280.0f * scale, 50.0f * scale), true, bold, 16.0f * scale,
-                     25.0f * scale)) {
+  const bool pick_click = DrawPillButton(
+      "##pick_game_btn", es ? "Seleccionar carpeta del juego" : "Select Game Folder",
+      ImVec2(280.0f * scale, 50.0f * scale), true, onboarding_focus_ == 0, bold, 16.0f * scale,
+      25.0f * scale);
+  ImGui::SameLine(0.0f, 14.0f * scale);
+  const bool quit_click =
+      DrawPillButton("##quit_onboard", es ? "Salir" : "Exit", ImVec2(110.0f * scale, 50.0f * scale),
+                     false, onboarding_focus_ == 1, semibold, 15.0f * scale, 25.0f * scale);
+
+  if (pick_click || (nav.confirm && onboarding_focus_ == 0)) {
     if (cb_.pick_game_root && cb_.pick_game_root()) {
       RefreshDevices();
     }
-  }
-  ImGui::SameLine(0.0f, 14.0f * scale);
-  if (DrawPillButton("##quit_onboard", es ? "Salir" : "Exit",
-                     ImVec2(110.0f * scale, 50.0f * scale), false, semibold, 15.0f * scale,
-                     25.0f * scale)) {
+  } else if (quit_click || nav.back || (nav.confirm && onboarding_focus_ == 1)) {
     action_ = HubAction::kQuit;
   }
 }
 
 void LauncherHubDialog::DrawHomeTab(float w, float h, float scale, bool es, ImFont* title_font,
-                                    ImFont* bold, ImFont* semibold, ImFont* regular, ImFont* mono) {
+                                    ImFont* bold, ImFont* semibold, ImFont* regular, ImFont* mono,
+                                    const NavInput& nav) {
+  if (nav.back) {
+    ReleasePreviewMic();
+    action_ = HubAction::kQuit;
+    return;
+  }
+
+  const bool need_relaunch = cb_.has_pending_restart && cb_.has_pending_restart();
+  const int top_btn_count = need_relaunch ? 4 : 3;
+  if (nav.down && home_focus_ < top_btn_count) {
+    home_focus_ = top_btn_count + std::min(home_focus_, 2);
+  } else if (nav.up && home_focus_ >= top_btn_count) {
+    home_focus_ = std::min(home_focus_ - top_btn_count, top_btn_count - 1);
+  } else if (nav.left) {
+    if (home_focus_ < top_btn_count) {
+      home_focus_ = (home_focus_ + top_btn_count - 1) % top_btn_count;
+    } else {
+      const int c = home_focus_ - top_btn_count;
+      home_focus_ = top_btn_count + ((c + 2) % 3);
+    }
+  } else if (nav.right) {
+    if (home_focus_ < top_btn_count) {
+      home_focus_ = (home_focus_ + 1) % top_btn_count;
+    } else {
+      const int c = home_focus_ - top_btn_count;
+      home_focus_ = top_btn_count + ((c + 1) % 3);
+    }
+  }
+
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const float lx = 58.0f * scale;
-  float y = 112.0f * scale;
+  float y = 110.0f * scale;
 
   if (semibold) {
     dl->AddText(semibold, 13.0f * scale, ImVec2(lx, y), kAccentFill,
@@ -643,14 +964,15 @@ void LauncherHubDialog::DrawHomeTab(float w, float h, float scale, bool es, ImFo
   y += 120.0f * scale;
 
   const std::string backend = cb_.get_gpu_backend ? cb_.get_gpu_backend() : "native";
-  const char* backend_tag = (backend == "d3d12") ? "DIRECT3D 12 - XENOS"
-                            : (backend == "vulkan") ? "VULKAN - XENOS"
-                                                    : "NATIVEXRENDERER - VULKAN";
+  const char* backend_tag = (backend == "d3d12")
+                                ? "DIRECT3D 12 - XENOS"
+                                : ((backend == "vulkan") ? "VULKAN - XENOS"
+                                                         : "NATIVEXRENDERER - VULKAN");
   const std::string meta = std::format("{}  -  {}", APPLEHEAD_VERSION_STR, backend_tag);
   if (mono) {
     dl->AddText(mono, 13.0f * scale, ImVec2(lx, y), kTextDim, meta.c_str());
   }
-  y += 30.0f * scale;
+  y += 28.0f * scale;
 
   const auto up_snap = updater_.GetSnapshot();
   if (up_snap.phase == applehead::updater::UpdatePhase::kUpdateAvailable ||
@@ -659,7 +981,9 @@ void LauncherHubDialog::DrawHomeTab(float w, float h, float scale, bool es, ImFo
     const float bh = 38.0f * scale;
     ImGui::SetCursorScreenPos(ImVec2(lx, y));
     if (ImGui::InvisibleButton("##upd_home_banner", ImVec2(bw, bh))) {
-      active_tab_ = 5;
+      active_tab_ = 3;
+      settings_section_ = 6;
+      settings_row_ = 0;
     }
     const bool bhov = ImGui::IsItemHovered();
     dl->AddRectFilled(ImVec2(lx, y), ImVec2(lx + bw, y + bh),
@@ -681,7 +1005,7 @@ void LauncherHubDialog::DrawHomeTab(float w, float h, float scale, bool es, ImFo
     y += bh + 12.0f * scale;
   }
 
-  if (cb_.has_pending_restart && cb_.has_pending_restart()) {
+  if (need_relaunch) {
     const float bw = 540.0f * scale;
     const float bh = 40.0f * scale;
     dl->AddRectFilled(ImVec2(lx, y), ImVec2(lx + bw, y + bh), IM_COL32(45, 38, 20, 225),
@@ -690,52 +1014,78 @@ void LauncherHubDialog::DrawHomeTab(float w, float h, float scale, bool es, ImFo
     if (semibold) {
       dl->AddText(semibold, 13.5f * scale, ImVec2(lx + 14.0f * scale, y + 11.0f * scale),
                   kStatusWarn,
-                  es ? "Cambiaste ajustes de motor/render: pulsa 'Aplicar y relanzar'."
+                  es ? "Cambiaste ajustes de inicio: pulsa 'Aplicar y relanzar'."
                      : "Startup engine setting changed: click 'Apply & Relaunch'.");
     }
     y += bh + 16.0f * scale;
   }
 
   ImGui::SetCursorScreenPos(ImVec2(lx, y));
-  const bool need_relaunch = cb_.has_pending_restart && cb_.has_pending_restart();
+  bool play_now_hit = false;
+  bool relaunch_hit = false;
+  bool controls_hit = false;
+  bool quit_hit = false;
+
   if (need_relaunch) {
-    if (DrawPillButton("##relaunch_btn", es ? "Aplicar y relanzar" : "Apply & Relaunch",
-                       ImVec2(230.0f * scale, 56.0f * scale), true, bold, 17.5f * scale,
-                       28.0f * scale)) {
-      ReleasePreviewMic();
-      if (cb_.save_settings) cb_.save_settings();
-      action_ = HubAction::kRestart;
-      return;
-    }
+    relaunch_hit = DrawPillButton("##relaunch_btn", es ? "Aplicar y relanzar" : "Apply & Relaunch",
+                                  ImVec2(230.0f * scale, 56.0f * scale), true, home_focus_ == 0,
+                                  bold, 17.5f * scale, 28.0f * scale);
     ImGui::SameLine(0.0f, 12.0f * scale);
-    if (DrawPillButton("##play_btn_sec", es ? "Jugar ahora" : "Play Now",
-                       ImVec2(165.0f * scale, 56.0f * scale), false, bold, 16.0f * scale,
-                       28.0f * scale)) {
-      ReleasePreviewMic();
-      if (cb_.save_settings) cb_.save_settings();
-      action_ = HubAction::kPlay;
-      return;
-    }
+    play_now_hit = DrawPillButton("##play_btn_sec", es ? "Jugar ahora" : "Play Now",
+                                  ImVec2(165.0f * scale, 56.0f * scale), false, home_focus_ == 1,
+                                  bold, 16.0f * scale, 28.0f * scale);
+    ImGui::SameLine(0.0f, 12.0f * scale);
+    controls_hit = DrawPillButton("##home_controls_btn", es ? "Kinect y Micrófono" : "Kinect & Mic",
+                                  ImVec2(185.0f * scale, 56.0f * scale), false, home_focus_ == 2,
+                                  semibold, 15.0f * scale, 28.0f * scale);
+    ImGui::SameLine(0.0f, 12.0f * scale);
+    quit_hit = DrawPillButton("##home_quit_btn", es ? "Salir" : "Exit",
+                              ImVec2(110.0f * scale, 56.0f * scale), false, home_focus_ == 3,
+                              semibold, 15.0f * scale, 28.0f * scale);
   } else {
-    if (DrawPillButton("##play_btn", es ? "Jugar" : "Play",
-                       ImVec2(215.0f * scale, 58.0f * scale), true, bold, 19.0f * scale,
-                       29.0f * scale,  true)) {
-      ReleasePreviewMic();
-      if (cb_.save_settings) cb_.save_settings();
-      action_ = HubAction::kPlay;
-      return;
+    play_now_hit = DrawPillButton("##play_btn", es ? "Jugar" : "Play",
+                                  ImVec2(215.0f * scale, 58.0f * scale), true, home_focus_ == 0,
+                                  bold, 19.0f * scale, 29.0f * scale, true);
+    ImGui::SameLine(0.0f, 12.0f * scale);
+    controls_hit = DrawPillButton("##home_controls_btn", es ? "Kinect y Micrófono" : "Kinect & Mic",
+                                  ImVec2(185.0f * scale, 56.0f * scale), false, home_focus_ == 1,
+                                  semibold, 15.0f * scale, 28.0f * scale);
+    ImGui::SameLine(0.0f, 12.0f * scale);
+    quit_hit = DrawPillButton("##home_quit_btn", es ? "Salir" : "Exit",
+                              ImVec2(110.0f * scale, 56.0f * scale), false, home_focus_ == 2,
+                              semibold, 15.0f * scale, 28.0f * scale);
+  }
+
+  if (nav.confirm) {
+    if (need_relaunch) {
+      if (home_focus_ == 0) relaunch_hit = true;
+      else if (home_focus_ == 1) play_now_hit = true;
+      else if (home_focus_ == 2) controls_hit = true;
+      else if (home_focus_ == 3) quit_hit = true;
+    } else {
+      if (home_focus_ == 0) play_now_hit = true;
+      else if (home_focus_ == 1) controls_hit = true;
+      else if (home_focus_ == 2) quit_hit = true;
     }
   }
-  ImGui::SameLine(0.0f, 12.0f * scale);
-  if (DrawPillButton("##home_controls_btn", es ? "Kinect y Micrófono" : "Kinect & Mic",
-                     ImVec2(185.0f * scale, 56.0f * scale), false, semibold, 15.0f * scale,
-                     28.0f * scale)) {
-    active_tab_ = 1;
+
+  if (relaunch_hit) {
+    ReleasePreviewMic();
+    if (cb_.save_settings) cb_.save_settings();
+    action_ = HubAction::kRestart;
+    return;
   }
-  ImGui::SameLine(0.0f, 12.0f * scale);
-  if (DrawPillButton("##home_quit_btn", es ? "Salir" : "Exit",
-                     ImVec2(110.0f * scale, 56.0f * scale), false, semibold, 15.0f * scale,
-                     28.0f * scale)) {
+  if (play_now_hit) {
+    ReleasePreviewMic();
+    if (cb_.save_settings) cb_.save_settings();
+    action_ = HubAction::kPlay;
+    return;
+  }
+  if (controls_hit) {
+    active_tab_ = 1;
+    return;
+  }
+  if (quit_hit) {
     ReleasePreviewMic();
     action_ = HubAction::kQuit;
     return;
@@ -761,27 +1111,29 @@ void LauncherHubDialog::DrawHomeTab(float w, float h, float scale, bool es, ImFo
 
   auto draw_summary_card = [&](int idx, const char* eyebrow, const std::string& main_txt,
                                const std::string& sub_txt, ImU32 dot_col, int target_tab,
-                               int target_dev, bool show_mic_bar) {
+                               int target_dev, int target_sec, bool show_mic_bar) {
     const float cx = lx + static_cast<float>(idx) * (card_w + gap);
+    const bool card_focused = (home_focus_ == top_btn_count + idx);
     ImGui::SetCursorScreenPos(ImVec2(cx, card_y));
     const std::string cid = std::format("##home_card_{}", idx);
-    const bool clicked = ImGui::InvisibleButton(cid.c_str(), ImVec2(card_w, card_h));
+    bool clicked = ImGui::InvisibleButton(cid.c_str(), ImVec2(card_w, card_h));
     const bool hov = ImGui::IsItemHovered();
+    if (nav.confirm && card_focused) clicked = true;
 
     dl->AddRectFilled(ImVec2(cx, card_y), ImVec2(cx + card_w, card_y + card_h),
-                      hov ? kGlassCardActive : kGlassCard, 12.0f * scale);
+                      (hov || card_focused) ? kGlassCardActive : kGlassCard, 12.0f * scale);
     dl->AddRect(ImVec2(cx, card_y), ImVec2(cx + card_w, card_y + card_h),
-                hov ? kBorderAccent : kBorderSoft, 12.0f * scale, 0, hov ? 1.5f : 1.0f);
+                card_focused ? kBorderFocus : (hov ? kBorderAccent : kBorderSoft), 12.0f * scale, 0,
+                card_focused ? 1.8f : (hov ? 1.4f : 1.0f));
 
     dl->AddCircleFilled(ImVec2(cx + 18.0f * scale, card_y + 22.0f * scale), 4.5f * scale, dot_col,
                         12);
     if (mono) {
-      dl->AddText(mono, 11.5f * scale, ImVec2(cx + 30.0f * scale, card_y + 15.0f * scale), kTextDim,
-                  eyebrow);
+      dl->AddText(mono, 11.5f * scale, ImVec2(cx + 30.0f * scale, card_y + 15.0f * scale),
+                  kTextDim, eyebrow);
     }
     if (bold) {
-      std::string trunc = main_txt;
-      if (trunc.size() > 28) trunc = trunc.substr(0, 27) + "...";
+      std::string trunc = TruncateLabel(main_txt, 28);
       dl->AddText(bold, 16.5f * scale, ImVec2(cx + 16.0f * scale, card_y + 38.0f * scale),
                   kTextPrimary, trunc.c_str());
     }
@@ -806,39 +1158,85 @@ void LauncherHubDialog::DrawHomeTab(float w, float h, float scale, bool es, ImFo
     if (clicked) {
       active_tab_ = target_tab;
       if (target_dev >= 0) selected_device_ = target_dev;
+      if (target_sec >= 0) {
+        settings_section_ = target_sec;
+        settings_row_ = 0;
+      }
     }
   };
 
   draw_summary_card(
       0, es ? "SENSOR DE MOVIMIENTO" : "MOTION SENSOR",
       real_active ? "Kinect v1 (Real)" : "Virtual Kinect",
-      real_active ? (es ? "Cámara + silueta 3D listas - Clic para ajustar"
-                        : "Camera + 3D silhouette ready - Click to configure")
+      real_active ? (es ? "Cámara + silueta 3D listas" : "Camera + 3D silhouette ready")
                   : (kinect_count_ > 0
-                         ? (es ? "Forzado a Mouse/Teclado - Clic para cambiar"
-                               : "Forced to Mouse/Keyboard - Click to switch")
-                         : (es ? "Mouse y Teclado - Conecta Kinect v1 cuando quieras"
-                               : "Mouse & Keyboard - Plug Kinect v1 anytime")),
-      real_active ? kStatusGreen : kStatusIce, 1, real_active ? 0 : 1, false);
+                         ? (es ? "Forzado a Virtual - Clic para cambiar"
+                               : "Forced Virtual - Click to switch")
+                         : (es ? "Mouse / Mando / Teclado activos"
+                               : "Mouse / Pad / Keyboard active")),
+      real_active ? kStatusGreen : kStatusIce, 1, real_active ? 0 : 1, -1, false);
 
   draw_summary_card(
       1, es ? "MICRÓFONO (CANTO)" : "MICROPHONE (SINGING)", mic_disp,
       es ? "Elige Kinect, USB GH/RB, laptop o headset" : "Pick Kinect, USB GH/RB, laptop or headset",
-      mic_on ? kStatusGreen : kTextDim, 1, 3, true);
+      mic_on ? kStatusGreen : kTextDim, 1, 3, -1, true);
 
-  const int active_mods = static_cast<int>(std::count_if(
-      mods_.begin(), mods_.end(), [](const mods::ModEntry& m) { return m.enabled; }));
+  const int active_mods = static_cast<int>(
+      std::count_if(mods_.begin(), mods_.end(), [](const mods::ModEntry& m) { return m.enabled; }));
   draw_summary_card(
       2, es ? "PANTALLA - PERFIL - MODS" : "DISPLAY - PROFILE - MODS",
       std::format("{} - {}", res_disp, pname.empty() ? "User" : pname),
-      es ? std::format("60 FPS - {} mod(s) activos - Clic para Gráficos", active_mods)
-         : std::format("60 FPS - {} active mod(s) - Click for Graphics", active_mods),
-      kStatusIce, 2, -1, false);
+      es ? std::format("60 FPS - {} mod(s) activos - Abrir Ajustes", active_mods)
+         : std::format("60 FPS - {} active mod(s) - Open Settings", active_mods),
+      kStatusIce, 3, -1, 2, false);
 }
 
 void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, ImFont* title_font,
                                         ImFont* bold, ImFont* semibold, ImFont* regular,
-                                        ImFont* mono) {
+                                        ImFont* mono, const NavInput& nav) {
+  if (nav.sec_prev) {
+    selected_device_ = (selected_device_ + 3) % 4;
+    controls_row_ = 0;
+  } else if (nav.sec_next) {
+    selected_device_ = (selected_device_ + 1) % 4;
+    controls_row_ = 0;
+  }
+
+  const int max_rows = (selected_device_ == 0) ? 3
+                       : ((selected_device_ == 1) ? 2 : ((selected_device_ == 2) ? 1 : 4));
+
+  if (controls_pane_ == 0) {
+    if (nav.back) {
+      active_tab_ = 0;
+      return;
+    }
+    if (nav.up) {
+      selected_device_ = (selected_device_ + 3) % 4;
+      controls_row_ = 0;
+    } else if (nav.down) {
+      selected_device_ = (selected_device_ + 1) % 4;
+      controls_row_ = 0;
+    } else if (nav.right || nav.confirm) {
+      controls_pane_ = 1;
+      controls_row_ = 0;
+      scroll_focus_into_view_ = true;
+    }
+  } else {
+    if (nav.back) {
+      controls_pane_ = 0;
+    } else if (nav.up) {
+      controls_row_ = (controls_row_ + max_rows - 1) % max_rows;
+      scroll_focus_into_view_ = true;
+    } else if (nav.down) {
+      controls_row_ = (controls_row_ + 1) % max_rows;
+      scroll_focus_into_view_ = true;
+    }
+  }
+
+  const int key_delta = (controls_pane_ == 1 && (nav.right || nav.confirm))
+                            ? 1
+                            : ((controls_pane_ == 1 && nav.left) ? -1 : 0);
+
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const float top_y = 84.0f * scale;
   const float pad = 44.0f * scale;
@@ -857,12 +1255,14 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
               14.0f * scale);
   if (mono) {
     dl->AddText(mono, 11.5f * scale, ImVec2(left_x + 16.0f * scale, top_y + 16.0f * scale),
-                kTextDim, es ? "DISPOSITIVOS" : "DEVICES");
+                kTextDim, es ? "[Z] DISPOSITIVOS [C]" : "[Z] DEVICES [C]");
   }
 
   const bool force_virt = cb_.get_force_virtual_kinect && cb_.get_force_virtual_kinect();
   const std::string cur_mic = audio_ ? audio_->GetSettings().usb_microphone_1.Get() : "";
   const bool mic_active = !cur_mic.empty() && cur_mic != "none";
+  const std::string sensor_mode =
+      cb_.get_sensor_mode ? cb_.get_sensor_mode() : (force_virt ? "virtual" : "kinect_v1");
 
   auto draw_dev_tile = [&](int idx, const char* title, const std::string& sub, bool active_dot) {
     const float ty = top_y + 42.0f * scale + static_cast<float>(idx) * 74.0f * scale;
@@ -873,21 +1273,24 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
     const std::string bid = std::format("##devtile_{}", idx);
     if (ImGui::InvisibleButton(bid.c_str(), ImVec2(tw, th))) {
       selected_device_ = idx;
+      controls_pane_ = 0;
+      controls_row_ = 0;
     }
     const bool sel = (selected_device_ == idx);
+    const bool foc = sel && (controls_pane_ == 0);
     const bool hov = ImGui::IsItemHovered();
     dl->AddRectFilled(ImVec2(tx, ty), ImVec2(tx + tw, ty + th),
                       sel ? kGlassCardActive : (hov ? IM_COL32(22, 34, 52, 220) : kGlassCard),
                       10.0f * scale);
-    dl->AddRect(ImVec2(tx, ty), ImVec2(tx + tw, ty + th), sel ? kBorderAccent : kBorderSoft,
-                10.0f * scale, 0, sel ? 1.8f : 1.0f);
+    dl->AddRect(ImVec2(tx, ty), ImVec2(tx + tw, ty + th),
+                foc ? kBorderFocus : (sel ? kBorderAccent : kBorderSoft), 10.0f * scale, 0,
+                foc ? 2.0f : (sel ? 1.6f : 1.0f));
     if (bold) {
       dl->AddText(bold, 15.0f * scale, ImVec2(tx + 14.0f * scale, ty + 12.0f * scale),
                   kTextPrimary, title);
     }
     if (regular) {
-      std::string trunc = sub;
-      if (trunc.size() > 24) trunc = trunc.substr(0, 23) + "...";
+      std::string trunc = TruncateLabel(sub, 24);
       dl->AddText(regular, 12.5f * scale, ImVec2(tx + 14.0f * scale, ty + 35.0f * scale),
                   sel ? kAccentFill : kTextDim, trunc.c_str());
     }
@@ -897,27 +1300,21 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
     }
   };
 
-  const std::string sensor_mode = cb_.get_sensor_mode ? cb_.get_sensor_mode()
-                                                      : (force_virt ? "virtual" : "kinect_v1");
-
   draw_dev_tile(0, "Kinect v1 (Real)",
                 kinect_count_ > 0 ? (sensor_mode != "kinect_v1"
                                          ? (es ? "Conectado (en pausa)" : "Connected (paused)")
                                          : (es ? "Conectado y activo" : "Connected & active"))
                                   : (es ? "No detectado" : "Not detected"),
                 kinect_count_ > 0 && sensor_mode == "kinect_v1");
-
   draw_dev_tile(1, es ? "Kinect Virtual" : "Virtual Kinect",
                 sensor_mode == "virtual"
-                    ? (es ? "Activo (Mouse/Teclado)" : "Active (Mouse/Keys)")
+                    ? (es ? "Activo (Mouse/Mando/Teclas)" : "Active (Mouse/Pad/Keys)")
                     : (kinect_count_ > 0 ? (es ? "Respaldo automático" : "Auto fallback")
-                                         : (es ? "Activo (Mouse/Teclado)" : "Active (Mouse/Keys)")),
+                                         : (es ? "Activo (Mouse/Mando/Teclas)" : "Active (Mouse/Pad/Keys)")),
                 sensor_mode == "virtual" || (sensor_mode == "kinect_v1" && kinect_count_ == 0));
-
   draw_dev_tile(2, "Webcam (IA)",
                 es ? "En desarrollo (Próximamente)" : "In development (Soon)",
                 sensor_mode == "webcam");
-
   draw_dev_tile(3, es ? "Micrófono" : "Microphone",
                 !mic_active ? (es ? "Desactivado" : "Disabled")
                             : (cur_mic == "default" ? (es ? "Predeterminado" : "Windows Default")
@@ -926,8 +1323,8 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
 
   ImGui::SetCursorScreenPos(ImVec2(left_x + 14.0f * scale, top_y + body_h - 50.0f * scale));
   if (DrawPillButton("##refresh_hw", es ? "Actualizar dispositivos" : "Refresh Devices",
-                     ImVec2(left_w - 28.0f * scale, 36.0f * scale), false, semibold, 13.0f * scale,
-                     9.0f * scale)) {
+                     ImVec2(left_w - 28.0f * scale, 36.0f * scale), false, false, semibold,
+                     13.0f * scale, 9.0f * scale)) {
     RefreshDevices();
   }
 
@@ -937,9 +1334,7 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
 
   auto draw_mid_header = [&](const char* eyebrow, const char* heading, const char* sub) {
     const ImVec2 hp = ImGui::GetCursorScreenPos();
-    if (mono) {
-      mdl->AddText(mono, 11.5f * scale, hp, kAccentFill, eyebrow);
-    }
+    if (mono) mdl->AddText(mono, 11.5f * scale, hp, kAccentFill, eyebrow);
     if (title_font) {
       mdl->AddText(title_font, 30.0f * scale, ImVec2(hp.x, hp.y + 18.0f * scale), kTextPrimary,
                    heading);
@@ -953,25 +1348,34 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
     ImGui::Dummy(ImVec2(mid_w, 86.0f * scale));
   };
 
+  auto check_scroll_row = [&](int r_idx) {
+    if (controls_pane_ == 1 && controls_row_ == r_idx && scroll_focus_into_view_) {
+      ImGui::SetScrollHereY(0.5f);
+      scroll_focus_into_view_ = false;
+    }
+  };
+
   std::string help_title;
   std::string help_body;
   std::vector<std::pair<std::string, bool>> right_options;
 
   if (selected_device_ == 0) {
-    draw_mid_header(
-        es ? "SENSOR FÍSICO - KINECT10.DLL" : "PHYSICAL SENSOR - KINECT10.DLL",
-        "Kinect v1 (Xbox 360)",
-        es ? "Los cambios se aplican al instante al iniciar el juego"
-           : "Changes apply immediately when you click Play");
+    draw_mid_header(es ? "SENSOR FÍSICO - KINECT10.DLL" : "PHYSICAL SENSOR - KINECT10.DLL",
+                    "Kinect v1 (Xbox 360)",
+                    es ? "Los cambios se aplican al instante al iniciar el juego"
+                       : "Changes apply immediately when you click Play");
 
     int delta = 0;
     const char* mode_val = force_virt ? (es ? "Forzar Virtual Kinect" : "Force Virtual Kinect")
                                       : (es ? "Automático (Usar Kinect v1)" : "Auto (Use Kinect v1)");
+    check_scroll_row(0);
+    const bool foc0 = (controls_pane_ == 1 && controls_row_ == 0);
     if (DrawStepperRow("kinect_mode", es ? "Modo de sensor al jugar" : "Preferred Sensor Mode",
                        mode_val,
-                       es ? "Elige si prefieres jugar con tu Kinect físico o con mouse y teclado"
-                          : "Choose physical Kinect v1 or mouse/keyboard before launching",
-                       mid_w, scale, bold, regular, delta)) {
+                       es ? "Elige si prefieres jugar con tu Kinect físico o con mouse y mando"
+                          : "Choose physical Kinect v1 or mouse/controller before launching",
+                       mid_w, scale, bold, regular, delta, foc0) ||
+        (foc0 && key_delta != 0)) {
       if (cb_.set_force_virtual_kinect) {
         cb_.set_force_virtual_kinect(!force_virt);
         if (cb_.save_settings) cb_.save_settings();
@@ -979,11 +1383,14 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
     }
 
     const bool auto_skip = cb_.get_auto_skip_intro && cb_.get_auto_skip_intro();
+    check_scroll_row(1);
+    const bool foc1 = (controls_pane_ == 1 && controls_row_ == 1);
     if (DrawSwitchRow("kinect_skip", es ? "Salto automático de intro" : "Auto-Skip Intro Video",
                       auto_skip,
                       es ? "Avanza automáticamente del video inicial a la pantalla de título"
                          : "Automatically waves past the opening attract video",
-                      mid_w, scale, bold, regular, es)) {
+                      mid_w, scale, bold, regular, es, foc1) ||
+        (foc1 && key_delta != 0)) {
       if (cb_.set_auto_skip_intro) {
         cb_.set_auto_skip_intro(!auto_skip);
         if (cb_.save_settings) cb_.save_settings();
@@ -991,11 +1398,14 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
     }
 
     const bool show_hud = cb_.get_show_virtual_hud && cb_.get_show_virtual_hud();
+    check_scroll_row(2);
+    const bool foc2 = (controls_pane_ == 1 && controls_row_ == 2);
     if (DrawSwitchRow("kinect_hud", es ? "Barra HUD y botón OPCIONES" : "HUD Bar & OPTIONS",
                       show_hud,
-                      es ? "Muestra accesos en pantalla y el botón OPCIONES manejable con tu mano"
-                         : "Shows on-screen bar and hand-selectable OPTIONS  on Main Menu",
-                      mid_w, scale, bold, regular, es)) {
+                      es ? "Muestra accesos en pantalla y el botón OPCIONES manejable con mano o clic"
+                         : "Shows on-screen bar and OPTIONS button on Main Menu",
+                      mid_w, scale, bold, regular, es, foc2) ||
+        (foc2 && key_delta != 0)) {
       if (cb_.set_show_virtual_hud) {
         cb_.set_show_virtual_hud(!show_hud);
         if (cb_.save_settings) cb_.save_settings();
@@ -1024,55 +1434,62 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
     ImGui::Dummy(ImVec2(mid_w, dh + 6.0f * scale));
 
     help_title = es ? "Kinect v1 en PC" : "Kinect v1 on PC";
-    help_body = es ? "Conecta tu Kinect de Xbox 360 con adaptador USB/corriente y el "
-                     "Kinect for Windows Runtime v1.8.\n\n"
-                     "En el Menú Principal podrás apuntar con tu mano izquierda hacia abajo "
-                     "sobre 'OPCIONES' para abrir la configuración sin soltar el baile.\n\n"
-                     "Si conectas el sensor después de empezar a jugar, el puente lo detecta "
-                     "en caliente automáticamente."
-                   : "Plug in your Xbox 360 Kinect with USB power adapter and Kinect Runtime v1.8.\n\n"
-                     "Point your left hand toward 'OPTIONS' on the Main Menu to open settings "
-                     "hands-free.";
+    help_body = es ? "Conecta tu Kinect de Xbox 360 con adaptador USB y Runtime v1.8.\n\n"
+                     "En los menús también puedes usar tu mando, teclado o clic directo con mouse."
+                   : "Plug in your Xbox 360 Kinect with USB power adapter and Runtime v1.8.\n\n"
+                     "In menus you can also use your controller, keyboard, or 1-click mouse.";
     right_options = {
         {es ? "Automático (Usar Kinect v1)" : "Auto (Use Kinect v1)", !force_virt},
         {es ? "Forzar Virtual Kinect" : "Force Virtual Kinect", force_virt},
     };
   } else if (selected_device_ == 1) {
-    draw_mid_header(
-        es ? "CONTROL SIN SENSOR" : "SENSOR-FREE CONTROL",
-        es ? "Virtual Kinect (Mouse y Teclado)" : "Virtual Kinect (Mouse & Keyboard)",
-        es ? "Ideal para jugar o probar menús sin tener el Kinect conectado"
-           : "Play and navigate menus smoothly without a physical sensor");
+    draw_mid_header(es ? "CONTROL SIN SENSOR" : "SENSOR-FREE CONTROL",
+                    es ? "Virtual Kinect, Mando y Teclado" : "Virtual Kinect, Pad & Keyboard",
+                    es ? "Navega los menús nativamente sin simular gestos largos"
+                       : "Navigate menus natively without holding virtual dwell gestures");
 
+    check_scroll_row(0);
+    const bool foc0 = (controls_pane_ == 1 && controls_row_ == 0);
     if (DrawSwitchRow("virt_force", es ? "Usar siempre Virtual Kinect" : "Always Use Virtual Kinect",
                       force_virt,
                       es ? "Ignora el Kinect v1 aunque esté conectado por USB"
                          : "Ignore physical Kinect v1 even when plugged in",
-                      mid_w, scale, bold, regular, es)) {
+                      mid_w, scale, bold, regular, es, foc0) ||
+        (foc0 && key_delta != 0)) {
       if (cb_.set_force_virtual_kinect) {
         cb_.set_force_virtual_kinect(!force_virt);
         if (cb_.save_settings) cb_.save_settings();
       }
     }
 
-    const bool mouse_on = cb_.get_mouse_cursor_control && cb_.get_mouse_cursor_control();
-    if (DrawSwitchRow("virt_mouse", es ? "Control de mano con Mouse" : "Mouse Hand Aiming",
-                      mouse_on,
-                      es ? "Mueve el cursor por cualquier menú de 1, 2 o 3 barras"
-                         : "Aim freely across 1-, 2-, and 3-bar menus with the mouse",
-                      mid_w, scale, bold, regular, es)) {
-      if (cb_.set_mouse_cursor_control) {
-        cb_.set_mouse_cursor_control(!mouse_on);
+    const bool nswap = cb_.get_nintendo_swap_ab ? cb_.get_nintendo_swap_ab() : true;
+    check_scroll_row(1);
+    const bool foc1 = (controls_pane_ == 1 && controls_row_ == 1);
+    if (DrawSwitchRow("virt_nswap",
+                      es ? "Confirmar A / Volver B en Nintendo"
+                         : "Nintendo A Confirm / B Back",
+                      nswap,
+                      es ? "Respeta etiquetas físicas de Switch Pro y Joy-Con"
+                         : "Matches physical Switch Pro and Joy-Con A/B layout",
+                      mid_w, scale, bold, regular, es, foc1) ||
+        (foc1 && key_delta != 0)) {
+      if (cb_.set_nintendo_swap_ab) {
+        cb_.set_nintendo_swap_ab(!nswap);
         if (cb_.save_settings) cb_.save_settings();
       }
     }
 
     const std::array<std::pair<const char*, const char*>, 5> binds = {{
-        {es ? "Apuntar mano en menús" : "Aim hand in menus", es ? "Mouse / Flechas" : "Mouse / Arrows"},
-        {es ? "Empezar / Saltar cinemática" : "Start / Skip intro", es ? "Enter / A (Xbox/Switch) / X (PS)" : "Enter / A (Xbox/Switch) / X (PS)"},
-        {es ? "Configurador de Kinect" : "Kinect Configurator", es ? "Tecla Y / Y (Xbox) / Triángulo (PS)" : "Y Key / Y (Xbox) / Triangle (PS)"},
-        {es ? "Abrir Configuración / Modo Foto" : "PC Settings / Photo Mode", es ? "F2 / OPCIONES / F8" : "F2 / OPTIONS / F8"},
-        {es ? "Poses de baile rápidas" : "Quick dance poses", "1 - 2 - 3 - 4 - Q - E"},
+        {es ? "Mover foco en menús" : "Navigate menus",
+         es ? "Cruceta / Stick / Flechas" : "D-Pad / Stick / Arrows"},
+        {es ? "Confirmar / Saltar intro" : "Confirm / Skip intro",
+         es ? "Clic 1x / Enter / A (Xbox/NS) / X (PS)" : "1-Click / Enter / A / X (PS)"},
+        {es ? "Regresar / Pausar juego" : "Back / Pause song",
+         es ? "Esc / B (Xbox/NS) / Circulo (PS)" : "Esc / B / Circle (PS)"},
+        {es ? "Configurador Kinect / Ajustes" : "Kinect Tuner / Settings",
+         es ? "Y / Triángulo / F2" : "Y / Triangle / F2"},
+        {es ? "Poses de baile rápidas (en canción)" : "Quick dance poses (in song)",
+         "1 - 2 - 3 - 4 - Q - E"},
     }};
     for (const auto& [act, key] : binds) {
       const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1092,12 +1509,13 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
       ImGui::Dummy(ImVec2(mid_w, rh + 5.0f * scale));
     }
 
-    help_title = es ? "Virtual Kinect" : "Virtual Kinect";
-    help_body = es ? "Simula un esqueleto completo de 20 articulaciones a 30 Hz.\n\n"
-                     "Puedes saltar la intro o iniciar el juego con Enter / A / X según tu "
-                     "control conectado, navegar menús con el mouse y abrir el Configurador "
-                     "de Kinect con Y o Triángulo."
-                   : "Simulates a full 20-joint skeleton at 30 Hz with gamepad-aware prompts.";
+    help_title = es ? "Mando, Teclado y Mouse" : "Gamepad, Keyboard & Mouse";
+    help_body = es ? "Compatible nativamente con controles Xbox, PlayStation, Nintendo Switch y "
+                     "mandos USB genéricos.\n\n"
+                     "En cualquier menú del juego puedes moverte con cruceta o flechas, aceptar "
+                     "con A / X / Enter, retroceder con B / Circulo / Esc o hacer un solo clic."
+                   : "Supports Xbox, PlayStation, Nintendo Switch, and generic USB controllers "
+                     "alongside direct 1-click mouse and arrow navigation.";
   } else if (selected_device_ == 2) {
     draw_mid_header(
         es ? "EMULACIÓN POR CÁMARA WEB - EN DESARROLLO" : "WEBCAM POSE EMULATION - IN DEVELOPMENT",
@@ -1106,13 +1524,15 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
            : "Planned feature for upcoming Public Beta updates");
 
     const bool webcam_sel = (sensor_mode == "webcam");
+    const bool foc0 = (controls_pane_ == 1 && controls_row_ == 0);
     if (DrawSwitchRow("webcam_sel_row",
-                      es ? "Dejar seleccionada la opción Webcam (usa Virtual por ahora)"
-                         : "Pre-select Webcam Mode (uses Virtual fallback for now)",
+                      es ? "Preseleccionar modo Webcam (usa Virtual por ahora)"
+                         : "Pre-select Webcam Mode (uses Virtual fallback now)",
                       webcam_sel,
                       es ? "En desarrollo: mientras se completa, el juego usará Kinect Virtual"
                          : "In development: falls back safely to Virtual Kinect in v0.1.0",
-                      mid_w, scale, bold, regular, es)) {
+                      mid_w, scale, bold, regular, es, foc0) ||
+        (foc0 && key_delta != 0)) {
       if (cb_.set_sensor_mode) {
         cb_.set_sensor_mode(webcam_sel ? "virtual" : "webcam");
         if (cb_.save_settings) cb_.save_settings();
@@ -1126,38 +1546,28 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
     if (bold && regular) {
       mdl->AddText(bold, 14.5f * scale, ImVec2(wp.x + 16.0f * scale, wp.y + 14.0f * scale),
                    kStatusWarn,
-                   es ? "Estado: En desarrollo - Aviso importante de rendimiento"
+                   es ? "Estado: En desarrollo - Aviso de uso de recursos"
                       : "Status: In development - Resource usage notice");
       mdl->AddText(
           regular, 13.0f * scale, ImVec2(wp.x + 16.0f * scale, wp.y + 42.0f * scale), kTextMuted,
-          es ? "La estimación de esqueleto de 20 articulaciones y recorte de silueta en vivo\n"
-               "mediante una cámara web estándar consumirá más recursos de CPU y GPU que usar\n"
-               "un sensor Kinect v1 físico o el modo Kinect Virtual."
-             : "Real-time 20-joint pose estimation and silhouette segmentation from a standard\n"
-               "webcam will consume more CPU and GPU resources than physical Kinect v1 or\n"
-               "Virtual Kinect.");
+          es ? "La estimación de 20 articulaciones y silueta en vivo mediante webcam\n"
+               "consumirá más recursos de CPU y GPU que Kinect v1 o Virtual Kinect."
+             : "Real-time 20-joint webcam pose estimation will require more CPU/GPU\n"
+               "headroom than physical Kinect v1 or Virtual Kinect.");
     }
     ImGui::Dummy(ImVec2(mid_w, wh + 6.0f * scale));
 
     help_title = es ? "Emulación con Webcam" : "Webcam Emulation";
-    help_body = es ? "Esta función permitirá jugar frente a una cámara web convencional sin "
-                     "necesidad de hardware Kinect.\n\n"
-                     "Dado que la inferencia neuronal de postura y segmentación corre en tu PC "
-                     "(a diferencia del chip interno del Kinect v1), requerirá mayor potencia "
-                     "de procesador y tarjeta gráfica."
-                   : "This upcoming mode will run pose estimation and player segmentation on "
-                     "your PC from a standard webcam, requiring extra CPU/GPU headroom.";
+    help_body = es ? "Permitirá bailar frente a una webcam estándar sin sensor Kinect."
+                   : "Upcoming webcam full-body pose inference mode.";
   } else {
-
     draw_mid_header(
         es ? "ASIGNACIÓN - CANTO USB XBOX 360" : "ASSIGNMENT - XBOX 360 USB SINGING",
         es ? "Micrófono" : "Microphone",
-        es ? "Se aplica directo al pulsar Jugar - Sin crashes (X_KEVENT corregido)"
-           : "Applies directly when you click Play - Crash-free (X_KEVENT fixed)");
+        es ? "Se aplica directo al pulsar Jugar" : "Applies directly when you click Play");
 
     if (audio_) {
       auto& as = audio_->GetSettings();
-
       std::vector<std::string> mic_values = {"", "default"};
       std::vector<std::string> mic_labels = {
           es ? "Desactivado" : "Disabled",
@@ -1183,38 +1593,42 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
       }
 
       int delta = 0;
-      bool hov = false;
-      std::string disp_mic = mic_labels[static_cast<size_t>(cur_idx)];
-      if (disp_mic.size() > 30) disp_mic = disp_mic.substr(0, 29) + "...";
-      if (DrawStepperRow("mic_dev", es ? "Dispositivo" : "Device", disp_mic.c_str(),
-                         es ? "Kinect integrado, USB Guitar Hero / Rock Band, laptop o headset"
-                            : "Kinect array, USB GH/RB mic, laptop mic, or headset",
-                         mid_w, scale, bold, regular, delta, &hov)) {
+      check_scroll_row(0);
+      const bool foc0 = (controls_pane_ == 1 && controls_row_ == 0);
+      std::string disp_mic = TruncateLabel(mic_labels[static_cast<size_t>(cur_idx)], 30);
+      const bool d_chg = DrawStepperRow("mic_dev", es ? "Dispositivo" : "Device", disp_mic.c_str(),
+                                        es ? "Kinect integrado, USB GH/RB, laptop o headset"
+                                           : "Kinect array, USB GH/RB mic, laptop or headset",
+                                        mid_w, scale, bold, regular, delta, foc0);
+      if (d_chg || (foc0 && key_delta != 0)) {
         const int n = static_cast<int>(mic_values.size());
-        const int next = (cur_idx + delta + n) % n;
-        (void)as.usb_microphone_1.Set(rex::SettingLayer::kRuntime, mic_values[static_cast<size_t>(next)]);
+        const int step = d_chg ? delta : key_delta;
+        const int next = (cur_idx + step + n) % n;
+        (void)as.usb_microphone_1.Set(rex::SettingLayer::kRuntime,
+                                      mic_values[static_cast<size_t>(next)]);
         if (cb_.save_settings) cb_.save_settings();
         cur_idx = next;
       }
-      if (hov) focused_mic_row_ = 0;
 
       const rex::i32 cur_ch = std::clamp<rex::i32>(as.usb_microphone_1_channel.Get(), 0, 4);
       const std::array<const char*, 5> ch_labels = {
-          es ? "Todos los canales" : "All Channels",
-          es ? "Canal 1" : "Channel 1",
-          es ? "Canal 2" : "Channel 2",
-          es ? "Canal 3" : "Channel 3",
+          es ? "Todos los canales" : "All Channels", es ? "Canal 1" : "Channel 1",
+          es ? "Canal 2" : "Channel 2",             es ? "Canal 3" : "Channel 3",
           es ? "Canal 4" : "Channel 4",
       };
-      if (DrawStepperRow("mic_ch", es ? "Canal" : "Channel", ch_labels[static_cast<size_t>(cur_ch)],
-                         es ? "Útil para el array de 4 micrófonos del Kinect o interfaces USB"
-                            : "Helpful for Kinect 4-mic array or multi-input USB interfaces",
-                         mid_w, scale, bold, regular, delta, &hov)) {
-        const rex::i32 next_ch = (cur_ch + delta + 5) % 5;
+      check_scroll_row(1);
+      const bool foc1 = (controls_pane_ == 1 && controls_row_ == 1);
+      const bool c_chg =
+          DrawStepperRow("mic_ch", es ? "Canal" : "Channel", ch_labels[static_cast<size_t>(cur_ch)],
+                         es ? "Útil para el array de 4 micrófonos del Kinect"
+                            : "Helpful for Kinect 4-mic array",
+                         mid_w, scale, bold, regular, delta, foc1);
+      if (c_chg || (foc1 && key_delta != 0)) {
+        const int step = c_chg ? delta : key_delta;
+        const rex::i32 next_ch = (cur_ch + step + 5) % 5;
         (void)as.usb_microphone_1_channel.Set(rex::SettingLayer::kRuntime, next_ch);
         if (cb_.save_settings) cb_.save_settings();
       }
-      if (hov) focused_mic_row_ = 1;
 
       const double cur_gain = as.usb_microphone_1_gain.Get();
       int g_idx = 2;
@@ -1225,27 +1639,32 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
           g_idx = i;
         }
       }
-      if (DrawStepperRow("mic_gain", es ? "Ganancia" : "Gain",
-                         kMicGainLabels[static_cast<size_t>(g_idx)],
-                         es ? "Sube a +6/+12 dB si se oye bajo, o baja si satura"
-                            : "Raise to +6/+12 dB if quiet, lower if clipping",
-                         mid_w, scale, bold, regular, delta, &hov)) {
-        const int next_g = std::clamp(g_idx + delta, 0, 4);
+      check_scroll_row(2);
+      const bool foc2 = (controls_pane_ == 1 && controls_row_ == 2);
+      const bool g_chg = DrawStepperRow("mic_gain", es ? "Ganancia" : "Gain",
+                                        kMicGainLabels[static_cast<size_t>(g_idx)],
+                                        es ? "Sube a +6/+12 dB si se oye bajo"
+                                           : "Raise to +6/+12 dB if quiet",
+                                        mid_w, scale, bold, regular, delta, foc2);
+      if (g_chg || (foc2 && key_delta != 0)) {
+        const int step = g_chg ? delta : key_delta;
+        const int next_g = std::clamp(g_idx + step, 0, 4);
         (void)as.usb_microphone_1_gain.Set(rex::SettingLayer::kRuntime,
                                            kMicGains[static_cast<size_t>(next_g)]);
         if (cb_.save_settings) cb_.save_settings();
       }
-      if (hov) focused_mic_row_ = 2;
 
       const bool cur_raw = as.usb_microphone_raw.Get();
+      check_scroll_row(3);
+      const bool foc3 = (controls_pane_ == 1 && controls_row_ == 3);
       if (DrawSwitchRow("mic_raw", es ? "Audio puro sin filtros" : "Raw Unprocessed Audio", cur_raw,
-                        es ? "Evita cancelación de ruido de Windows que afecta la afinación"
-                           : "Bypasses Windows AGC/noise suppression for cleaner pitch tracking",
-                        mid_w, scale, bold, regular, es, &hov)) {
+                        es ? "Evita cancelación de ruido de Windows"
+                           : "Bypasses Windows noise suppression",
+                        mid_w, scale, bold, regular, es, foc3) ||
+          (foc3 && key_delta != 0)) {
         (void)as.usb_microphone_raw.Set(rex::SettingLayer::kRuntime, !cur_raw);
         if (cb_.save_settings) cb_.save_settings();
       }
-      if (hov) focused_mic_row_ = 3;
 
       const ImVec2 mp = ImGui::GetCursorScreenPos();
       const float mh = 62.0f * scale;
@@ -1257,9 +1676,8 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
       }
       const std::string db_txt =
           !mic_active ? (es ? "Micrófono desactivado" : "Mic disabled")
-                      : (!preview_mic_error_.empty()
-                             ? preview_mic_error_
-                             : std::format("{:.1f} dBFS", mic_level_dbfs_));
+                      : (!preview_mic_error_.empty() ? preview_mic_error_
+                                                     : std::format("{:.1f} dBFS", mic_level_dbfs_));
       if (mono) {
         const ImVec2 dsz = mono->CalcTextSizeA(12.5f * scale, FLT_MAX, 0.0f, db_txt.c_str());
         mdl->AddText(mono, 12.5f * scale,
@@ -1270,7 +1688,6 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
       const float by = mp.y + 39.0f * scale;
       const float bw = mid_w - 32.0f * scale;
       const float bh = 10.0f * scale;
-
       mdl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw * 0.70f, by + bh),
                          IM_COL32(28, 62, 46, 170), 4.0f * scale);
       mdl->AddRectFilled(ImVec2(bx + bw * 0.70f, by), ImVec2(bx + bw * 0.88f, by + bh),
@@ -1279,15 +1696,11 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
                          IM_COL32(76, 28, 28, 170), 4.0f * scale);
       if (mic_active && mic_level_smooth_ > 0.01f) {
         const float fill = bw * std::clamp(mic_level_smooth_, 0.0f, 1.0f);
-        const float g_end = std::min(fill, bw * 0.70f);
-        if (g_end > 0.0f) {
-          mdl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + g_end, by + bh), kStatusGreen,
-                             4.0f * scale);
-        }
+        mdl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + std::min(fill, bw * 0.70f), by + bh),
+                           kStatusGreen, 4.0f * scale);
         if (fill > bw * 0.70f) {
-          const float y_end = std::min(fill, bw * 0.88f);
-          mdl->AddRectFilled(ImVec2(bx + bw * 0.70f, by), ImVec2(bx + y_end, by + bh), kStatusWarn,
-                             0.0f);
+          mdl->AddRectFilled(ImVec2(bx + bw * 0.70f, by),
+                             ImVec2(bx + std::min(fill, bw * 0.88f), by + bh), kStatusWarn, 0.0f);
         }
         if (fill > bw * 0.88f) {
           mdl->AddRectFilled(ImVec2(bx + bw * 0.88f, by), ImVec2(bx + fill, by + bh),
@@ -1297,20 +1710,14 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
       ImGui::Dummy(ImVec2(mid_w, mh + 6.0f * scale));
 
       help_title = es ? "Dispositivo de canto" : "Singing Device";
-      help_body = es ? "El juego escucha el micrófono que elijas aquí como un Micrófono USB "
-                       "original de Xbox 360.\n\n"
-                       "Puedes usar el micrófono integrado del Kinect v1, un micrófono USB de "
-                       "Guitar Hero / Rock Band, el micrófono interno de tu laptop o unos "
-                       "audífonos/headset.\n\n"
-                       "Habla frente al micrófono para comprobar que la barra verde se mueve "
-                       "antes de entrar a cantar."
-                     : "The game listens to your selected Windows recording device as a native "
-                       "Xbox 360 USB Microphone (Kinect array, GH/RB USB mic, laptop, or headset).";
+      help_body = es ? "Habla frente al micrófono para probar la barra antes de cantar."
+                     : "Speak into your mic to test the live meter before playing.";
       for (size_t i = 0; i < mic_labels.size(); ++i) {
         right_options.push_back({mic_labels[i], static_cast<int>(i) == cur_idx});
       }
     }
   }
+  ImGui::Dummy(ImVec2(0.0f, 0.0f));
   ImGui::EndChild();
 
   dl->AddRectFilled(ImVec2(right_x, top_y), ImVec2(right_x + right_w, top_y + body_h),
@@ -1323,8 +1730,7 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
                     false, ImGuiWindowFlags_NoBackground);
   if (mono) {
     ImGui::PushFont(mono);
-    ImGui::TextColored(ImVec4(0.80f, 0.90f, 1.0f, 0.90f), "%s",
-                       es ? "INFORMACIÓN" : "DETAILS");
+    ImGui::TextColored(ImVec4(0.80f, 0.90f, 1.0f, 0.90f), "%s", es ? "INFORMACIÓN" : "DETAILS");
     ImGui::PopFont();
   }
   ImGui::Dummy(ImVec2(0.0f, 2.0f * scale));
@@ -1383,201 +1789,37 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
       rdl->AddCircle(ImVec2(p.x + 8.0f * scale, p.y + rh * 0.5f), 5.5f * scale,
                      is_sel ? kAccentFill : kTextDim, 14, 1.5f);
       if (is_sel) {
-        rdl->AddCircleFilled(ImVec2(p.x + 8.0f * scale, p.y + rh * 0.5f), 2.8f * scale, kAccentFill,
-                             10);
+        rdl->AddCircleFilled(ImVec2(p.x + 8.0f * scale, p.y + rh * 0.5f), 2.8f * scale,
+                             kAccentFill, 10);
       }
       if (semibold) {
-        std::string trunc = opt_name;
-        if (trunc.size() > 26) trunc = trunc.substr(0, 25) + "...";
+        std::string trunc = TruncateLabel(opt_name, 26);
         rdl->AddText(semibold, 13.0f * scale, ImVec2(p.x + 22.0f * scale, p.y + 6.0f * scale),
                      is_sel ? kTextPrimary : kTextMuted, trunc.c_str());
       }
     }
   }
-  ImGui::EndChild();
-}
-
-void LauncherHubDialog::DrawGraphicsTab(float w, float h, float scale, bool es, ImFont* title_font,
-                                        ImFont* bold, ImFont* semibold, ImFont* regular) {
-  const float top_y = 86.0f * scale;
-  const float pad = 54.0f * scale;
-  const float content_w = std::min(780.0f * scale, w - pad * 2.0f);
-  const float content_h = h - top_y - 72.0f * scale;
-
-  ImGui::SetCursorScreenPos(ImVec2(pad, top_y));
-  ImGui::BeginChild("##GraphicsTab", ImVec2(content_w, content_h), false,
-                    ImGuiWindowFlags_NoBackground);
-  ImDrawList* dl = ImGui::GetWindowDrawList();
-  {
-    const ImVec2 hp = ImGui::GetCursorScreenPos();
-    if (title_font) {
-      dl->AddText(title_font, 30.0f * scale, hp, kTextPrimary,
-                  es ? "Pantalla y Gráficos" : "Display & Graphics");
-    }
-    if (regular) {
-      dl->AddText(regular, 14.0f * scale, ImVec2(hp.x, hp.y + 40.0f * scale), kTextMuted,
-                  es ? "NativeXRenderer Vulkan, panorámica Hor+, nitidez y efectos Yeti en vivo."
-                     : "NativeXRenderer Vulkan, true Hor+ widescreen, sharpness, and live Yeti effects.");
-    }
-    ImGui::Dummy(ImVec2(content_w, 72.0f * scale));
-  }
-
-  int delta = 0;
-  const bool fs = cb_.get_fullscreen && cb_.get_fullscreen();
-  if (DrawSwitchRow("g_fs", es ? "Pantalla completa" : "Fullscreen", fs,
-                    es ? "Alterna al instante entre ventana y pantalla completa"
-                       : "Switch immediately between windowed and fullscreen",
-                    content_w, scale, bold, regular, es)) {
-    if (cb_.set_fullscreen) cb_.set_fullscreen(!fs);
-  }
-  if (DrawStepperRow("g_res", es ? "Resolución de ventana" : "Window Resolution",
-                     cb_.get_resolution_label ? cb_.get_resolution_label().c_str() : "1280x720",
-                     es ? "Tamaño de ventana en píxeles (540p hasta 4K)" : "Window size (540p to 4K)",
-                     content_w, scale, bold, regular, delta)) {
-    if (cb_.step_resolution) cb_.step_resolution(delta);
-  }
-  if (DrawStepperRow("g_asp", es ? "Relación de aspecto (Hor+)" : "Aspect Ratio (Hor+)",
-                     cb_.get_aspect_mode ? cb_.get_aspect_mode().c_str() : "auto",
-                     es ? "Panorámica real sin franjas negras ni estiramiento 3D/HUD"
-                        : "True Hor+ widescreen with zero black bars or stretching",
-                     content_w, scale, bold, regular, delta)) {
-    if (cb_.step_aspect_mode) cb_.step_aspect_mode(delta);
-  }
-  if (DrawStepperRow("g_be", es ? "Renderizador gráfico" : "Graphics Renderer",
-                     cb_.get_gpu_backend ? cb_.get_gpu_backend().c_str() : "native",
-                     es ? "native = NativeXRenderer Vulkan (60 FPS) - Requiere relanzar"
-                        : "native = NativeXRenderer Vulkan (60 FPS) - Relaunch to switch",
-                     content_w, scale, bold, regular, delta)) {
-    if (cb_.step_gpu_backend) cb_.step_gpu_backend(delta);
-  }
-  if (DrawStepperRow("g_scale", es ? "Escala de render 3D" : "3D Render Scale",
-                     cb_.get_render_scale_label ? cb_.get_render_scale_label().c_str() : "1.0x",
-                     es ? "Resolución interna 3D de NativeXRenderer - Aplica al relanzar"
-                        : "Internal NativeXRenderer 3D resolution - Applies on relaunch",
-                     content_w, scale, bold, regular, delta)) {
-    if (cb_.step_render_scale) cb_.step_render_scale(delta);
-  }
-  if (DrawStepperRow("g_aa", es ? "Antialiasing y Super-Resolución" : "AA & Super-Resolution",
-                     cb_.get_aa_label ? cb_.get_aa_label().c_str() : "SMAA",
-                     es ? "SMAA, AMD FSR 3.1, NVIDIA DLSS / DLAA o FXAA"
-                        : "SMAA, AMD FSR 3.1, NVIDIA DLSS / DLAA, or FXAA",
-                     content_w, scale, bold, regular, delta)) {
-    if (cb_.step_aa) cb_.step_aa(delta);
-  }
-  const bool fg = cb_.get_frame_gen && cb_.get_frame_gen();
-  if (DrawSwitchRow("g_fg", es ? "Frame Generation (AMD FSR 3.1)" : "Frame Generation (AMD FSR 3.1)",
-                    fg,
-                    es ? "Interpolación de cuadros en Vulkan (activa FSR 3.1 o DLSS si estaba en SMAA)"
-                       : "Vulkan frame interpolation (pairs with FSR 3.1 or DLSS motion vectors)",
-                    content_w, scale, bold, regular, es)) {
-    if (cb_.set_frame_gen) cb_.set_frame_gen(!fg);
-  }
-  if (DrawStepperRow("g_hdr", "HDR",
-                     cb_.get_hdr_label ? cb_.get_hdr_label().c_str() : "SDR",
-                     es ? "SDR estándar o presentación DXGI compatible con Windows 11 Auto HDR / RTX HDR"
-                        : "Standard SDR or DXGI swapchain presentation for Windows 11 Auto HDR / RTX HDR",
-                     content_w, scale, bold, regular, delta)) {
-    if (cb_.step_hdr) cb_.step_hdr(delta);
-  }
-  if (DrawStepperRow("g_ao", es ? "Oclusión ambiental (XeGTAO)" : "Ambient Occlusion (XeGTAO)",
-                     cb_.get_ao_label ? cb_.get_ao_label().c_str() : "off",
-                     es ? "Sombras de contacto calibradas para el motor Yeti"
-                        : "Modern contact shadows calibrated for Yeti engine",
-                     content_w, scale, bold, regular, delta)) {
-    if (cb_.step_ao) cb_.step_ao(delta);
-  }
-  if (DrawStepperRow("g_blur", es ? "Post-procesado y Desenfoque (Yeti)" : "Yeti Post-Processing & Blur",
-                     cb_.get_yeti_blur_label ? cb_.get_yeti_blur_label().c_str() : "original",
-                     es ? "Original, Reducido, Sin Blur o Todo Post-Procesado Apagado (+FPS)"
-                        : "Original, Reduced, No Blur, or All Post-FX Off (+FPS)",
-                     content_w, scale, bold, regular, delta)) {
-    if (cb_.step_yeti_blur) cb_.step_yeti_blur(delta);
-  }
-  if (DrawStepperRow("g_part", es ? "Partículas y efectos de escenario" : "Stage Particles & VFX",
-                     cb_.get_yeti_particles_label ? cb_.get_yeti_particles_label().c_str() : "normal",
-                     es ? "Apagadas, Reducidas (+FPS), Normales o Ultra (en vivo)"
-                        : "Off, Reduced (+FPS), Normal, or Ultra (live)",
-                     content_w, scale, bold, regular, delta)) {
-    if (cb_.step_yeti_particles) cb_.step_yeti_particles(delta);
-  }
-  const bool refl = cb_.get_yeti_reflections && cb_.get_yeti_reflections();
-  if (DrawSwitchRow("g_refl", es ? "Reflejos del escenario (Yeti)" : "Stage Floor Reflections",
-                    refl,
-                    es ? "Reflejos planares del suelo del escenario (en vivo)"
-                       : "Planar stage floor reflection pass (live)",
-                    content_w, scale, bold, regular, es)) {
-    if (cb_.set_yeti_reflections) cb_.set_yeti_reflections(!refl);
-  }
-
-  ImGui::Dummy(ImVec2(0.0f, 8.0f * scale));
-  if (DrawPillButton("##open_full_gfx",
-                     es ? "Abrir todas las opciones avanzadas (8 pestañas)" : "Open Full Advanced Settings",
-                     ImVec2(360.0f * scale, 42.0f * scale), false, semibold, 14.0f * scale,
-                     10.0f * scale)) {
-    if (cb_.open_full_settings) cb_.open_full_settings();
-  }
-  ImGui::EndChild();
-}
-
-void LauncherHubDialog::DrawAudioTab(float w, float h, float scale, bool es, ImFont* title_font,
-                                     ImFont* bold, ImFont* semibold, ImFont* regular) {
-  const float top_y = 86.0f * scale;
-  const float pad = 54.0f * scale;
-  const float content_w = std::min(760.0f * scale, w - pad * 2.0f);
-  const float content_h = h - top_y - 72.0f * scale;
-
-  ImGui::SetCursorScreenPos(ImVec2(pad, top_y));
-  ImGui::BeginChild("##AudioTab", ImVec2(content_w, content_h), false, ImGuiWindowFlags_NoBackground);
-  ImDrawList* dl = ImGui::GetWindowDrawList();
-  {
-    const ImVec2 hp = ImGui::GetCursorScreenPos();
-    if (title_font) {
-      dl->AddText(title_font, 30.0f * scale, hp, kTextPrimary, "Audio");
-    }
-    if (regular) {
-      dl->AddText(regular, 14.0f * scale, ImVec2(hp.x, hp.y + 40.0f * scale), kTextMuted,
-                  es ? "Sincronía anti-cortes para canciones, volumen maestro y acceso rápido al micrófono."
-                     : "Anti-stutter song timing, master volume, and quick link to singing microphone.");
-    }
-    ImGui::Dummy(ImVec2(content_w, 72.0f * scale));
-  }
-
-  int delta = 0;
-  const rex::i32 vol = cb_.get_volume ? cb_.get_volume() : 100;
-  const std::string vol_s = std::format("{} %", vol);
-  if (DrawStepperRow("a_vol", es ? "Volumen maestro" : "Master Volume", vol_s.c_str(),
-                     es ? "Nivel general de salida (0 % a 150 %)" : "Overall audio level (0% to 150%)",
-                     content_w, scale, bold, regular, delta)) {
-    if (cb_.step_volume) cb_.step_volume(delta);
-  }
-  if (DrawStepperRow("a_mode", es ? "Estabilidad y sincronía de audio" : "Audio Timing & Stability",
-                     cb_.get_audio_mode_label ? cb_.get_audio_mode_label().c_str() : "Sin cortes",
-                     es ? "'Sin cortes' elimina chasquidos en canciones con Pro Audio + 12 frames"
-                        : "'Stable' eliminates song stutter with Pro Audio priority + 12 frames",
-                     content_w, scale, bold, regular, delta)) {
-    if (cb_.step_audio_mode) cb_.step_audio_mode(delta);
-  }
-  if (DrawStepperRow("a_ch", es ? "Canales de salida" : "Output Channels",
-                     cb_.get_audio_channels_label ? cb_.get_audio_channels_label().c_str() : "Automático",
-                     es ? "Automático (5.1 si tu equipo soporta), Estéreo o Mono"
-                        : "Auto (5.1 on surround), Stereo, or Mono",
-                     content_w, scale, bold, regular, delta)) {
-    if (cb_.step_audio_channels) cb_.step_audio_channels(delta);
-  }
-
-  ImGui::Dummy(ImVec2(0.0f, 10.0f * scale));
-  if (DrawPillButton("##goto_mic_btn",
-                     es ? "Configurar Micrófono y Medidor en Vivo ->" : "Configure Singing Mic & Live Meter ->",
-                     ImVec2(360.0f * scale, 44.0f * scale), true, bold, 14.5f * scale,
-                     22.0f * scale)) {
-    active_tab_ = 1;
-    selected_device_ = 3;
-  }
+  ImGui::Dummy(ImVec2(0.0f, 0.0f));
   ImGui::EndChild();
 }
 
 void LauncherHubDialog::DrawModsTab(float w, float h, float scale, bool es, ImFont* title_font,
-                                    ImFont* bold, ImFont* semibold, ImFont* regular, ImFont* mono) {
+                                    ImFont* bold, ImFont* semibold, ImFont* regular, ImFont* mono,
+                                    const NavInput& nav) {
+  if (nav.back) {
+    active_tab_ = 0;
+    return;
+  }
+
+  const int total_rows = 5 + static_cast<int>(mods_.size());
+  if (nav.up) {
+    mods_row_ = (mods_row_ + total_rows - 1) % total_rows;
+    scroll_focus_into_view_ = true;
+  } else if (nav.down) {
+    mods_row_ = (mods_row_ + 1) % total_rows;
+    scroll_focus_into_view_ = true;
+  }
+
   const float top_y = 86.0f * scale;
   const float pad = 54.0f * scale;
   const float content_w = std::min(840.0f * scale, w - pad * 2.0f);
@@ -1593,46 +1835,69 @@ void LauncherHubDialog::DrawModsTab(float w, float h, float scale, bool es, ImFo
                   es ? "Mods y Texturas HD" : "Mods & HD Textures");
     }
     if (regular) {
-      dl->AddText(regular, 14.0f * scale, ImVec2(hp.x, hp.y + 40.0f * scale), kTextMuted,
-                  es ? "Carga mods de archivos del motor Yeti (mods/) sin alterar assets/ y packs HD (textures/)."
-                     : "Load Yeti file overlay mods (mods/) without touching assets/, plus HD texture packs.");
+      dl->AddText(
+          regular, 14.0f * scale, ImVec2(hp.x, hp.y + 40.0f * scale), kTextMuted,
+          es ? "Carga mods de archivos del motor Yeti (mods/) sin alterar assets/ y packs HD (textures/)."
+             : "Load Yeti file overlay mods (mods/) without touching assets/, plus HD texture packs.");
     }
     ImGui::Dummy(ImVec2(content_w, 72.0f * scale));
   }
 
+  auto check_scroll = [&](int r) {
+    if (mods_row_ == r && scroll_focus_into_view_) {
+      ImGui::SetScrollHereY(0.5f);
+      scroll_focus_into_view_ = false;
+    }
+  };
+
+  const bool trig_action = nav.confirm || nav.left || nav.right;
+
+  check_scroll(0);
   const bool ctex = cb_.get_custom_textures && cb_.get_custom_textures();
-  if (DrawSwitchRow("m_tex", es ? "Packs de texturas HD externos (textures/)" : "External HD Texture Packs",
+  if (DrawSwitchRow("m_tex",
+                    es ? "Packs de texturas HD externos (textures/)" : "External HD Texture Packs",
                     ctex,
                     es ? "Reemplaza texturas por hash de 16 dígitos (.png/.dds/.jpg)"
                        : "Replaces textures by 16-hex-digit hash (.png/.dds/.jpg)",
-                    content_w, scale, bold, regular, es)) {
+                    content_w, scale, bold, regular, es, mods_row_ == 0) ||
+      (mods_row_ == 0 && trig_action)) {
     if (cb_.set_custom_textures) cb_.set_custom_textures(!ctex);
   }
+
+  check_scroll(1);
   const bool tdump = cb_.get_texture_dump && cb_.get_texture_dump();
-  if (DrawSwitchRow("m_dump", es ? "Volcar texturas del juego a DDS (texture_dump/)" : "Dump Game Textures to DDS",
+  if (DrawSwitchRow("m_dump",
+                    es ? "Volcar texturas del juego a DDS (texture_dump/)" : "Dump Game Textures to DDS",
                     tdump,
                     es ? "Actívalo solo cuando vayas a extraer texturas para crear un pack HD"
                        : "Enable only when extracting textures to author an HD pack",
-                    content_w, scale, bold, regular, es)) {
+                    content_w, scale, bold, regular, es, mods_row_ == 1) ||
+      (mods_row_ == 1 && trig_action)) {
     if (cb_.set_texture_dump) cb_.set_texture_dump(!tdump);
   }
 
   ImGui::Dummy(ImVec2(0.0f, 8.0f * scale));
+  check_scroll(2);
   if (DrawPillButton("##open_mods_dir", es ? "Abrir carpeta mods/" : "Open mods/ Folder",
-                     ImVec2(190.0f * scale, 38.0f * scale), false, semibold, 13.5f * scale,
-                     9.0f * scale)) {
+                     ImVec2(190.0f * scale, 38.0f * scale), false, mods_row_ == 2, semibold,
+                     13.5f * scale, 9.0f * scale) ||
+      (mods_row_ == 2 && nav.confirm)) {
     if (cb_.open_mods_folder) cb_.open_mods_folder();
   }
   ImGui::SameLine(0.0f, 10.0f * scale);
+  check_scroll(3);
   if (DrawPillButton("##open_tex_dir", es ? "Abrir carpeta textures/" : "Open textures/ Folder",
-                     ImVec2(210.0f * scale, 38.0f * scale), false, semibold, 13.5f * scale,
-                     9.0f * scale)) {
+                     ImVec2(210.0f * scale, 38.0f * scale), false, mods_row_ == 3, semibold,
+                     13.5f * scale, 9.0f * scale) ||
+      (mods_row_ == 3 && nav.confirm)) {
     if (cb_.open_textures_folder) cb_.open_textures_folder();
   }
   ImGui::SameLine(0.0f, 10.0f * scale);
+  check_scroll(4);
   if (DrawPillButton("##rescan_mods", es ? "Reescanear mods" : "Rescan Mods",
-                     ImVec2(160.0f * scale, 38.0f * scale), false, semibold, 13.5f * scale,
-                     9.0f * scale)) {
+                     ImVec2(160.0f * scale, 38.0f * scale), false, mods_row_ == 4, semibold,
+                     13.5f * scale, 9.0f * scale) ||
+      (mods_row_ == 4 && nav.confirm)) {
     RefreshDevices();
   }
 
@@ -1649,205 +1914,1125 @@ void LauncherHubDialog::DrawModsTab(float w, float h, float scale, bool es, ImFo
       dl->AddText(regular, 13.0f * scale, ImVec2(p.x + 18.0f * scale, p.y + 44.0f * scale),
                   kTextMuted,
                   es ? "Crea una subcarpeta en mods/ con archivos del juego (Scripts, Data/PostureRecording,\n"
-                       "Bink, Audio o paquetes .LIN) y aparecerá aquí lista para activar antes de jugar.\n"
-                       "Consulta mods/LEEME-MODS.txt para la guía rápida de creación de mods."
+                       "Bink, Audio o paquetes .LIN) y aparecerá aquí lista para activar antes de jugar."
                      : "Place any mod subfolder under mods/ with replacement Scripts, PostureRecording,\n"
                        "Bink videos, Dare audio, or .LIN menu packages and toggle it here before playing.");
     }
+    ImGui::Dummy(ImVec2(content_w, eh + 4.0f * scale));
   } else {
+    const std::filesystem::path mod_dir =
+        cb_.get_data_dir
+            ? cb_.get_data_dir()
+            : (cb_.get_exe_dir ? cb_.get_exe_dir() : std::filesystem::path());
     for (size_t i = 0; i < mods_.size(); ++i) {
+      const int row_i = 5 + static_cast<int>(i);
+      check_scroll(row_i);
       auto& mod = mods_[i];
       const std::string sub =
           mod.description.empty()
-              ? (mod.author.empty() ? mod.folder_name : std::format("{} - {}", mod.author, mod.version))
+              ? (mod.author.empty() ? mod.folder_name
+                                    : std::format("{} - {}", mod.author, mod.version))
               : mod.description;
       const std::string row_id = std::format("mod_row_{}", i);
       if (DrawSwitchRow(row_id.c_str(), mod.display_name.c_str(), mod.enabled, sub.c_str(),
-                        content_w, scale, bold, regular, es)) {
+                        content_w, scale, bold, regular, es, mods_row_ == row_i) ||
+          (mods_row_ == row_i && trig_action)) {
         mod.enabled = !mod.enabled;
-        if (cb_.get_exe_dir) {
-          mods::SaveModsState(cb_.get_exe_dir(), mods_);
+        if (!mod_dir.empty()) {
+          mods::SaveModsState(mod_dir, mods_);
         }
       }
     }
   }
   (void)mono;
+  ImGui::Dummy(ImVec2(0.0f, 0.0f));
   ImGui::EndChild();
 }
 
 void LauncherHubDialog::DrawSettingsTab(float w, float h, float scale, bool es, ImFont* title_font,
-                                        ImFont* bold, ImFont* semibold, ImFont* regular) {
-  const float top_y = 86.0f * scale;
-  const float pad = 54.0f * scale;
-  const float content_w = std::min(760.0f * scale, w - pad * 2.0f);
-  const float content_h = h - top_y - 72.0f * scale;
-
-  ImGui::SetCursorScreenPos(ImVec2(pad, top_y));
-  ImGui::BeginChild("##SettingsTab", ImVec2(content_w, content_h), false,
-                    ImGuiWindowFlags_NoBackground);
-  ImDrawList* dl = ImGui::GetWindowDrawList();
-  {
-    const ImVec2 hp = ImGui::GetCursorScreenPos();
-    if (title_font) {
-      dl->AddText(title_font, 30.0f * scale, hp, kTextPrimary,
-                  es ? "Perfil y Ajustes Generales" : "Profile & General Settings");
-    }
-    if (regular) {
-      dl->AddText(regular, 14.0f * scale, ImVec2(hp.x, hp.y + 40.0f * scale), kTextMuted,
-                  es ? "Nombre del jugador, idioma, comportamiento del launcher y carpetas locales."
-                     : "Player gamertag, language, launcher behavior, and local folders.");
-    }
-    ImGui::Dummy(ImVec2(content_w, 72.0f * scale));
+                                        ImFont* bold, ImFont* semibold, ImFont* regular,
+                                        ImFont* mono, const NavInput& nav) {
+  if (nav.back) {
+    active_tab_ = 0;
+    return;
+  }
+  if (nav.sec_prev) {
+    settings_section_ = (settings_section_ + 6) % 7;
+    settings_row_ = 0;
+    scroll_focus_into_view_ = true;
+  } else if (nav.sec_next) {
+    settings_section_ = (settings_section_ + 1) % 7;
+    settings_row_ = 0;
+    scroll_focus_into_view_ = true;
   }
 
-  const std::string cur_name = cb_.get_player_name ? cb_.get_player_name() : "User";
-  int delta = 0;
-  if (DrawStepperRow("s_name", es ? "Nombre de usuario (Gamertag)" : "Player Name (Gamertag)",
-                     cur_name.empty() ? "User" : cur_name.c_str(),
-                     es ? "Clic para editar - Aparece en el Menú Principal sin tocar tus partidas"
-                        : "Click to edit - Shown on Main Menu without affecting your saves",
-                     content_w, scale, bold, regular, delta)) {
-    TriggerNameEdit(es);
-  }
-
-  static constexpr std::array<rex::i32, 8> kLangIds = {0, 5, 1, 4, 3, 6, 16, 11};
-  static constexpr std::array<const char*, 8> kLangLabels = {
-      "Auto (Sistema)", "Español", "English", "Français",
-      "Deutsch",        "Italiano", "Nederlands", "Polski",
+  const std::array<const char*, 7> sec_names = {
+      "General",
+      es ? "Pantalla" : "Display",
+      es ? "Gráficos" : "Graphics",
+      es ? "Efectos" : "Effects",
+      "Audio",
+      es ? "Partidas" : "Saves",
+      es ? "Actualizaciones" : "Updates",
   };
-  const rex::i32 cur_lang = cb_.get_game_language ? cb_.get_game_language() : 0;
-  int lidx = 0;
-  for (int i = 0; i < 8; ++i) {
-    if (kLangIds[static_cast<size_t>(i)] == cur_lang) lidx = i;
-  }
-  if (DrawStepperRow("s_lang", es ? "Idioma del juego" : "Game Language",
-                     kLangLabels[static_cast<size_t>(lidx)],
-                     es ? "Idioma de textos y menús internos de Xbox 360"
-                        : "Xbox 360 in-game text and menu language",
-                     content_w, scale, bold, regular, delta)) {
-    const int next = (lidx + delta + 8) % 8;
-    if (cb_.set_game_language) {
-      cb_.set_game_language(kLangIds[static_cast<size_t>(next)]);
-      if (cb_.save_settings) cb_.save_settings();
-    }
-  }
+  const std::array<const char*, 7> sec_subtitles = {
+      es ? "Perfil de jugador, idioma, comportamiento del launcher e interfaz."
+         : "Player gamertag, language, launcher behavior, and UI options.",
+      es ? "Ventana, resolución, formato panorámico Hor+, sincronía y HDR."
+         : "Window mode, resolution, true Hor+ aspect ratio, sync, and HDR.",
+      es ? "Qué dibuja el juego, a qué tamaño y cómo se amplía a tu pantalla."
+         : "What the game draws, internal resolution, upscaling, and sharp filtering.",
+      es ? "Desenfoque, partículas y reflejos del motor Yeti más oclusión XeGTAO."
+         : "Live Yeti engine blur, particles, reflections, and modern XeGTAO occlusion.",
+      es ? "Dispositivo de salida, volumen, sincronía musical y canales."
+         : "Output device, master volume, anti-stutter song pacing, and channels.",
+      es ? "Acceso directo a tus partidas guardadas, mods, texturas HD y caché."
+         : "Quick access to save files, Yeti mods, HD textures, and shader cache.",
+      es ? "Comprueba e instala nuevas versiones de Applehead Re-Experience."
+         : "Check and install new versions of Applehead Re-Experience.",
+  };
 
-  const bool skip_hub = cb_.get_skip_launcher && cb_.get_skip_launcher();
-  if (DrawSwitchRow("s_skip_hub", es ? "Entrar directo al juego (saltar este Hub)" : "Skip Hub on Launch",
-                    skip_hub,
-                    es ? "Puedes volver a activarlo desde Configuración (F2) -> General"
-                       : "Can be re-enabled anytime from in-game Settings (F2) -> General",
-                    content_w, scale, bold, regular, es)) {
-    if (cb_.set_skip_launcher) {
-      cb_.set_skip_launcher(!skip_hub);
-      if (cb_.save_settings) cb_.save_settings();
-    }
-  }
+  std::vector<SettingsRowModel> rows;
+  auto add_group = [&](const std::string& label, const std::string& note = {}) {
+    SettingsRowModel g{};
+    g.is_group = true;
+    g.label = label;
+    g.group_note = note;
+    rows.push_back(std::move(g));
+  };
+  auto make_bool_opts = [&](bool rec_on, bool def_on) -> std::vector<OptionMeta> {
+    return {
+        {es ? "Desactivado" : "Off", !rec_on, !def_on},
+        {es ? "Activado" : "On", rec_on, def_on},
+    };
+  };
+  auto add_switch = [&](std::string id, std::string label, std::string eyebrow, std::string help,
+                        bool val, bool def_val, bool rec_badge, bool dep, std::string dep_lbl,
+                        std::function<void(bool)> setter) {
+    SettingsRowModel m{};
+    m.id = std::move(id);
+    m.label = std::move(label);
+    m.eyebrow = std::move(eyebrow);
+    m.help = std::move(help);
+    m.is_dependent = dep;
+    m.depends_on_label = std::move(dep_lbl);
+    m.is_recommended = rec_badge;
+    m.current_opt = val ? 1 : 0;
+    m.default_opt = def_val ? 1 : 0;
+    m.is_modified = (m.current_opt != m.default_opt);
+    m.value_text = val ? (es ? "Activado" : "On") : (es ? "Desactivado" : "Off");
+    m.options = make_bool_opts(rec_badge, def_val);
+    m.on_step = [val, setter](int) {
+      if (setter) setter(!val);
+    };
+    m.on_set_opt = [setter](int opt) {
+      if (setter) setter(opt != 0);
+    };
+    m.on_reset = [def_val, setter]() {
+      if (setter) setter(def_val);
+    };
+    rows.push_back(std::move(m));
+  };
+  auto add_choice = [&](std::string id, std::string label, std::string eyebrow, std::string help,
+                        int cur_idx, int def_idx, bool rec_badge, bool dep, std::string dep_lbl,
+                        bool disabled, std::vector<OptionMeta> opts,
+                        std::function<void(int)> setter) {
+    const int n = static_cast<int>(opts.size());
+    const int clamped = (n > 0) ? std::clamp(cur_idx, 0, n - 1) : 0;
+    SettingsRowModel m{};
+    m.id = std::move(id);
+    m.label = std::move(label);
+    m.eyebrow = std::move(eyebrow);
+    m.help = std::move(help);
+    m.is_dependent = dep;
+    m.depends_on_label = std::move(dep_lbl);
+    m.disabled = disabled;
+    m.is_recommended = rec_badge;
+    m.current_opt = clamped;
+    m.default_opt = std::clamp(def_idx, 0, std::max(0, n - 1));
+    m.is_modified = (m.current_opt != m.default_opt);
+    m.value_text = (n > 0) ? opts[static_cast<size_t>(clamped)].label : "";
+    m.options = std::move(opts);
+    m.on_step = [clamped, n, setter](int delta) {
+      if (n <= 0 || !setter) return;
+      setter((clamped + delta + n) % n);
+    };
+    m.on_set_opt = [n, setter](int opt) {
+      if (n <= 0 || !setter) return;
+      setter(std::clamp(opt, 0, n - 1));
+    };
+    m.on_reset = [def_idx, n, setter]() {
+      if (n <= 0 || !setter) return;
+      setter(std::clamp(def_idx, 0, n - 1));
+    };
+    rows.push_back(std::move(m));
+  };
+  auto add_action = [&](std::string id, std::string label, std::string eyebrow, std::string help,
+                        std::string val_lbl, std::function<void()> on_press) {
+    SettingsRowModel m{};
+    m.id = std::move(id);
+    m.label = std::move(label);
+    m.eyebrow = std::move(eyebrow);
+    m.help = std::move(help);
+    m.value_text = std::move(val_lbl);
+    m.is_action = true;
+    m.on_press = std::move(on_press);
+    rows.push_back(std::move(m));
+  };
 
-  ImGui::Dummy(ImVec2(0.0f, 10.0f * scale));
-  if (DrawPillButton("##s_saves", es ? "Carpeta de partidas" : "Saves Folder",
-                     ImVec2(180.0f * scale, 40.0f * scale), false, semibold, 13.5f * scale,
-                     9.0f * scale)) {
-    if (cb_.open_saves_folder) cb_.open_saves_folder();
-  }
-  ImGui::SameLine(0.0f, 10.0f * scale);
-  if (DrawPillButton("##s_logs", es ? "Carpeta de logs" : "Logs Folder",
-                     ImVec2(160.0f * scale, 40.0f * scale), false, semibold, 13.5f * scale,
-                     9.0f * scale)) {
-    if (cb_.open_logs_folder) cb_.open_logs_folder();
-  }
-  ImGui::SameLine(0.0f, 10.0f * scale);
-  if (DrawPillButton("##s_assets", es ? "Cambiar carpeta del juego" : "Change Game Folder",
-                     ImVec2(220.0f * scale, 40.0f * scale), false, semibold, 13.5f * scale,
-                     9.0f * scale)) {
-    if (cb_.pick_game_root) cb_.pick_game_root();
-  }
-  ImGui::Dummy(ImVec2(0.0f, 8.0f * scale));
-  if (DrawPillButton("##s_cache",
-                     cache_cleared_feedback_
-                         ? (es ? "Listo: caché de shaders limpia" : "Done: Shader Cache Cleared")
-                         : (es ? "Limpiar caché de shaders (no borra partidas)"
-                               : "Clear Shader Cache (Keeps Saves)"),
-                     ImVec2(360.0f * scale, 40.0f * scale), false, semibold, 13.5f * scale,
-                     9.0f * scale)) {
-    if (cb_.clear_shader_cache) {
-      cb_.clear_shader_cache();
-      cache_cleared_feedback_ = true;
-    }
-  }
+  if (settings_section_ == 0) {
+    const std::string cur_name = cb_.get_player_name ? cb_.get_player_name() : "User";
+    add_group(es ? "PERFIL E IDIOMA" : "PROFILE & LANGUAGE");
+    add_action("s_name", es ? "Nombre del jugador" : "Player Name (Gamertag)", "GENERAL",
+               es ? "Se muestra en el menú principal y marcadores sin cambiar la carpeta de tus "
+                    "partidas guardadas."
+                  : "Shown on menus and leaderboards without changing your XUID save folder.",
+               cur_name, [this, es]() { TriggerNameEdit(es); });
 
-  ImGui::Dummy(ImVec2(0.0f, 12.0f * scale));
-  {
+    static constexpr std::array<rex::i32, 8> kLangIds = {0, 5, 1, 4, 3, 6, 16, 11};
+    const rex::i32 cur_lang = cb_.get_game_language ? cb_.get_game_language() : 0;
+    int lidx = 0;
+    for (int i = 0; i < 8; ++i) {
+      if (kLangIds[static_cast<size_t>(i)] == cur_lang) lidx = i;
+    }
+    add_choice("s_lang", es ? "Idioma del juego" : "Game Language", "GENERAL",
+               es ? "Idioma de menús, letras y subtítulos internos de Xbox 360."
+                  : "Xbox 360 in-game menus and subtitle language.",
+               lidx, 0, false, false, {}, false,
+               {
+                   {"Auto (Sistema)", true, true},
+                   {"Español", false, false},
+                   {"English", false, false},
+                   {"Français", false, false},
+                   {"Deutsch", false, false},
+                   {"Italiano", false, false},
+                   {"Nederlands", false, false},
+                   {"Polski", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_game_language) {
+                   cb_.set_game_language(kLangIds[static_cast<size_t>(idx)]);
+                 }
+               });
+
+    add_group(es ? "LAUNCHER Y CONTROLES" : "LAUNCHER & CONTROLS");
+    add_switch("s_skip", es ? "Entrar directo (saltar Hub)" : "Skip Hub on Launch",
+               "GENERAL",
+               es ? "Omite este launcher visual al iniciar. Puedes volver a activarlo desde F2."
+                  : "Skips this visual hub on launch. Can be re-enabled anytime from F2.",
+               cb_.get_skip_launcher ? cb_.get_skip_launcher() : false, false, false, false, {},
+               [this](bool v) {
+                 if (cb_.set_skip_launcher) cb_.set_skip_launcher(v);
+               });
+    add_switch("s_intro", es ? "Saltar intro automáticamente" : "Auto-Skip Intro Videos",
+               "GENERAL",
+               es ? "Avanza automáticamente del video inicial a la pantalla de título."
+                  : "Automatically waves past the attract intro video.",
+               cb_.get_auto_skip_intro ? cb_.get_auto_skip_intro() : false, false, false, false,
+               {}, [this](bool v) {
+                 if (cb_.set_auto_skip_intro) cb_.set_auto_skip_intro(v);
+               });
+    add_switch("s_nswap", es ? "A confirmar / B volver (Nintendo)" : "Nintendo A Confirm / B Back",
+               "GENERAL",
+               es ? "Adapta A/B en mandos Nintendo Switch Pro y Joy-Con dentro de menús y Launcher."
+                  : "Matches Nintendo Switch Pro and Joy-Con A/B labels in menus and Hub.",
+               cb_.get_nintendo_swap_ab ? cb_.get_nintendo_swap_ab() : true, true, true, false, {},
+               [this](bool v) {
+                 if (cb_.set_nintendo_swap_ab) cb_.set_nintendo_swap_ab(v);
+               });
+    add_switch("s_hud", es ? "Barra HUD e indicador de foco" : "On-Screen HUD & Focus Guide",
+               "GENERAL",
+               es ? "Muestra accesos arriba a la izquierda, foco en menús y FPS en pantalla."
+                  : "Shows top-left icon shortcuts, menu focus guide, and FPS readout.",
+               cb_.get_show_virtual_hud ? cb_.get_show_virtual_hud() : true, true, true, false, {},
+               [this](bool v) {
+                 if (cb_.set_show_virtual_hud) cb_.set_show_virtual_hud(v);
+               });
+    add_switch("s_quitp", es ? "Confirmar antes de salir" : "Quit Confirmation Prompt",
+               "GENERAL",
+               es ? "Pregunta antes de cerrar al pulsar Esc o B en el Menú Principal."
+                  : "Prompts for confirmation when pressing Esc or B on the Main Menu.",
+               cb_.get_quit_prompt ? cb_.get_quit_prompt() : true, true, true, false, {},
+               [this](bool v) {
+                 if (cb_.set_quit_prompt) cb_.set_quit_prompt(v);
+               });
+    add_switch("s_toasts", es ? "Avisos de logros" : "Achievement Notifications",
+               "GENERAL",
+               es ? "Muestra tarjetas en pantalla al desbloquear logros de Xbox 360."
+                  : "Shows unlock banners when Xbox 360 achievements trigger.",
+               cb_.get_achievement_toasts ? cb_.get_achievement_toasts() : true, true, true, false,
+               {}, [this](bool v) {
+                 if (cb_.set_achievement_toasts) cb_.set_achievement_toasts(v);
+               });
+  } else if (settings_section_ == 1) {
+    const int dmode = cb_.get_display_mode ? cb_.get_display_mode() : 0;
+    add_group(es ? "VENTANA Y PANTALLA" : "WINDOW & DISPLAY");
+    add_choice("d_mode", es ? "Modo de pantalla" : "Display Mode",
+               es ? "PANTALLA" : "DISPLAY",
+               es ? "Ventana permite redimensionar libremente; Sin bordes llena el monitor con Alt+Tab instantáneo."
+                  : "Windowed allows custom sizing; Borderless fills the display with instant Alt+Tab.",
+               dmode, 0, false, false, {}, false,
+               {
+                   {es ? "Ventana" : "Windowed", false, true},
+                   {es ? "Sin bordes" : "Borderless", true, false},
+                   {es ? "Exclusiva" : "Exclusive", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_display_mode) cb_.set_display_mode(idx);
+               });
+    add_choice("d_res", es ? "Resolución de ventana" : "Window Size",
+               es ? "PANTALLA" : "DISPLAY",
+               es ? "Tamaño de salida de la ventana en píxeles (540p hasta 4K)."
+                  : "Window dimensions in pixels (540p to 4K).",
+               cb_.get_resolution_index ? cb_.get_resolution_index() : 1, 1, false, true,
+               es ? "DEPENDE DE MODO VENTANA" : "REQUIRES WINDOWED", dmode != 0,
+               {
+                   {"960 x 540", false, false},     {"1280 x 720", false, true},
+                   {"1366 x 768", false, false},    {"1600 x 900", false, false},
+                   {"1920 x 1080", true, false},    {"2560 x 1080 (UW)", false, false},
+                   {"2560 x 1440", false, false},   {"3440 x 1440 (UW)", false, false},
+                   {"3840 x 2160 (4K)", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_resolution_index) cb_.set_resolution_index(idx);
+               });
+    add_choice("d_asp", es ? "Relación de aspecto (Hor+)" : "Aspect Ratio (Hor+)",
+               es ? "PANTALLA" : "DISPLAY",
+               es ? "Amplía el campo de visión 3D horizontal para quitar franjas negras en pantallas panorámicas y ultrawide."
+                  : "Widens the 3D horizontal field of view to eliminate black bars on widescreen displays.",
+               cb_.get_aspect_index ? cb_.get_aspect_index() : 0, 0, false, false, {}, false,
+               {
+                   {"Auto (16:9)", false, true},
+                   {es ? "Llenar (Hor+)" : "Fill (Hor+)", true, false},
+                   {"16:9", false, false},
+                   {"16:10 (Hor+)", false, false},
+                   {"21:9 Ultrawide", false, false},
+                   {"32:9 Super UW", false, false},
+                   {"4:3", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_aspect_index) cb_.set_aspect_index(idx);
+               });
+
+    add_group(es ? "FLUIDEZ Y COLOR" : "PACING & COLOR");
+    add_switch("d_vsync", "V-Sync", es ? "PANTALLA" : "DISPLAY",
+               es ? "Evita cortes horizontales y mantiene el ritmo exacto con la música."
+                  : "Eliminates screen tearing and keeps audio/choreography synchronized.",
+               cb_.get_vsync ? cb_.get_vsync() : true, true, true, false, {},
+               [this](bool v) {
+                 if (cb_.set_vsync) cb_.set_vsync(v);
+               });
+    add_choice("d_pres", es ? "Sincronización Vulkan" : "Vulkan Present Mode",
+               es ? "PANTALLA" : "DISPLAY",
+               es ? "FIFO evita tearing; Immediate entrega cada cuadro al instante para pantallas VRR / FreeSync / G-Sync."
+                  : "FIFO prevents tearing; Immediate delivers frames instantly for VRR / FreeSync / G-Sync.",
+               cb_.get_present_mode_index ? cb_.get_present_mode_index() : 0, 0, false, false, {},
+               false,
+               {
+                   {"V-Sync (FIFO)", true, true},
+                   {"Mailbox", false, false},
+                   {"Immediate (VRR)", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_present_mode_index) cb_.set_present_mode_index(idx);
+               });
+    add_choice("d_fps", es ? "Límite de FPS" : "Frame Rate Limit",
+               es ? "PANTALLA" : "DISPLAY",
+               es ? "Fija un tope máximo de cuadros por segundo (útil en monitores de 120/144 Hz)."
+                  : "Caps maximum frame rate (helpful on 120/144 Hz monitors).",
+               cb_.get_frame_limit_index ? cb_.get_frame_limit_index() : 0, 0, false, false, {},
+               false,
+               {
+                   {es ? "Sin límite" : "Uncapped", false, true},
+                   {"30 FPS", false, false},
+                   {"60 FPS", false, false},
+                   {"75 FPS", false, false},
+                   {"120 FPS", false, false},
+                   {"144 FPS", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_frame_limit_index) cb_.set_frame_limit_index(idx);
+               });
+    add_choice("d_hdr", "HDR", es ? "PANTALLA" : "DISPLAY",
+               es ? "Presenta Vulkan sobre DXGI Swapchain compatible con Windows 11 Auto HDR y NVIDIA RTX HDR."
+                  : "Presents Vulkan over DXGI Swapchain for Windows 11 Auto HDR and NVIDIA RTX HDR.",
+               cb_.get_hdr_index ? cb_.get_hdr_index() : 0, 0, false, false, {}, false,
+               {
+                   {es ? "Desactivado (SDR)" : "Off (SDR)", false, true},
+                   {"Auto HDR / RTX HDR", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_hdr_index) cb_.set_hdr_index(idx);
+               });
+  } else if (settings_section_ == 2) {
+    const int be_idx = cb_.get_gpu_backend_index ? cb_.get_gpu_backend_index() : 0;
+    const bool is_native = (be_idx == 0);
+    const int scaling_idx = cb_.get_scaling_index ? cb_.get_scaling_index() : 0;
+    const int aa_idx = cb_.get_aa_index ? cb_.get_aa_index() : 0;
+    const bool is_temporal_aa = (aa_idx >= 3);
+
+    add_choice("g_be", es ? "Renderizador" : "Renderer", es ? "GRÁFICOS" : "GRAPHICS",
+               es ? "NativeXRenderer corre nativamente en Vulkan (60 FPS, FSR 3.1, DLSS, XeGTAO y packs HD)."
+                  : "NativeXRenderer runs natively on Vulkan (60 FPS, FSR 3.1, DLSS, XeGTAO & HD packs).",
+               be_idx, 0, true, false, {}, false,
+               {
+                   {"NativeXRenderer", true, true},
+                   {"Direct3D 12 (Xenos)", false, false},
+                   {"Vulkan (Xenos)", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_gpu_backend_index) cb_.set_gpu_backend_index(idx);
+               });
+    add_choice("g_scale", es ? "Resolución interna" : "Internal Resolution",
+               es ? "GRÁFICOS" : "GRAPHICS",
+               es ? "A qué tamaño dibuja NativeXRenderer el juego. 720p (1.0x) es la consola; 1080p/1440p exige más GPU."
+                  : "Size NativeXRenderer draws the stage at. 720p (1.0x) is console native.",
+               cb_.get_render_scale_index ? cb_.get_render_scale_index() : 1, 1, false, false, {},
+               !is_native,
+               {
+                   {es ? "Automática" : "Automatic", false, false},
+                   {"720p (1.0x)", true, true},
+                   {"900p (1.25x)", false, false},
+                   {"1080p (1.5x)", false, false},
+                   {"1440p (2.0x)", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_render_scale_index) cb_.set_render_scale_index(idx);
+               });
+
+    add_group(es ? "ESCALADO" : "SCALING",
+              es ? "Solo con NativeXRenderer" : "NativeXRenderer only");
+    add_choice("g_scal", es ? "Escalado" : "Scaling",
+               es ? "ESCALADO" : "SCALING",
+               es ? "Filtro para ampliar la imagen a tu ventana o monitor. NIS y FSR 1.0 realzan bordes."
+                  : "Scaling filter to fit your screen. NIS and FSR 1.0 sharpen edges cleanly.",
+               scaling_idx, 0, false, false, {}, !is_native,
+               {
+                   {"NIS (NVIDIA)", true, true},
+                   {"FSR 1.0 (AMD)", false, false},
+                   {es ? "Bilineal" : "Bilinear", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_scaling_index) cb_.set_scaling_index(idx);
+               });
+    add_choice("g_scene", es ? "Resolución baja para" : "Lower Resolution For",
+               es ? "ESCALADO" : "SCALING",
+               es ? "El mundo y los personajes se dibujan más pequeños y se amplían; el HUD, menús y letras siguen nítidos a resolución completa."
+                  : "3D world and dancers draw smaller while HUD, menus, and text stay crisp at full resolution.",
+               cb_.get_scene_scale_index ? cb_.get_scene_scale_index() : 0, 0, true, true,
+               es ? "DEPENDE DE ESCALADO" : "DEPENDS ON SCALING", !is_native || is_temporal_aa,
+               {
+                   {es ? "Solo la escena 3D (100 %)" : "Full Image (100%)", true, true},
+                   {es ? "Escena 3D al 85 %" : "3D Scene 85%", false, false},
+                   {es ? "Escena 3D al 75 %" : "3D Scene 75%", false, false},
+                   {es ? "Escena 3D al 67 % (+FPS)" : "3D Scene 67% (+FPS)", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_scene_scale_index) cb_.set_scene_scale_index(idx);
+               });
+    add_choice("g_sharp", es ? "Nitidez" : "Sharpness",
+               es ? "ESCALADO" : "SCALING",
+               es ? "Intensidad del filtro NIS / FSR RCAS para quitar el desenfoque del reescalado."
+                  : "Sharpening strength for NIS / FSR RCAS output scaling.",
+               cb_.get_sharpness_index ? cb_.get_sharpness_index() : 2, 2, false, true,
+               es ? "DEPENDE DE ESCALADO" : "DEPENDS ON SCALING", !is_native,
+               {
+                   {es ? "Apagada (0 %)" : "Off (0%)", false, false},
+                   {es ? "Baja (25 %)" : "Low (25%)", false, false},
+                   {es ? "Media (50 %)" : "Medium (50%)", true, true},
+                   {es ? "Alta (75 %)" : "High (75%)", false, false},
+                   {es ? "Máxima (100 %)" : "Max (100%)", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_sharpness_index) cb_.set_sharpness_index(idx);
+               });
+
+    add_group(es ? "IMAGEN" : "IMAGE");
+    add_choice("g_aa", "Antialiasing", es ? "IMAGEN" : "IMAGE",
+               es ? "SMAA suaviza bordes sin perder nitidez. FSR 3.1 funciona en cualquier GPU; DLAA/DLSS requieren NVIDIA RTX."
+                  : "SMAA smooths edges crisply. FSR 3.1 works on any GPU; DLAA/DLSS need NVIDIA RTX.",
+               aa_idx, 0, false, false, {}, !is_native,
+               {
+                   {"SMAA", true, true},
+                   {"FXAA", false, false},
+                   {es ? "Desactivado" : "Off", false, false},
+                   {"FSR 3.1 Native AA", false, false},
+                   {"FSR 3.1 Quality", false, false},
+                   {"FSR 3.1 Performance", false, false},
+                   {"DLAA (RTX)", false, false},
+                   {"DLSS Quality (RTX)", false, false},
+                   {"DLSS Performance (RTX)", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_aa_index) cb_.set_aa_index(idx);
+               });
+    add_switch("g_fg", "Frame Generation (FSR 3.1)", es ? "IMAGEN" : "IMAGE",
+               es ? "Genera cuadros intermedios con vectores de movimiento 3D (activa FSR 3.1 o DLSS arriba)."
+                  : "Generates interpolated frames on high-refresh monitors (uses FSR 3.1 or DLSS).",
+               cb_.get_frame_gen ? cb_.get_frame_gen() : false, false, false, false, {},
+               [this](bool v) {
+                 if (cb_.set_frame_gen) cb_.set_frame_gen(v);
+               });
+    add_choice("g_aniso", es ? "Filtrado anisotrópico" : "Anisotropic Filtering",
+               es ? "IMAGEN" : "IMAGE",
+               es ? "Mantiene el suelo reflejante del escenario totalmente nítido visto en ángulo."
+                  : "Keeps reflective stage floors sharp at shallow viewing angles.",
+               cb_.get_anisotropic_index ? cb_.get_anisotropic_index() : 3, 3, false, false, {},
+               false,
+               {
+                   {es ? "Juego" : "Game", false, false},
+                   {es ? "Desactivado" : "Off", false, false},
+                   {"1x", false, false},
+                   {"2x", false, true},
+                   {"4x", true, false},
+                   {"8x", false, false},
+                   {"16x", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_anisotropic_index) cb_.set_anisotropic_index(idx);
+               });
+    add_choice("g_shad", es ? "Calidad de las sombras" : "Shadow Quality",
+               es ? "IMAGEN" : "IMAGE",
+               es ? "Multiplica la nitidez de los mapas de sombras sobre bailarines y pista."
+                  : "Scales projected shadow map resolution independently.",
+               cb_.get_shadow_scale_index ? cb_.get_shadow_scale_index() : 0, 0, false, false, {},
+               !is_native,
+               {
+                   {"Original", false, true},
+                   {"1.5x", false, false},
+                   {"2.0x", true, false},
+                   {"3.0x", false, false},
+                   {"4.0x (Ultra)", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_shadow_scale_index) cb_.set_shadow_scale_index(idx);
+               });
+    add_choice("g_lod", es ? "Nitidez de texturas (LOD Bias)" : "Texture Sharpness (LOD Bias)",
+               es ? "IMAGEN" : "IMAGE",
+               es ? "Pide mipmaps de mayor definición en trajes y escenario 3D."
+                  : "Biases 3D mipmaps toward sharper character and stage detail.",
+               cb_.get_lod_bias_index ? cb_.get_lod_bias_index() : 0, 0, false, false, {},
+               !is_native,
+               {
+                   {"Original (0.0)", false, true},
+                   {es ? "Más nítida (-0.5)" : "Sharper (-0.5)", true, false},
+                   {es ? "Máxima (-1.0)" : "Maximum (-1.0)", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_lod_bias_index) cb_.set_lod_bias_index(idx);
+               });
+    add_action("g_opt60", es ? "Aplicar preset 60 FPS (iGPU / Laptop)" : "Optimize 60 FPS (iGPU)",
+               es ? "OPTIMIZACIÓN" : "OPTIMIZATION",
+               es ? "Configura 720p + SMAA + NIS + sombras base y post-FX ligero para 60 FPS estables."
+                  : "Sets 720p + SMAA + NIS + fast post-FX for locked 60 FPS on laptops.",
+               es ? "Aplicar ahora" : "Apply Now", [this]() {
+                 if (cb_.apply_low_spec_60fps) cb_.apply_low_spec_60fps();
+               });
+  } else if (settings_section_ == 3) {
+    add_group(es ? "POST-PROCESO Y PARTICULAS (EN VIVO)" : "POST-PROCESS & PARTICLES (LIVE)");
+    add_choice("e_blur", es ? "Post-procesado y Blur" : "Post-Processing & Blur",
+               es ? "EFECTOS YETI" : "YETI EFFECTS",
+               es ? "Controla en vivo el bloom y desenfoque del motor Yeti sin afectar los elementos visibles ni causar pantalla blanca."
+                  : "Adjusts Yeti engine bloom and blur safely live without blanking the scene.",
+               cb_.get_yeti_blur_index ? cb_.get_yeti_blur_index() : 0, 0, false, false, {}, false,
+               {
+                   {"Original", false, true},
+                   {es ? "Reducido (Más nítido)" : "Reduced (Sharper)", true, false},
+                   {es ? "Sin Blur / Bloom (+FPS)" : "Blur & Bloom Off (+FPS)", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_yeti_blur_index) cb_.set_yeti_blur_index(idx);
+               });
+    add_choice("e_part", es ? "Partículas de escenario" : "Stage Particles",
+               es ? "EFECTOS YETI" : "YETI EFFECTS",
+               es ? "Reduce chispas, humo y efectos aditivos para estabilizar 60 FPS en temas pesados como Ghosts."
+                  : "Controls sparks, smoke, and additive VFX to lock 60 FPS on heavy stages.",
+               cb_.get_yeti_particles_index ? cb_.get_yeti_particles_index() : 2, 2, false, false,
+               {}, false,
+               {
+                   {es ? "Apagadas (+Máx FPS)" : "Off (+Max FPS)", false, false},
+                   {es ? "Reducidas 50 % (+FPS)" : "Reduced 50% (+FPS)", false, false},
+                   {"Normal", true, true},
+                   {"Ultra", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_yeti_particles_index) cb_.set_yeti_particles_index(idx);
+               });
+    add_switch("e_refl", es ? "Reflejos del suelo (Yeti)" : "Planar Floor Reflections",
+               es ? "EFECTOS YETI" : "YETI EFFECTS",
+               es ? "Activa o desactiva en vivo la pasada planar de reflejos en pista."
+                  : "Live toggle for the planar stage floor reflection pass.",
+               cb_.get_yeti_reflections ? cb_.get_yeti_reflections() : true, true, true, false, {},
+               [this](bool v) {
+                 if (cb_.set_yeti_reflections) cb_.set_yeti_reflections(v);
+               });
+
+    add_group(es ? "ILUMINACIÓN MODERNA (NATIVEXRENDERER)" : "MODERN LIGHTING (NATIVEXRENDERER)");
+    add_choice("e_ao", es ? "Oclusión ambiental (XeGTAO)" : "Ambient Occlusion (XeGTAO)",
+               es ? "OCLUSIÓN AMBIENTAL" : "AMBIENT OCCLUSION",
+               es ? "Añade sombras de contacto Intel XeGTAO en pliegues y vestuario dentro de NativeXRenderer."
+                  : "Adds modern Intel XeGTAO crevice & contact shadows in NativeXRenderer.",
+               cb_.get_ao_index ? cb_.get_ao_index() : 0, 0, false, false, {}, false,
+               {
+                   {es ? "Desactivada" : "Off", false, true},
+                   {es ? "Baja" : "Low", false, false},
+                   {es ? "Media" : "Medium", true, false},
+                   {es ? "Alta" : "High", false, false},
+                   {"Ultra", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_ao_index) cb_.set_ao_index(idx);
+               });
+  } else if (settings_section_ == 4) {
+    std::vector<std::string> out_vals = {""};
+    std::vector<OptionMeta> out_opts = {
+        {es ? "Predeterminado de Windows" : "Windows Default", true, true},
+    };
+    for (const auto& d : playback_devices_) {
+      out_vals.push_back(d);
+      out_opts.push_back({TruncateLabel(d, 28), false, false});
+    }
+    const std::string cur_out =
+        cb_.get_audio_output_device ? cb_.get_audio_output_device() : "";
+    int oidx = 0;
+    for (size_t i = 0; i < out_vals.size(); ++i) {
+      if (out_vals[i] == cur_out) {
+        oidx = static_cast<int>(i);
+        break;
+      }
+    }
+    add_group(es ? "SALIDA Y ESTABILIDAD" : "OUTPUT & TIMING");
+    add_choice("a_dev", es ? "Dispositivo de salida" : "Output Device", "AUDIO",
+               es ? "Altavoces, audífonos o pantalla HDMI donde suena la música del juego."
+                  : "Playback speakers, headphones, or HDMI display.",
+               oidx, 0, false, false, {}, false, std::move(out_opts),
+               [this, out_vals](int idx) {
+                 if (cb_.set_audio_output_device && idx >= 0 &&
+                     static_cast<size_t>(idx) < out_vals.size()) {
+                   cb_.set_audio_output_device(out_vals[static_cast<size_t>(idx)]);
+                 }
+               });
+    add_choice("a_vol", es ? "Volumen maestro" : "Master Volume", "AUDIO",
+               es ? "Nivel general de salida (0 % a 150 %)." : "Master volume level (0% to 150%).",
+               cb_.get_volume_index ? cb_.get_volume_index() : 10, 10, false, false, {}, false,
+               {
+                   {"0 %", false, false},   {"10 %", false, false},  {"20 %", false, false},
+                   {"30 %", false, false},  {"40 %", false, false},  {"50 %", false, false},
+                   {"60 %", false, false},  {"70 %", false, false},  {"80 %", false, false},
+                   {"90 %", false, false},  {"100 %", true, true},   {"120 %", false, false},
+                   {"150 %", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_volume_index) cb_.set_volume_index(idx);
+               });
+    add_choice("a_mode", es ? "Estabilidad y sincronía" : "Audio Stability", "AUDIO",
+               es ? "'Sin cortes' activa prioridad Pro Audio y 12 frames para evitar chasquidos en canciones."
+                  : "'Stable' enables Pro Audio priority and 12-frame buffering against music stutter.",
+               cb_.get_audio_mode_index ? cb_.get_audio_mode_index() : 0, 0, true, false, {}, false,
+               {
+                   {es ? "Sin cortes" : "Stable", true, true},
+                   {es ? "Equilibrado" : "Balanced", false, false},
+                   {es ? "Baja latencia (WASAPI)" : "Low Latency", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_audio_mode_index) cb_.set_audio_mode_index(idx);
+               });
+    add_choice("a_ch", es ? "Canales de salida" : "Output Channels", "AUDIO",
+               es ? "Automático (5.1 si tu equipo soporta), Estéreo o Mono."
+                  : "Auto (5.1 on surround), Stereo, or Mono.",
+               cb_.get_audio_channels_index ? cb_.get_audio_channels_index() : 0, 0, false, false,
+               {}, false,
+               {
+                   {es ? "Automático" : "Auto", true, true},
+                   {es ? "Estéreo" : "Stereo", false, false},
+                   {"Mono", false, false},
+               },
+               [this](int idx) {
+                 if (cb_.set_audio_channels_index) cb_.set_audio_channels_index(idx);
+               });
+    add_action("a_mic", es ? "Configurar micrófono de canto" : "Configure Singing Mic", "AUDIO",
+               es ? "Salta a la pestaña Controles -> Micrófono con el medidor dBFS en vivo."
+                  : "Jumps to Controls -> Microphone with live dBFS meter.",
+               es ? "Ir ahora" : "Open", [this]() {
+                 active_tab_ = 1;
+                 selected_device_ = 3;
+                 controls_pane_ = 1;
+                 controls_row_ = 0;
+               });
+  } else if (settings_section_ == 5) {
+    add_group(es ? "CARPETAS DE USUARIO" : "USER FOLDERS");
+    add_action("f_saves", es ? "Carpeta de partidas guardadas" : "Save Data Folder",
+               es ? "PARTIDAS" : "SAVES",
+               es ? "Abre user/ donde se almacenan tus perfiles, puntuaciones y logros."
+                  : "Opens user/ containing profiles, high scores, and achievements.",
+               es ? "Abrir" : "Open", [this]() {
+                 if (cb_.open_saves_folder) cb_.open_saves_folder();
+               });
+    add_action("f_logs", es ? "Carpeta de registros (logs)" : "Logs Folder",
+               es ? "PARTIDAS" : "SAVES",
+               es ? "Abre logs/ para revisar diagnósticos o adjuntar en reportes."
+                  : "Opens logs/ for diagnostics and bug reports.",
+               es ? "Abrir" : "Open", [this]() {
+                 if (cb_.open_logs_folder) cb_.open_logs_folder();
+               });
+    add_action("f_mods", es ? "Carpeta de mods Yeti (mods/)" : "Yeti Mods Folder",
+               es ? "PARTIDAS" : "SAVES",
+               es ? "Abre mods/ para instalar modificaciones de pistas, videos o menú .LIN."
+                  : "Opens mods/ to install stage, video, or .LIN menu mods.",
+               es ? "Abrir" : "Open", [this]() {
+                 if (cb_.open_mods_folder) cb_.open_mods_folder();
+               });
+    add_action("f_tex", es ? "Carpeta de texturas HD (textures/)" : "HD Textures Folder",
+               es ? "PARTIDAS" : "SAVES",
+               es ? "Abre textures/ para colocar packs HD nombrados por hash de 16 dígitos."
+                  : "Opens textures/ for 16-hex-hash HD texture packs.",
+               es ? "Abrir" : "Open", [this]() {
+                 if (cb_.open_textures_folder) cb_.open_textures_folder();
+               });
+    add_group(es ? "COPIA Y MANTENIMIENTO" : "GAME COPY & MAINTENANCE");
+    const auto groot = cb_.get_game_root ? cb_.get_game_root() : std::filesystem::path();
+    add_action("f_game", es ? "Cambiar carpeta del juego" : "Change Game Folder",
+               es ? "PARTIDAS" : "SAVES",
+               es ? std::format("Actual: {}", rex::string::PathToUTF8(groot))
+                  : std::format("Current: {}", rex::string::PathToUTF8(groot)),
+               es ? "Seleccionar" : "Browse", [this]() {
+                 if (cb_.pick_game_root) cb_.pick_game_root();
+               });
+    add_action("f_cache", es ? "Limpiar caché de shaders" : "Clear Shader Cache",
+               es ? "PARTIDAS" : "SAVES",
+               es ? "Elimina solo user/cache/shaders y native_x_renderer sin tocar partidas."
+                  : "Deletes only shader caches while preserving all save data.",
+               cache_cleared_feedback_ ? (es ? "Listo" : "Cleared") : (es ? "Limpiar" : "Clear"),
+               [this]() {
+                 if (cb_.clear_shader_cache) {
+                   cb_.clear_shader_cache();
+                   cache_cleared_feedback_ = true;
+                 }
+               });
+  } else {
     const auto up = updater_.GetSnapshot();
-    const ImVec2 up_pos = ImGui::GetCursorScreenPos();
-    const float up_h = 88.0f * scale;
-    dl->AddRectFilled(up_pos, ImVec2(up_pos.x + content_w, up_pos.y + up_h), kGlassCard,
-                      12.0f * scale);
-    dl->AddRect(up_pos, ImVec2(up_pos.x + content_w, up_pos.y + up_h), kBorderSoft, 12.0f * scale);
-
-    const std::string up_title = es ? "Actualizaciones de Applehead Re-Experience"
-                                    : "Applehead Re-Experience Updates";
-    std::string up_sub;
+    add_group(es ? "ACTUALIZACIONES AUTOMATICAS" : "AUTO-UPDATES");
     if (up.phase == applehead::updater::UpdatePhase::kManagedByLauncher) {
-      up_sub = es ? "RecompLauncher mantiene este juego actualizado automáticamente."
-                  : "RecompLauncher keeps this up to date automatically.";
-    } else if (up.phase == applehead::updater::UpdatePhase::kChecking) {
-      up_sub = es ? "Buscando nuevas versiones en GitHub..." : "Checking GitHub Releases...";
-    } else if (up.phase == applehead::updater::UpdatePhase::kUpdateAvailable) {
-      up_sub = es ? std::format("Nueva versión {} disponible para descargar e instalar.",
-                                up.latest_tag)
-                  : std::format("New release {} is ready to download and install.", up.latest_tag);
-    } else if (up.phase == applehead::updater::UpdatePhase::kDownloading) {
-      up_sub = es ? std::format("Descargando y preparando actualización ({} %)...",
-                                up.progress_percent)
-                  : std::format("Downloading and staging update ({}%)...", up.progress_percent);
+      add_action("u_rl", "RecompLauncher Enhanced", es ? "ACTUALIZACIONES" : "UPDATES",
+                 es ? "RecompLauncher gestiona las descargas e integridad de esta instalación."
+                    : "RecompLauncher manages updates and integrity automatically.",
+                 es ? "Gestionado" : "Managed", nullptr);
+    } else if (up.phase == applehead::updater::UpdatePhase::kUpdateAvailable &&
+               !up.asset_url.empty()) {
+      add_action("u_dl", es ? "Descargar e instalar actualización" : "Download & Install Update",
+                 es ? "ACTUALIZACIONES" : "UPDATES",
+                 es ? std::format("Nueva versión {} disponible en GitHub.", up.latest_tag)
+                    : std::format("New release {} available on GitHub.", up.latest_tag),
+                 up.latest_tag, [this]() {
+                   if (cb_.get_exe_dir) updater_.StartDownloadAndStage(cb_.get_exe_dir());
+                 });
     } else if (up.phase == applehead::updater::UpdatePhase::kReadyToRestart) {
-      up_sub = es ? "Actualización lista. Pulsa el botón para cerrar y aplicar."
-                  : "Update staged. Click the button to close and apply.";
-    } else if (up.phase == applehead::updater::UpdatePhase::kError) {
-      up_sub = std::format("{}: {}", es ? "Aviso" : "Notice", up.error_message);
+      add_action("u_ap", es ? "Aplicar actualización y reiniciar" : "Apply Update & Restart",
+                 es ? "ACTUALIZACIONES" : "UPDATES",
+                 es ? "La actualización se descargó y está lista para aplicarse."
+                    : "The update has been staged and is ready to install.",
+                 es ? "Reiniciar" : "Restart", [this]() {
+                   if (cb_.get_exe_dir && updater_.LaunchStagedUpdateAndQuit(cb_.get_exe_dir())) {
+                     action_ = HubAction::kQuit;
+                   }
+                 });
     } else {
-      up_sub = es ? std::format("Estás al día ({}).", APPLEHEAD_VERSION_STR)
-                  : std::format("Up to date ({}).", APPLEHEAD_VERSION_STR);
+      const std::string cur_lbl =
+          (up.phase == applehead::updater::UpdatePhase::kChecking)
+              ? (es ? "Buscando..." : "Checking...")
+              : ((up.phase == applehead::updater::UpdatePhase::kDownloading)
+                     ? std::format("{} %", up.progress_percent)
+                     : (es ? "Buscar ahora" : "Check Now"));
+      const std::string sub =
+          (up.phase == applehead::updater::UpdatePhase::kError)
+              ? up.error_message
+              : (es ? std::format("Versión actual: {}", APPLEHEAD_VERSION_STR)
+                    : std::format("Current version: {}", APPLEHEAD_VERSION_STR));
+      add_action("u_chk", es ? "Buscar actualización en GitHub" : "Check GitHub Releases",
+                 es ? "ACTUALIZACIONES" : "UPDATES", sub, cur_lbl,
+                 [this]() { updater_.StartBackgroundCheck(); });
+    }
+  }
+
+  std::vector<int> interactive_indices;
+  int modified_count = 0;
+  for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+    if (!rows[static_cast<size_t>(i)].is_group) {
+      interactive_indices.push_back(i);
+      if (rows[static_cast<size_t>(i)].is_modified) {
+        ++modified_count;
+      }
+    }
+  }
+  if (!interactive_indices.empty()) {
+    settings_row_ =
+        std::clamp(settings_row_, 0, static_cast<int>(interactive_indices.size()) - 1);
+  } else {
+    settings_row_ = 0;
+  }
+
+  if (!interactive_indices.empty()) {
+    if (nav.up) {
+      const int n = static_cast<int>(interactive_indices.size());
+      settings_row_ = (settings_row_ + n - 1) % n;
+      scroll_focus_into_view_ = true;
+    } else if (nav.down) {
+      const int n = static_cast<int>(interactive_indices.size());
+      settings_row_ = (settings_row_ + 1) % n;
+      scroll_focus_into_view_ = true;
     }
 
-    if (bold) {
-      dl->AddText(bold, 15.0f * scale, ImVec2(up_pos.x + 18.0f * scale, up_pos.y + 16.0f * scale),
-                  kTextPrimary, up_title.c_str());
-    }
-    if (regular) {
-      dl->AddText(regular, 13.0f * scale, ImVec2(up_pos.x + 18.0f * scale, up_pos.y + 44.0f * scale),
-                  kTextMuted, up_sub.c_str());
-    }
-
-    if (up.phase != applehead::updater::UpdatePhase::kManagedByLauncher &&
-        up.phase != applehead::updater::UpdatePhase::kChecking &&
-        up.phase != applehead::updater::UpdatePhase::kDownloading) {
-      const float btn_w = 215.0f * scale;
-      const float btn_h = 38.0f * scale;
-      ImGui::SetCursorScreenPos(
-          ImVec2(up_pos.x + content_w - btn_w - 16.0f * scale, up_pos.y + 25.0f * scale));
-      if (up.phase == applehead::updater::UpdatePhase::kUpdateAvailable && !up.asset_url.empty()) {
-        if (DrawPillButton("##upd_dl_btn", es ? "Descargar y actualizar" : "Download & Update",
-                           ImVec2(btn_w, btn_h), true, bold, 13.5f * scale, 19.0f * scale)) {
-          if (cb_.get_exe_dir) updater_.StartDownloadAndStage(cb_.get_exe_dir());
-        }
-      } else if (up.phase == applehead::updater::UpdatePhase::kReadyToRestart) {
-        if (DrawPillButton("##upd_apply_btn", es ? "Aplicar y reiniciar" : "Apply & Restart",
-                           ImVec2(btn_w, btn_h), true, bold, 13.5f * scale, 19.0f * scale)) {
-          if (cb_.get_exe_dir && updater_.LaunchStagedUpdateAndQuit(cb_.get_exe_dir())) {
-            action_ = HubAction::kQuit;
-          }
+    auto& focused_row = rows[static_cast<size_t>(interactive_indices[static_cast<size_t>(settings_row_)])];
+    if (!focused_row.disabled) {
+      if (focused_row.is_action) {
+        if (nav.confirm && focused_row.on_press) {
+          focused_row.on_press();
         }
       } else {
-        if (DrawPillButton("##upd_chk_btn", es ? "Buscar actualización" : "Check for Updates",
-                           ImVec2(btn_w, btn_h), false, semibold, 13.5f * scale, 19.0f * scale)) {
-          updater_.StartBackgroundCheck();
+        if (nav.left && focused_row.on_step) {
+          focused_row.on_step(-1);
+        } else if ((nav.right || nav.confirm) && focused_row.on_step) {
+          focused_row.on_step(1);
+        } else if (nav.reset && focused_row.on_reset) {
+          focused_row.on_reset();
         }
       }
     }
-    ImGui::SetCursorScreenPos(ImVec2(up_pos.x, up_pos.y + up_h + 6.0f * scale));
   }
+
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const float top_y = 84.0f * scale;
+  const float pad = 44.0f * scale;
+  const float body_h = h - top_y - 70.0f * scale;
+  const float left_w = 220.0f * scale;
+  const float right_w = 305.0f * scale;
+  const float mid_w = std::max(360.0f * scale, w - pad * 2.0f - left_w - right_w - 36.0f * scale);
+  const float left_x = pad;
+  const float mid_x = left_x + left_w + 18.0f * scale;
+  const float right_x = mid_x + mid_w + 18.0f * scale;
+
+  {
+    const auto fam = applehead::nui::GetControllerGlyphFamily();
+    const char* lz = (fam != applehead::nui::ControllerGlyphFamily::kKeyboard) ? "LT" : "Z";
+    const char* rz = (fam != applehead::nui::ControllerGlyphFamily::kKeyboard) ? "RT" : "C";
+    float kw = 20.0f * scale;
+    const float ky = top_y + 4.0f * scale;
+    DrawKeyCap(dl, ImVec2(left_x + 4.0f * scale, ky), 20.0f * scale, lz, mono, 11.0f * scale,
+               scale, &kw);
+    const char* sec_hdr = es ? "SECCIONES" : "SECTIONS";
+    const ImVec2 shsz = mono ? mono->CalcTextSizeA(11.5f * scale, FLT_MAX, 0.0f, sec_hdr)
+                             : ImGui::CalcTextSize(sec_hdr);
+    const float sx = left_x + 12.0f * scale + kw;
+    if (mono) {
+      dl->AddText(mono, 11.5f * scale, ImVec2(sx, ky + 3.0f * scale), kTextDim, sec_hdr);
+    }
+    DrawKeyCap(dl, ImVec2(sx + shsz.x + 8.0f * scale, ky), 20.0f * scale, rz, mono, 11.0f * scale,
+               scale);
+
+    for (int i = 0; i < 7; ++i) {
+      const float ry = top_y + 38.0f * scale + static_cast<float>(i) * 44.0f * scale;
+      const float rw = left_w - 6.0f * scale;
+      const float rh = 38.0f * scale;
+      const bool sel = (settings_section_ == i);
+      ImGui::SetCursorScreenPos(ImVec2(left_x, ry));
+      const std::string sid = std::format("##sec_btn_{}", i);
+      if (ImGui::InvisibleButton(sid.c_str(), ImVec2(rw, rh))) {
+        settings_section_ = i;
+        settings_row_ = 0;
+        scroll_focus_into_view_ = true;
+      }
+      const bool hov = ImGui::IsItemHovered();
+      if (sel || hov) {
+        dl->AddRectFilled(ImVec2(left_x, ry), ImVec2(left_x + rw, ry + rh),
+                          sel ? kGlassSectionActive : IM_COL32(24, 36, 56, 175), 9.0f * scale);
+      }
+      if (sel) {
+        dl->AddRect(ImVec2(left_x, ry), ImVec2(left_x + rw, ry + rh), kBorderAccent, 9.0f * scale,
+                    0, 1.3f);
+      }
+      const ImU32 icol = sel ? kAccentFill : (hov ? kTextPrimary : kTextMuted);
+      DrawSectionVectorIcon(dl, i, ImVec2(left_x + 20.0f * scale, ry + rh * 0.5f), 7.5f * scale,
+                            icol, scale);
+      if (semibold) {
+        dl->AddText(semibold, 14.5f * scale, ImVec2(left_x + 38.0f * scale, ry + 10.5f * scale),
+                    sel ? kTextPrimary : (hov ? kTextPrimary : kTextMuted), sec_names[i]);
+      }
+    }
+  }
+
+  ImGui::SetCursorScreenPos(ImVec2(mid_x, top_y));
+  ImGui::BeginChild("##SettingsMid", ImVec2(mid_w, body_h), false, ImGuiWindowFlags_NoBackground);
+  ImDrawList* mdl = ImGui::GetWindowDrawList();
+  {
+    const ImVec2 hp = ImGui::GetCursorScreenPos();
+    if (title_font) {
+      mdl->AddText(title_font, 32.0f * scale, hp, kTextPrimary, sec_names[settings_section_]);
+    }
+    if (regular) {
+      mdl->AddText(regular, 13.5f * scale, ImVec2(hp.x, hp.y + 39.0f * scale), kTextMuted,
+                   sec_subtitles[settings_section_]);
+    }
+    if (modified_count > 0) {
+      const std::string mod_txt =
+          es ? std::format("{} {}", modified_count, modified_count == 1 ? "cambio" : "cambios")
+             : std::format("{} {}", modified_count, modified_count == 1 ? "change" : "changes");
+      const ImVec2 msz = regular ? regular->CalcTextSizeA(12.5f * scale, FLT_MAX, 0.0f, mod_txt.c_str())
+                                 : ImGui::CalcTextSize(mod_txt.c_str());
+      const float tx = hp.x + mid_w - 10.0f * scale - msz.x;
+      const float ty = hp.y + 40.0f * scale;
+      mdl->AddCircleFilled(ImVec2(tx - 10.0f * scale, ty + msz.y * 0.55f), 3.6f * scale,
+                           kAccentFill, 10);
+      if (regular) {
+        mdl->AddText(regular, 12.5f * scale, ImVec2(tx, ty), kTextMuted, mod_txt.c_str());
+      }
+    }
+    ImGui::Dummy(ImVec2(mid_w, 68.0f * scale));
+  }
+
+  int active_item_cursor = 0;
+  for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+    const auto& r = rows[static_cast<size_t>(i)];
+    if (r.is_group) {
+      ImGui::Dummy(ImVec2(0.0f, 8.0f * scale));
+      const ImVec2 gp = ImGui::GetCursorScreenPos();
+      const float gh = 22.0f * scale;
+      if (mono) {
+        mdl->AddText(mono, 11.0f * scale, ImVec2(gp.x + 6.0f * scale, gp.y + 4.0f * scale),
+                     kTextDim, r.label.c_str());
+        if (!r.group_note.empty()) {
+          const ImVec2 lsz = mono->CalcTextSizeA(11.0f * scale, FLT_MAX, 0.0f, r.label.c_str());
+          if (regular) {
+            mdl->AddText(regular, 11.5f * scale,
+                         ImVec2(gp.x + 18.0f * scale + lsz.x, gp.y + 3.5f * scale), kTextDim,
+                         r.group_note.c_str());
+          }
+        }
+      }
+      ImGui::Dummy(ImVec2(mid_w - 12.0f * scale, gh));
+      continue;
+    }
+
+    const int my_inter_idx = active_item_cursor++;
+    const bool is_focused = (settings_row_ == my_inter_idx);
+    if (is_focused && scroll_focus_into_view_) {
+      ImGui::SetScrollHereY(0.5f);
+      scroll_focus_into_view_ = false;
+    }
+
+    const float row_w = mid_w - 10.0f * scale;
+    const float row_h = 44.0f * scale;
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const ImVec2 p1(p0.x + row_w, p0.y + row_h);
+
+    const std::string bid = std::format("##setrow_{}_{}", settings_section_, my_inter_idx);
+    const bool clicked = ImGui::InvisibleButton(bid.c_str(), ImVec2(row_w, row_h));
+    const bool hovered = ImGui::IsItemHovered();
+    if (hovered) {
+      settings_row_ = my_inter_idx;
+    }
+
+    if (is_focused) {
+      mdl->AddRectFilled(p0, p1, IM_COL32(28, 43, 66, 224), 10.0f * scale);
+      mdl->AddRect(p0, p1, kBorderFocus, 10.0f * scale, 0, 1.8f);
+    } else if (hovered) {
+      mdl->AddRectFilled(p0, p1, IM_COL32(22, 33, 52, 165), 10.0f * scale);
+      mdl->AddRect(p0, p1, kBorderSoft, 10.0f * scale, 0, 1.0f);
+    }
+
+    float text_x = p0.x + 14.0f * scale;
+    if (r.is_dependent) {
+      const float lx0 = p0.x + 22.0f * scale;
+      const float ly0 = p0.y + row_h * 0.28f;
+      const float ly1 = p0.y + row_h * 0.56f;
+      const float lx1 = p0.x + 31.0f * scale;
+      const ImU32 lcol = r.disabled ? IM_COL32(120, 140, 168, 120) : kTextDim;
+      mdl->AddLine(ImVec2(lx0, ly0), ImVec2(lx0, ly1), lcol, 1.4f * scale);
+      mdl->AddLine(ImVec2(lx0, ly1), ImVec2(lx1, ly1), lcol, 1.4f * scale);
+      text_x = p0.x + 42.0f * scale;
+    }
+
+    const ImU32 lbl_col = r.disabled ? kTextDim : kTextPrimary;
+    if (bold) {
+      const ImVec2 lsz = bold->CalcTextSizeA(15.0f * scale, FLT_MAX, 0.0f, r.label.c_str());
+      mdl->AddText(bold, 15.0f * scale, ImVec2(text_x, p0.y + (row_h - lsz.y) * 0.5f), lbl_col,
+                   r.label.c_str());
+    }
+
+    std::string val_disp =
+        r.is_action ? r.value_text
+                    : (is_focused && !r.disabled ? std::format("<  {}  >", r.value_text)
+                                                 : r.value_text);
+    const ImVec2 vsz =
+        bold ? bold->CalcTextSizeA(14.5f * scale, FLT_MAX, 0.0f, val_disp.c_str())
+             : ImGui::CalcTextSize(val_disp.c_str());
+    const float vx = p1.x - 16.0f * scale - vsz.x;
+    const float vy = p0.y + (row_h - vsz.y) * 0.5f;
+    const ImU32 val_col =
+        r.disabled ? kTextDim : (is_focused ? kTextPrimary : (r.is_modified ? kAccentFill : kTextMuted));
+    if (bold) {
+      mdl->AddText(bold, 14.5f * scale, ImVec2(vx, vy), val_col, val_disp.c_str());
+    }
+
+    float badge_right_x = vx - 12.0f * scale;
+    if (r.is_modified && !r.disabled) {
+      mdl->AddCircleFilled(ImVec2(badge_right_x, p0.y + row_h * 0.5f), 3.6f * scale, kAccentFill,
+                           10);
+      badge_right_x -= 14.0f * scale;
+    }
+    if (r.is_recommended) {
+      DrawBadgePill(mdl, ImVec2(badge_right_x, p0.y + row_h * 0.5f), true,
+                    es ? "RECOMENDADO" : "RECOMMENDED", kBadgeBg, kBadgeText, 0, mono,
+                    10.0f * scale, scale);
+    }
+
+    if (clicked && !r.disabled) {
+      settings_row_ = my_inter_idx;
+      if (r.is_action) {
+        if (r.on_press) r.on_press();
+      } else if (r.on_step) {
+        const float mx = ImGui::GetIO().MousePos.x;
+        if (is_focused && mx >= vx && mx < vx + vsz.x * 0.36f) {
+          r.on_step(-1);
+        } else {
+          r.on_step(1);
+        }
+      }
+    } else if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right) && !r.disabled &&
+               r.on_step) {
+      r.on_step(-1);
+    }
+
+    ImGui::Dummy(ImVec2(0.0f, 3.0f * scale));
+  }
+  ImGui::Dummy(ImVec2(0.0f, 0.0f));
+  ImGui::EndChild();
+
+  dl->AddRectFilled(ImVec2(right_x, top_y), ImVec2(right_x + right_w, top_y + body_h),
+                    IM_COL32(13, 19, 31, 218), 14.0f * scale);
+  dl->AddRect(ImVec2(right_x, top_y), ImVec2(right_x + right_w, top_y + body_h), kBorderSoft,
+              14.0f * scale);
+
+  ImGui::SetCursorScreenPos(ImVec2(right_x + 20.0f * scale, top_y + 20.0f * scale));
+  ImGui::BeginChild("##SettingsRight", ImVec2(right_w - 40.0f * scale, body_h - 40.0f * scale),
+                    false, ImGuiWindowFlags_NoBackground);
+  if (!interactive_indices.empty()) {
+    const auto& sel =
+        rows[static_cast<size_t>(interactive_indices[static_cast<size_t>(settings_row_)])];
+    const std::string eye =
+        sel.depends_on_label.empty()
+            ? sel.eyebrow
+            : std::format("{} - {}", sel.eyebrow, sel.depends_on_label);
+    if (mono) {
+      ImGui::PushFont(mono);
+      ImGui::TextColored(ImVec4(0.80f, 0.90f, 1.0f, 0.92f), "%s", eye.c_str());
+      ImGui::PopFont();
+    }
+    ImGui::Dummy(ImVec2(0.0f, 4.0f * scale));
+    if (bold) {
+      ImGui::PushFont(bold);
+      ImGui::SetWindowFontScale(1.30f);
+      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.98f, 1.0f, 1.0f));
+      ImGui::TextWrapped("%s", sel.label.c_str());
+      ImGui::PopStyleColor();
+      ImGui::SetWindowFontScale(1.0f);
+      ImGui::PopFont();
+    }
+    ImGui::Dummy(ImVec2(0.0f, 6.0f * scale));
+    if (regular) {
+      ImGui::PushFont(regular);
+      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.76f, 0.85f, 0.94f, 0.95f));
+      ImGui::TextWrapped("%s", sel.help.c_str());
+      ImGui::PopStyleColor();
+      ImGui::PopFont();
+    }
+
+    if (!sel.options.empty()) {
+      ImGui::Dummy(ImVec2(0.0f, 14.0f * scale));
+      if (mono) {
+        ImGui::PushFont(mono);
+        ImGui::TextColored(ImVec4(0.55f, 0.68f, 0.82f, 0.92f), "%s",
+                           es ? "OPCIONES  -  < > PARA CAMBIAR" : "OPTIONS  -  < > TO CHANGE");
+        ImGui::PopFont();
+      }
+      ImGui::Dummy(ImVec2(0.0f, 6.0f * scale));
+      ImDrawList* rdl = ImGui::GetWindowDrawList();
+      const float ow = right_w - 42.0f * scale;
+      for (int oi = 0; oi < static_cast<int>(sel.options.size()); ++oi) {
+        const auto& opt = sel.options[static_cast<size_t>(oi)];
+        const bool is_cur = (sel.current_opt == oi);
+        const ImVec2 op0 = ImGui::GetCursorScreenPos();
+        const float oh = 36.0f * scale;
+        const ImVec2 op1(op0.x + ow, op0.y + oh);
+        const std::string oid = std::format("##optpill_{}_{}", sel.id, oi);
+        const bool oclick = ImGui::InvisibleButton(oid.c_str(), ImVec2(ow, oh));
+        const bool ohov = ImGui::IsItemHovered();
+
+        if (is_cur) {
+          rdl->AddRectFilled(op0, op1, IM_COL32(28, 45, 70, 235), 8.0f * scale);
+          rdl->AddRect(op0, op1, kBorderAccent, 8.0f * scale, 0, 1.3f);
+        } else if (ohov) {
+          rdl->AddRectFilled(op0, op1, IM_COL32(22, 34, 52, 180), 8.0f * scale);
+          rdl->AddRect(op0, op1, kBorderSoft, 8.0f * scale, 0, 1.0f);
+        }
+
+        const ImVec2 rc(op0.x + 15.0f * scale, op0.y + oh * 0.5f);
+        rdl->AddCircle(rc, 5.8f * scale, is_cur ? kAccentFill : kTextDim, 14, 1.6f);
+        if (is_cur) {
+          rdl->AddCircleFilled(rc, 2.8f * scale, kAccentFill, 10);
+        }
+
+        float rx = op1.x - 8.0f * scale;
+        if (opt.is_default) {
+          float bw = 0.0f;
+          DrawBadgePill(rdl, ImVec2(rx, op0.y + oh * 0.5f), true,
+                        es ? "PREDETERMINADO" : "DEFAULT", IM_COL32(22, 32, 48, 220), kTextMuted,
+                        kTagBorder, mono, 9.0f * scale, scale, &bw);
+          rx -= bw + 6.0f * scale;
+        }
+        if (opt.recommended) {
+          float rw = 0.0f;
+          DrawBadgePill(rdl, ImVec2(rx, op0.y + oh * 0.5f), true,
+                        es ? "RECOMENDADO" : "RECOMMENDED", kBadgeBg, kBadgeText, 0, mono,
+                        9.0f * scale, scale, &rw);
+          rx -= rw + 6.0f * scale;
+        }
+
+        if (semibold) {
+          const float label_x0 = op0.x + 29.0f * scale;
+          const float max_label_w = std::max(32.0f * scale, rx - label_x0);
+          std::string lbl = opt.label;
+          ImVec2 tsz = semibold->CalcTextSizeA(13.0f * scale, FLT_MAX, 0.0f, lbl.c_str());
+          if (tsz.x > max_label_w && lbl.size() > 3u) {
+            while (lbl.size() > 3u) {
+              while (!lbl.empty() && (static_cast<unsigned char>(lbl.back()) & 0xC0u) == 0x80u) {
+                lbl.pop_back();
+              }
+              if (!lbl.empty()) {
+                lbl.pop_back();
+              }
+              const std::string cand = lbl + "...";
+              tsz = semibold->CalcTextSizeA(13.0f * scale, FLT_MAX, 0.0f, cand.c_str());
+              if (tsz.x <= max_label_w) {
+                lbl = cand;
+                break;
+              }
+            }
+          }
+          rdl->PushClipRect(ImVec2(label_x0, op0.y), ImVec2(label_x0 + max_label_w, op1.y), true);
+          rdl->AddText(semibold, 13.0f * scale,
+                       ImVec2(label_x0, op0.y + (oh - tsz.y) * 0.5f),
+                       is_cur ? kTextPrimary : kTextMuted, lbl.c_str());
+          rdl->PopClipRect();
+        }
+
+        if (oclick && !sel.disabled && sel.on_set_opt) {
+          sel.on_set_opt(oi);
+        }
+        ImGui::Dummy(ImVec2(0.0f, 4.0f * scale));
+      }
+    }
+  }
+  ImGui::Dummy(ImVec2(0.0f, 0.0f));
   ImGui::EndChild();
 }
 
@@ -1859,9 +3044,29 @@ void LauncherHubDialog::DrawFooterBar(float w, float h, float scale, bool es, Im
     dl->AddText(mono, 12.0f * scale, ImVec2(44.0f * scale, fy), kTextDim,
                 "APPLEHEAD RE-EXPERIENCE - " APPLEHEAD_VERSION_STR);
   }
-  const char* hints = es ? "[Enter] Jugar   -   [Q / E] Secciones   -   [Esc] Salir"
-                         : "[Enter] Play   -   [Q / E] Sections   -   [Esc] Exit";
-  if (semibold) {
+  const auto fam = applehead::nui::GetControllerGlyphFamily();
+  const bool swap_ab = (fam == applehead::nui::ControllerGlyphFamily::kNintendo) &&
+                       cb_.get_nintendo_swap_ab && cb_.get_nintendo_swap_ab();
+  const char* hints = nullptr;
+  if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
+    hints = es ? "[Cruceta] Navegar   [X] Cambiar   [Cuadrado] Restablecer   [Circulo] Atras"
+               : "[D-Pad] Navigate   [X] Change   [Square] Reset   [Circle] Back";
+  } else if (fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
+    hints = es ? (swap_ab
+                      ? "[Cruceta] Navegar   [A] Cambiar   [Y] Restablecer   [B] Atras"
+                      : "[Cruceta] Navegar   [B] Cambiar   [X] Restablecer   [A] Atras")
+               : (swap_ab
+                      ? "[D-Pad] Navigate   [A] Change   [Y] Reset   [B] Back"
+                      : "[D-Pad] Navigate   [B] Change   [X] Reset   [A] Back");
+  } else if (fam == applehead::nui::ControllerGlyphFamily::kXbox ||
+             fam == applehead::nui::ControllerGlyphFamily::kGeneric) {
+    hints = es ? "[Cruceta] Navegar   [A] Cambiar   [X] Restablecer   [B] Atras"
+               : "[D-Pad] Navigate   [A] Change   [X] Reset   [B] Back";
+  } else {
+    hints = es ? "[Flechas] Navegar   [Enter] Cambiar   [F] Restablecer   [Esc] Atras"
+               : "[Arrows] Navigate   [Enter] Change   [F] Reset   [Esc] Back";
+  }
+  if (semibold && hints) {
     const ImVec2 hsz = semibold->CalcTextSizeA(13.0f * scale, FLT_MAX, 0.0f, hints);
     dl->AddText(semibold, 13.0f * scale, ImVec2(w - 44.0f * scale - hsz.x, fy - 1.0f * scale),
                 kTextMuted, hints);

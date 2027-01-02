@@ -50,14 +50,14 @@ Cada release en GitHub debe publicarse como archivo **`.zip` portable** (nunca `
 
 ```text
 AppleheadReExperience-vX.Y.Z-win64.zip
-├── AppleheadReExperience.exe
-├── rexapp.dll / rexbase.dll / rexfilesystem.dll / rexgpu*.dll / ... (DLLs de runtime ReXGlue + SDL3)
-├── recomplauncher.json          (cuando --prepare esté implementado)
-├── README.txt / README.md       (incluye requisito: Kinect for Windows Runtime v1.8 x64 si usas sensor real)
-├── LICENSE
-├── ADDITIONAL-TERMS.md
-├── THIRD_PARTY_NOTICES.md
-└── licenses/                    (avisos LGPL/BSD/Apache/MIT de dependencias de terceros)
++---- AppleheadReExperience.exe
++---- rexapp.dll / rexbase.dll / rexfilesystem.dll / rexgpu*.dll / ... (DLLs de runtime ReXGlue + SDL3)
++---- recomplauncher.json          (cuando --prepare esté implementado)
++---- README.txt / README.md       (incluye requisito: Kinect for Windows Runtime v1.8 x64 si usas sensor real)
++---- LICENSE
++---- ADDITIONAL-TERMS.md
++---- THIRD_PARTY_NOTICES.md
++---- licenses/                    (avisos LGPL/BSD/Apache/MIT de dependencias de terceros)
 ```
 
 ---

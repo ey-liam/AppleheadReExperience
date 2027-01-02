@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <format>
 
+#include <rex/kernel/object/notification_broadcaster.h>
+#include <rex/kernel/title_runtime.h>
 #include <rex/ui/dialog.h>
 #include <rex/ui/style.h>
 
@@ -97,7 +99,7 @@ void AppleheadModalOverlays::Clear() {
   cb_ = {};
 }
 
-void AppleheadModalOverlays::SetModalOpen(bool kinect_open, bool credits_open) {
+void AppleheadModalOverlays::SetModalOpen(bool kinect_open, bool credits_open, bool from_game_guide) {
   const bool want_block = kinect_open || credits_open;
   if (want_block && !holding_ui_block_ && input_) {
     input_->AcquireUIBlock();
@@ -106,8 +108,20 @@ void AppleheadModalOverlays::SetModalOpen(bool kinect_open, bool credits_open) {
     input_->ReleaseUIBlock();
     holding_ui_block_ = false;
   }
+  if (kinect_open && from_game_guide && !guide_ui_notified_) {
+    guide_ui_notified_ = true;
+    if (auto* rt = REX_RUNTIME()) {
+      rt->GetNotificationBroadcaster().BroadcastNotification(0x00000009u, 1u);
+    }
+  } else if (!kinect_open && guide_ui_notified_) {
+    guide_ui_notified_ = false;
+    if (auto* rt = REX_RUNTIME()) {
+      rt->GetNotificationBroadcaster().BroadcastNotification(0x00000009u, 0u);
+    }
+  }
   kinect_tuner_open_ = kinect_open;
   credits_open_ = credits_open;
+  applehead::nui::SetPreviewCaptureEnabled(kinect_open);
   if (input_) {
     if (auto st = input_->GetStateForUI(0)) {
       prev_pad_buttons_ = st->buttons;
@@ -115,9 +129,9 @@ void AppleheadModalOverlays::SetModalOpen(bool kinect_open, bool credits_open) {
   }
 }
 
-void AppleheadModalOverlays::OpenKinectTuner() {
+void AppleheadModalOverlays::OpenKinectTuner(bool from_game_guide) {
   show_depth_view_ = false;
-  SetModalOpen(true, false);
+  SetModalOpen(true, false, from_game_guide);
 }
 
 void AppleheadModalOverlays::OpenRecompCredits() {
@@ -155,8 +169,12 @@ void AppleheadModalOverlays::DrawKinectTuner(ImGuiIO& io, bool es) {
     }
   }
 
+  const bool swap_ab =
+      (applehead::nui::GetControllerGlyphFamily() == applehead::nui::ControllerGlyphFamily::kNintendo) &&
+      applehead::nui::GetNintendoSwapAB();
+  const rex::u16 back_mask = swap_ab ? rex::hid::kPadA : rex::hid::kPadB;
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
-      (pad_pressed & rex::hid::kPadB) != 0 ||
+      (pad_pressed & back_mask) != 0 ||
       (pad_pressed & rex::hid::kPadBack) != 0) {
     CloseAll();
     return;
@@ -543,14 +561,20 @@ void AppleheadModalOverlays::DrawRecompCredits(ImGuiIO& io, bool es) {
     }
   }
 
+  const bool swap_ab =
+      (applehead::nui::GetControllerGlyphFamily() == applehead::nui::ControllerGlyphFamily::kNintendo) &&
+      applehead::nui::GetNintendoSwapAB();
+  const rex::u16 confirm_mask = swap_ab ? rex::hid::kPadB : rex::hid::kPadA;
+  const rex::u16 back_mask = swap_ab ? rex::hid::kPadA : rex::hid::kPadB;
+
   if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
-      (pad_pressed & rex::hid::kPadB) != 0) {
+      (pad_pressed & back_mask) != 0) {
     CloseAll();
     return;
   }
   if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
       ImGui::IsKeyPressed(ImGuiKey_Space, false) ||
-      (pad_pressed & rex::hid::kPadA) != 0 ||
+      (pad_pressed & confirm_mask) != 0 ||
       (pad_pressed & rex::hid::kPadStart) != 0) {
     CloseAll();
     if (cb_.continue_original_credits) {
@@ -660,6 +684,8 @@ void AppleheadModalOverlays::DrawRecompCredits(ImGuiIO& io, bool es) {
                  "Diligent Graphics & Omar Cornut - Cross-platform Vulkan backend & overlay UI.");
     credit_entry("RecompLauncher SDK (elripalda/RecompLauncher)",
                  "elripalda - RecompLauncher manifest specification & Easy Setup standard.");
+    credit_entry("RecompAchievements (elripalda/RecompAchievements)",
+                 "elripalda - Native Xbox 360 achievement unlock & quiet-toast bridge over RecompLauncher.");
     credit_entry("Microsoft Kinect for Windows SDK / Runtime v1.8",
                  "Microsoft Corporation - Host Kinect10.dll sensor & skeleton runtime.");
 

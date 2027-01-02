@@ -23,7 +23,7 @@ class AppleheadModalOverlays {
   void Bind(rex::ui::IUISystem* ui, rex::hid::IInputSystem* input, OverlayCallbacks callbacks);
   void Clear();
 
-  void OpenKinectTuner();
+  void OpenKinectTuner(bool from_game_guide = false);
   void OpenRecompCredits();
   void CloseAll();
 
@@ -34,7 +34,7 @@ class AppleheadModalOverlays {
   void Draw(ImGuiIO& io);
 
  private:
-  void SetModalOpen(bool kinect_open, bool credits_open);
+  void SetModalOpen(bool kinect_open, bool credits_open, bool from_game_guide = false);
   void DrawKinectTuner(ImGuiIO& io, bool es);
   void DrawRecompCredits(ImGuiIO& io, bool es);
 
@@ -45,6 +45,7 @@ class AppleheadModalOverlays {
   bool kinect_tuner_open_ = false;
   bool credits_open_ = false;
   bool holding_ui_block_ = false;
+  bool guide_ui_notified_ = false;
   bool show_depth_view_ = false;
   float credits_scroll_y_ = 0.0f;
   bool credits_manual_scroll_ = false;

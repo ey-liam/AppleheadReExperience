@@ -1,6 +1,7 @@
 #include "shape360_menu_mod.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -20,6 +21,7 @@
 #include <rex/memory/mapped_ptr.h>
 #include <rex/ppc/hook.h>
 
+#include "applehead_gfx_hooks.h"
 #include "generated/default/AppleheadReExperience_funcs.h"
 #include "kinect_nui_bridge.h"
 #include "mod_manager.h"
@@ -29,6 +31,7 @@ REX_EXTERN(__imp__sub_8255C828);
 REX_EXTERN(__imp__sub_8255DF48);
 REX_EXTERN(__imp__sub_825570E0);
 REX_EXTERN(__imp__sub_82557058);
+REX_EXTERN(__imp__sub_82556D70);
 REX_EXTERN(__imp__sub_82DCCB50);
 REX_EXTERN(__imp__sub_82DCA9D0);
 REX_EXTERN(__imp__sub_82DC88C8);
@@ -82,7 +85,7 @@ std::string ReadGearString(u8* base, u32 str_obj) {
   if (!IsValidGuestPtr(hdr)) return {};
   const char* s = rex::memory::GuestPtr<const char*>(base, hdr + 12u);
   std::string out;
-  for (int i = 0; i < 128 && s[i] != '\0'; ++i) {
+  for (int i = 0; i < 512 && s[i] != '\0'; ++i) {
     out.push_back(s[i]);
   }
   return out;
@@ -363,11 +366,59 @@ struct EngineMenuState {
   std::atomic<bool> native_opciones_active{false};
   std::atomic<bool> ext_opciones_hovered{false};
   std::atomic<float> ext_opciones_progress{0.0f};
-  std::atomic<float> opciones_norm_x{0.297f};
-  std::atomic<float> opciones_norm_y{0.595f};
+  std::atomic<float> opciones_norm_x{0.342f};
+  std::atomic<float> opciones_norm_y{0.550f};
+  std::atomic<bool> has_button_transforms{false};
+  std::atomic<bool> logged_opciones_proj{false};
   std::atomic<int64_t> carousel_last_tick_ms{0};
+  std::atomic<int64_t> main_menu_last_tick_ms{0};
   std::atomic<bool> pending_carousel_confirm{false};
   std::atomic<bool> pending_original_credits{false};
+
+  std::mutex dm_mtx;
+  struct TrackedZone {
+    u32 zone_addr = 0u;
+    u32 st_obj = 0u;
+    u32 fe_addr = 0u;
+    std::string loc_key;
+    bool state5 = false;
+    bool is_right = false;
+    bool is_scroll_zone = false;
+    bool is_back_zone = false;
+    bool hidden = false;
+    std::array<u32, 4> child_zones{};
+    u32 child_count = 0u;
+    bool is_child_zone = false;
+    float elev_deg = 0.0f;
+    float half_span_deg = 0.0f;
+    float screen_nx = 0.5f;
+    float screen_ny = 0.5f;
+    int64_t last_seen_ms = 0;
+  };
+  std::vector<TrackedZone> tracked_zones;
+  u32 focused_zone = 0u;
+  u32 pending_confirm_zone = 0u;
+  bool pending_confirm_side = false;
+  int64_t pending_confirm_start_ms = 0;
+  int64_t pending_confirm_until_ms = 0;
+  u32 pending_back_zone = 0u;
+  bool pending_back_side = false;
+  int64_t pending_back_start_ms = 0;
+  int64_t pending_back_until_ms = 0;
+  int pending_scroll_dir = 0;
+  int64_t pending_scroll_until_ms = 0;
+  u32 last_any_carousel_addr = 0u;
+  int64_t last_any_carousel_ms = 0;
+  int64_t carousel_first_seen_ms = 0;
+  int64_t last_any_menu_seen_ms = 0;
+  int64_t main_menu_stable_since_ms = 0;
+  int64_t last_back_action_ms = 0;
+  int64_t pending_any_carousel_confirm_until_ms = 0;
+  int64_t last_direct_input_ms = 0;
+  bool direct_nav_ui_suppressed = false;
+  bool focus_from_mouse = false;
+  std::atomic<bool> atomic_direct_nav_active{false};
+  std::atomic<bool> atomic_has_back_zone{false};
 };
 
 int64_t SteadyNowMs() {
@@ -379,6 +430,14 @@ int64_t SteadyNowMs() {
 EngineMenuState& State() {
   static EngineMenuState s;
   return s;
+}
+
+bool IsMainMenuCurrentlyTicking(const EngineMenuState& st, int64_t now_ms) {
+  const int64_t last_tick = st.main_menu_last_tick_ms.load(std::memory_order_acquire);
+  const int64_t car_tick = st.carousel_last_tick_ms.load(std::memory_order_acquire);
+  const bool car_active = (car_tick > 0 && (now_ms - car_tick) < 250);
+  return st.native_opciones_active.load(std::memory_order_acquire) &&
+         !car_active && last_tick > 0 && (now_ms - last_tick) < 250;
 }
 
 thread_local int tl_carousel_loc_override_stage = 0;
@@ -701,6 +760,7 @@ void DeactivateAllSpawned(PPCContext& ctx, u8* base, EngineMenuState& st) {
   st.tour_btn = {};
   st.coop_btn = {};
   st.update_ticks = 0;
+  st.main_menu_last_tick_ms.store(0, std::memory_order_release);
   st.native_opciones_active.store(false, std::memory_order_release);
 }
 
@@ -1131,26 +1191,37 @@ void SetMenuLanguageCode(const std::string& lang_code) {
   st.menu_lang_code = lang_code.empty() ? "en" : lang_code;
 }
 
-void LoadMenuPatches(const std::filesystem::path& exe_dir) {
+void LoadMenuPatches(const std::filesystem::path& exe_dir,
+                     const std::filesystem::path& data_dir) {
   auto& st = State();
   std::lock_guard<std::mutex> lk(st.mtx);
   st.text_overrides.clear();
   st.button_transforms.clear();
   st.custom_buttons.clear();
 
+  std::error_code ec;
   const auto cfg_patch = exe_dir / "config" / "menu_patches.toml";
-  if (std::filesystem::exists(cfg_patch)) {
+  if (std::filesystem::exists(cfg_patch, ec)) {
     ParseMenuPatchesToml(cfg_patch, st);
   }
 
-  const auto mods = applehead::mods::ScanMods(exe_dir);
+  if (!data_dir.empty() && data_dir != exe_dir) {
+    const auto data_cfg_patch = data_dir / "config" / "menu_patches.toml";
+    if (std::filesystem::exists(data_cfg_patch, ec)) {
+      ParseMenuPatchesToml(data_cfg_patch, st);
+    }
+  }
+
+  const auto& mod_root = data_dir.empty() ? exe_dir : data_dir;
+  const auto mods = applehead::mods::ScanMods(mod_root);
   for (const auto& m : mods) {
     if (!m.enabled) continue;
     const auto mp = m.root_path / "menu_patches.toml";
-    if (std::filesystem::exists(mp)) {
+    if (std::filesystem::exists(mp, ec)) {
       ParseMenuPatchesToml(mp, st);
     }
   }
+  st.has_button_transforms.store(!st.button_transforms.empty(), std::memory_order_release);
 
   REXLOG_INFO(
       "Shape360MenuMod: active patches -> {} text_overrides, {} button_transforms, {} custom_buttons",
@@ -1251,6 +1322,9 @@ void OnCircularTriggerUpdatePost(PPCContext& ctx, u8* base, u32 cte_addr, u32 dt
 
   if (st.active_cte != cte_addr) return;
   ++st.update_ticks;
+  if (!st.spawned.empty()) {
+    st.main_menu_last_tick_ms.store(SteadyNowMs(), std::memory_order_release);
+  }
 
   auto read_pos = [base](NativeButtonInfo& b) {
     if (IsValidGuestPtr(b.fe_addr)) {
@@ -1263,34 +1337,36 @@ void OnCircularTriggerUpdatePost(PPCContext& ctx, u8* base, u32 cte_addr, u32 dt
   read_pos(st.tour_btn);
   read_pos(st.coop_btn);
 
-  std::vector<ButtonTransformPatch> transforms_copy;
-  {
-    std::lock_guard<std::mutex> lk(st.mtx);
-    transforms_copy = st.button_transforms;
-  }
-  for (const auto& bt : transforms_copy) {
-    NativeButtonInfo* target = nullptr;
-    if (bt.match == "@MAIN_CTRL_MJSCHOOL") target = &st.school_btn;
-    else if (bt.match == "@MAIN_CTRL_TOUR") target = &st.tour_btn;
-    else if (bt.match == "@MAIN_CTRL_COOP") target = &st.coop_btn;
-    if (!target || !IsValidGuestPtr(target->fe_addr)) continue;
+  if (st.has_button_transforms.load(std::memory_order_relaxed)) {
+    std::vector<ButtonTransformPatch> transforms_copy;
+    {
+      std::lock_guard<std::mutex> lk(st.mtx);
+      transforms_copy = st.button_transforms;
+    }
+    for (const auto& bt : transforms_copy) {
+      NativeButtonInfo* target = nullptr;
+      if (bt.match == "@MAIN_CTRL_MJSCHOOL") target = &st.school_btn;
+      else if (bt.match == "@MAIN_CTRL_TOUR") target = &st.tour_btn;
+      else if (bt.match == "@MAIN_CTRL_COOP") target = &st.coop_btn;
+      if (!target || !IsValidGuestPtr(target->fe_addr)) continue;
 
-    if (!target->patched_text) {
-      if (!bt.title.empty() && IsValidGuestPtr(target->title_tf)) {
-        SetFireTextFieldText(ctx, base, target->title_tf, bt.title);
+      if (!target->patched_text) {
+        if (!bt.title.empty() && IsValidGuestPtr(target->title_tf)) {
+          SetFireTextFieldText(ctx, base, target->title_tf, bt.title);
+        }
+        if (!bt.subtitle.empty() && IsValidGuestPtr(target->desc_tf)) {
+          SetFireTextFieldText(ctx, base, target->desc_tf, bt.subtitle);
+        }
+        target->patched_text = true;
       }
-      if (!bt.subtitle.empty() && IsValidGuestPtr(target->desc_tf)) {
-        SetFireTextFieldText(ctx, base, target->desc_tf, bt.subtitle);
+      if (bt.hidden) {
+        Wr32(base, target->fe_addr + 984u, 0u);
       }
-      target->patched_text = true;
-    }
-    if (bt.hidden) {
-      Wr32(base, target->fe_addr + 984u, 0u);
-    }
-    if (bt.offset_x != 0.0f || bt.offset_y != 0.0f || bt.offset_z != 0.0f || bt.scale > 0.05f) {
-      ApplyWorldMatrix(ctx, base, target->fe_addr, target->fe_addr,
-                       target->pos_x + bt.offset_x, target->pos_y + bt.offset_y,
-                       target->pos_z + bt.offset_z, bt.scale);
+      if (bt.offset_x != 0.0f || bt.offset_y != 0.0f || bt.offset_z != 0.0f || bt.scale > 0.05f) {
+        ApplyWorldMatrix(ctx, base, target->fe_addr, target->fe_addr,
+                         target->pos_x + bt.offset_x, target->pos_y + bt.offset_y,
+                         target->pos_z + bt.offset_z, bt.scale);
+      }
     }
   }
 
@@ -1312,6 +1388,22 @@ void OnCircularTriggerUpdatePost(PPCContext& ctx, u8* base, u32 cte_addr, u32 dt
       tz = st.school_btn.pos_z + btn.offset_z;
       btn.hovered = ext_hov;
       btn.dwell_progress = ext_prog;
+      float pnx = 0.0f;
+      float pny = 0.0f;
+      if (applehead::gfx::ProjectWorldPointToScreen(tx, ty, tz, pnx, pny) && pnx >= 0.18f &&
+          pnx <= 0.48f && pny >= 0.44f && pny <= 0.68f) {
+        const float adj_x = std::clamp(pnx + 0.045f, 0.28f, 0.36f);
+        const float adj_y = std::clamp(pny + 0.055f, 0.52f, 0.60f);
+        st.opciones_norm_x.store(adj_x, std::memory_order_relaxed);
+        st.opciones_norm_y.store(adj_y, std::memory_order_relaxed);
+        if (!st.logged_opciones_proj.exchange(true, std::memory_order_relaxed)) {
+          REXLOG_INFO("Shape360MenuMod: projected OPCIONES screen center=({:.3f}, {:.3f})", adj_x,
+                      adj_y);
+        }
+      } else {
+        st.opciones_norm_x.store(0.342f, std::memory_order_relaxed);
+        st.opciones_norm_y.store(0.555f, std::memory_order_relaxed);
+      }
     } else if (!btn.has_explicit_pos) {
       const auto& anchor = (btn.template_side == "right") ? st.coop_btn : st.school_btn;
       tx = anchor.pos_x + btn.offset_x;
@@ -1420,54 +1512,108 @@ bool TryApplyLocalizationOverride(PPCContext& ctx, u8* base, u32 out_gear_str,
   return true;
 }
 
+std::string RewriteDynamicPromptText(std::string_view raw_text) {
+  if (raw_text.empty()) return {};
+  std::string lo;
+  lo.reserve(raw_text.size());
+  for (unsigned char c : raw_text) {
+    if (c < 0x80u) {
+      lo.push_back(static_cast<char>(std::tolower(c)));
+    } else {
+      lo.push_back('?');
+    }
+  }
+
+  const bool has_hand_es =
+      lo.find("mueve") != std::string::npos || lo.find("mano") != std::string::npos ||
+      lo.find("saluda") != std::string::npos || lo.find("agita") != std::string::npos;
+  const bool has_hand_en =
+      lo.find("wave") != std::string::npos || lo.find("move") != std::string::npos ||
+      lo.find("hand") != std::string::npos;
+
+  const auto fam = applehead::nui::GetControllerGlyphFamily();
+  if (has_hand_es && lo.find("empezar") != std::string::npos) {
+    if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
+      return "Pulsa X o mueve la mano\npara EMPEZAR.";
+    }
+    if (fam == applehead::nui::ControllerGlyphFamily::kXbox ||
+        fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
+      return "Pulsa A o mueve la mano\npara EMPEZAR.";
+    }
+    return "Pulsa ENTER o mueve la mano\npara EMPEZAR.";
+  }
+  if (has_hand_en && lo.find("start") != std::string::npos) {
+    if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
+      return "Press X or wave your hand\nto START.";
+    }
+    if (fam == applehead::nui::ControllerGlyphFamily::kXbox ||
+        fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
+      return "Press A or wave your hand\nto START.";
+    }
+    return "Press ENTER or wave your hand\nto START.";
+  }
+  if (has_hand_es && (lo.find("salt") != std::string::npos ||
+                      lo.find("omitir") != std::string::npos ||
+                      lo.find("pasar") != std::string::npos)) {
+    if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
+      return "Pulsa X o mueve la mano\npara SALTAR.";
+    }
+    if (fam == applehead::nui::ControllerGlyphFamily::kXbox ||
+        fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
+      return "Pulsa A o mueve la mano\npara SALTAR.";
+    }
+    return "Pulsa ENTER o mueve la mano\npara SALTAR.";
+  }
+  if (has_hand_en && lo.find("skip") != std::string::npos) {
+    if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
+      return "Press X or wave your hand\nto SKIP.";
+    }
+    if (fam == applehead::nui::ControllerGlyphFamily::kXbox ||
+        fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
+      return "Press A or wave your hand\nto SKIP.";
+    }
+    return "Press ENTER or wave your hand\nto SKIP.";
+  }
+  if (lo.find("configurador") != std::string::npos && lo.find("kinect") != std::string::npos &&
+      fam != applehead::nui::ControllerGlyphFamily::kXbox) {
+    if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
+      return "CONFIGURADOR DE KINECT [TRIANGULO]";
+    }
+    if (fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
+      return "CONFIGURADOR DE KINECT [X / Y]";
+    }
+    return "CONFIGURADOR DE KINECT [TECLA Y]";
+  }
+  if (lo.find("kinect") != std::string::npos && lo.find("tuner") != std::string::npos &&
+      fam != applehead::nui::ControllerGlyphFamily::kXbox) {
+    if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
+      return "LAUNCH KINECT TUNER [TRIANGLE]";
+    }
+    if (fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
+      return "LAUNCH KINECT TUNER [X / Y]";
+    }
+    return "LAUNCH KINECT TUNER [Y KEY]";
+  }
+  return {};
+}
+
 void PostProcessLocalizedString(PPCContext& ctx, u8* base, u32 out_gear_str) {
   if (!IsValidGuestPtr(out_gear_str)) return;
   const std::string s = ReadGearString(base, out_gear_str);
   if (s.empty()) return;
 
-  std::string replacement;
-  const auto fam = applehead::nui::GetControllerGlyphFamily();
-  if (s.find("Mueve") != std::string::npos && s.find("EMPEZAR") != std::string::npos) {
-    if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
-      replacement = "Pulsa X o mueve la mano\npara EMPEZAR.";
-    } else if (fam == applehead::nui::ControllerGlyphFamily::kXbox ||
-               fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
-      replacement = "Pulsa A o mueve la mano\npara EMPEZAR.";
-    } else {
-      replacement = "Pulsa ENTER o mueve la mano\npara EMPEZAR.";
-    }
-  } else if ((s.find("Wave") != std::string::npos || s.find("Move") != std::string::npos) &&
-             s.find("START") != std::string::npos) {
-    if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
-      replacement = "Press X or wave your hand\nto START.";
-    } else if (fam == applehead::nui::ControllerGlyphFamily::kXbox ||
-               fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
-      replacement = "Press A or wave your hand\nto START.";
-    } else {
-      replacement = "Press ENTER or wave your hand\nto START.";
-    }
-  } else if (s.find("CONFIGURADOR") != std::string::npos &&
-             s.find("KINECT") != std::string::npos &&
-             fam != applehead::nui::ControllerGlyphFamily::kXbox) {
-    if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
-      replacement = "CONFIGURADOR DE KINECT [TRIANGULO]";
-    } else if (fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
-      replacement = "CONFIGURADOR DE KINECT [X / Y]";
-    } else {
-      replacement = "CONFIGURADOR DE KINECT [TECLA Y]";
-    }
-  } else if (s.find("KINECT") != std::string::npos &&
-             s.find("TUNER") != std::string::npos &&
-             fam != applehead::nui::ControllerGlyphFamily::kXbox) {
-    if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
-      replacement = "LAUNCH KINECT TUNER [TRIANGLE]";
-    } else if (fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
-      replacement = "LAUNCH KINECT TUNER [X / Y]";
-    } else {
-      replacement = "LAUNCH KINECT TUNER [Y KEY]";
+  if (applehead::nui::GetLogMenuButtons()) {
+    static std::mutex mtx;
+    static std::set<std::string> seen;
+    if (seen.size() < 160u) {
+      std::lock_guard<std::mutex> lk(mtx);
+      if (seen.insert(s).second) {
+        REXLOG_INFO("SHAPE360_LOC_STR: '{}'", s);
+      }
     }
   }
 
+  const std::string replacement = RewriteDynamicPromptText(s);
   if (!replacement.empty()) {
     {
       ScopedPpcFrame frame(ctx, base);
@@ -1476,6 +1622,56 @@ void PostProcessLocalizedString(PPCContext& ctx, u8* base, u32 out_gear_str) {
     }
     WriteGearStringCStr(ctx, base, out_gear_str, replacement);
   }
+}
+
+bool RunGearStringToFireWStringHook(PPCContext& ctx, u8* base, u32 out_wstr, u32 in_gear_str) {
+  if (!IsValidGuestPtr(in_gear_str)) return false;
+  const std::string s = ReadGearString(base, in_gear_str);
+  if (s.empty()) return false;
+
+  if (applehead::nui::GetLogMenuButtons()) {
+    static std::mutex mtx;
+    static std::set<std::string> seen;
+    if (seen.size() < 160u) {
+      std::lock_guard<std::mutex> lk(mtx);
+      if (seen.insert(s).second) {
+        REXLOG_INFO("SHAPE360_GEAR_TO_WSTR: '{}'", s);
+      }
+    }
+  }
+
+  const std::string replacement = RewriteDynamicPromptText(s);
+  if (replacement.empty()) return false;
+
+  PPCContext saved = ctx;
+  const u32 old_sp = ctx.r1.u32;
+  const u32 new_sp = (old_sp - 512u) & ~15u;
+  Wr32(base, new_sp, old_sp);
+  ctx.r1.u32 = new_sp;
+  const u32 gs_addr = new_sp + 128u;
+  const u32 cstr_addr = new_sp + 160u;
+  const size_t n = std::min<size_t>(replacement.size(), 240u);
+  std::memcpy(base + cstr_addr, replacement.data(), n);
+  base[cstr_addr + n] = '\0';
+  Wr32(base, gs_addr + 0u, 0u);
+  Wr32(base, gs_addr + 4u, 0u);
+  Wr32(base, gs_addr + 8u, 0u);
+
+  ctx.r3.u64 = gs_addr;
+  ctx.r4.u64 = cstr_addr;
+  __imp__sub_83003388(ctx, base);
+
+  ctx.r3.u64 = out_wstr;
+  ctx.r4.u64 = gs_addr;
+  __imp__sub_82556D70(ctx, base);
+  const rex::u64 res_r3 = ctx.r3.u64;
+
+  ctx.r3.u64 = gs_addr + 4u;
+  __imp__sub_822ABF10(ctx, base);
+
+  ctx = saved;
+  ctx.r3.u64 = res_r3;
+  return true;
 }
 
 bool TryHandleCarouselGetCount(u8* base, u32 carousel_addr, u32& out_count) {
@@ -1631,18 +1827,770 @@ void SetNativeOpcionesInteraction(bool hovered, float dwell_progress) {
                                  std::memory_order_relaxed);
 }
 
+void GetNativeOpcionesScreenCenter(float& out_nx, float& out_ny) {
+  auto& st = State();
+  out_nx = st.opciones_norm_x.load(std::memory_order_relaxed);
+  out_ny = st.opciones_norm_y.load(std::memory_order_relaxed);
+}
+
 bool IsPointOverNativeOpciones(float cursor_nx, float cursor_ny) {
   auto& st = State();
-  if (!st.native_opciones_active.load(std::memory_order_acquire)) return false;
+  if (!IsMainMenuCurrentlyTicking(st, SteadyNowMs())) return false;
   const float cx = st.opciones_norm_x.load(std::memory_order_relaxed);
   const float cy = st.opciones_norm_y.load(std::memory_order_relaxed);
-  return std::fabs(cursor_nx - cx) <= 0.145f && std::fabs(cursor_ny - cy) <= 0.075f;
+  return std::fabs(cursor_nx - cx) <= 0.165f && std::fabs(cursor_ny - cy) <= 0.085f;
 }
 
 bool TryClickNativeMainMenuButton(float cursor_nx, float cursor_ny) {
   if (!IsPointOverNativeOpciones(cursor_nx, cursor_ny)) return false;
   ExecuteButtonAction("open_native_options");
   return true;
+}
+
+namespace {
+
+constexpr u32 kSentinelOpciones = 0xFFFFFF01u;
+
+void ComputeZoneAnglesAndSide(float a_in, float b_in, bool has_fe, float fe_x, bool& out_is_right,
+                              float& out_elev_deg, float& out_half_span_deg) {
+  auto norm360 = [](float v) {
+    while (v < 0.0f) v += 360.0f;
+    while (v >= 360.0f) v -= 360.0f;
+    return v;
+  };
+  float a = norm360(a_in);
+  float b = norm360(b_in);
+  if (std::fabs(b - a) > 180.0f) {
+    if (a < b) a += 360.0f;
+    else b += 360.0f;
+  }
+  const float mid360 = norm360(0.5f * (a + b));
+  if (mid360 > 95.0f && mid360 < 265.0f) {
+    out_is_right = false;
+  } else if (mid360 < 85.0f || mid360 > 275.0f) {
+    out_is_right = true;
+  } else {
+    out_is_right = has_fe ? (fe_x >= 0.0f) : true;
+  }
+
+  if (!out_is_right) {
+    float elev = mid360 - 180.0f;
+    while (elev > 180.0f) elev -= 360.0f;
+    while (elev <= -180.0f) elev += 360.0f;
+    out_elev_deg = elev;
+  } else {
+    float ang = mid360;
+    if (ang >= 180.0f) ang -= 360.0f;
+    out_elev_deg = -ang;
+  }
+  out_half_span_deg = 0.5f * std::fabs(b - a);
+}
+
+void PruneTrackedZonesLocked(EngineMenuState& st, int64_t now_ms) {
+  st.tracked_zones.erase(
+      std::remove_if(st.tracked_zones.begin(), st.tracked_zones.end(),
+                     [now_ms](const EngineMenuState::TrackedZone& z) {
+                       return (now_ms - z.last_seen_ms) > 250;
+                     }),
+      st.tracked_zones.end());
+
+  if (st.pending_confirm_zone != 0u) {
+    bool alive = false;
+    for (const auto& z : st.tracked_zones) {
+      if (z.zone_addr == st.pending_confirm_zone) {
+        alive = true;
+        break;
+      }
+    }
+    if (now_ms >= st.pending_confirm_until_ms ||
+        (!alive && (now_ms - st.pending_confirm_start_ms) > 120)) {
+      st.pending_confirm_zone = 0u;
+    }
+  }
+  if (st.pending_back_zone != 0u) {
+    bool alive = false;
+    for (const auto& z : st.tracked_zones) {
+      if (z.zone_addr == st.pending_back_zone) {
+        alive = true;
+        break;
+      }
+    }
+    if (now_ms >= st.pending_back_until_ms ||
+        (!alive && (now_ms - st.pending_back_start_ms) > 120)) {
+      st.pending_back_zone = 0u;
+    }
+  }
+  if (st.pending_scroll_dir != 0 && now_ms >= st.pending_scroll_until_ms) {
+    st.pending_scroll_dir = 0;
+  }
+}
+
+void ReclassifyTrackedZonesLocked(EngineMenuState& st, int64_t now_ms) {
+  const bool carousel_alive =
+      (st.last_any_carousel_ms > 0 && (now_ms - st.last_any_carousel_ms) < 260) ||
+      IsOptionsCarouselActive();
+  if (carousel_alive) {
+    if (st.carousel_first_seen_ms == 0) {
+      st.carousel_first_seen_ms = now_ms;
+    }
+  } else {
+    st.carousel_first_seen_ms = 0;
+  }
+
+  for (auto& z : st.tracked_zones) {
+    z.is_child_zone = false;
+  }
+  for (const auto& p : st.tracked_zones) {
+    for (u32 i = 0u; i < p.child_count; ++i) {
+      for (auto& c : st.tracked_zones) {
+        if (c.zone_addr == p.child_zones[i]) {
+          c.is_child_zone = true;
+        }
+      }
+    }
+  }
+
+  const bool main_menu = IsMainMenuCurrentlyTicking(st, now_ms);
+
+  int left_normals = 0;
+  int right_normals = 0;
+  for (auto& z : st.tracked_zones) {
+    z.is_scroll_zone =
+        (z.half_span_deg > 16.0f) ||
+        (carousel_alive && z.is_right && std::fabs(z.elev_deg) > 34.0f);
+    if (!z.state5 && !z.hidden && !z.is_scroll_zone && !z.is_child_zone) {
+      if (z.is_right) ++right_normals;
+      else ++left_normals;
+    }
+  }
+
+  bool any_back = false;
+  for (auto& z : st.tracked_zones) {
+    z.is_back_zone = false;
+    if (z.state5 || z.hidden || z.is_scroll_zone || z.is_child_zone) continue;
+    const std::string up = ToUpperAscii(z.loc_key);
+    const bool explicit_back = up.find("BACK") != std::string::npos ||
+                               up.find("RETURN") != std::string::npos ||
+                               up.find("CANCEL") != std::string::npos ||
+                               up.find("PREV") != std::string::npos;
+    if (explicit_back) {
+      z.is_back_zone = true;
+    } else if (!main_menu && !z.is_right && left_normals == 1 &&
+               (right_normals >= 1 || carousel_alive)) {
+      z.is_back_zone = true;
+    }
+    if (z.is_back_zone) any_back = true;
+  }
+  st.atomic_has_back_zone.store(any_back, std::memory_order_release);
+}
+
+bool ComputeDirectNavActiveLocked(const EngineMenuState& st, int64_t now_ms) {
+  if (st.direct_nav_ui_suppressed) return false;
+  if (applehead::nui::IsUsingVirtualKinect()) return true;
+  return st.last_direct_input_ms > 0 && (now_ms - st.last_direct_input_ms) < 8000;
+}
+
+u32 FindScrollZoneLocked(const EngineMenuState& st, int dir) {
+  u32 best = 0u;
+  float best_score = -1e9f;
+  for (const auto& z : st.tracked_zones) {
+    if (z.state5 || z.hidden) continue;
+    const float score = (dir < 0) ? z.elev_deg : -z.elev_deg;
+    if (z.is_scroll_zone) {
+      if ((dir < 0 && z.elev_deg > 10.0f) || (dir > 0 && z.elev_deg < -10.0f)) {
+        if (score + 100.0f > best_score) {
+          best_score = score + 100.0f;
+          best = z.zone_addr;
+        }
+      }
+    }
+  }
+  if (best != 0u) return best;
+  for (const auto& z : st.tracked_zones) {
+    if (z.state5 || z.hidden || !z.is_right) continue;
+    const float score = (dir < 0) ? z.elev_deg : -z.elev_deg;
+    if (score > best_score) {
+      best_score = score;
+      best = z.zone_addr;
+    }
+  }
+  return best;
+}
+
+struct FocusCandidate {
+  u32 id = 0u;
+  bool is_right = false;
+  bool is_back = false;
+  float nx = 0.5f;
+  float ny = 0.5f;
+};
+
+std::vector<FocusCandidate> BuildFocusCandidatesLocked(const EngineMenuState& st,
+                                                       int64_t now_ms) {
+  std::vector<FocusCandidate> out;
+  for (const auto& z : st.tracked_zones) {
+    if (z.state5 || z.hidden || z.is_scroll_zone || z.is_child_zone) continue;
+    out.push_back({z.zone_addr, z.is_right, z.is_back_zone, z.screen_nx, z.screen_ny});
+  }
+  if (IsMainMenuCurrentlyTicking(st, now_ms)) {
+    const float ox = st.opciones_norm_x.load(std::memory_order_relaxed);
+    const float oy = st.opciones_norm_y.load(std::memory_order_relaxed);
+    out.push_back({kSentinelOpciones, false, false, ox, oy});
+  }
+  std::sort(out.begin(), out.end(), [](const FocusCandidate& a, const FocusCandidate& b) {
+    if (a.is_right != b.is_right) return !a.is_right;
+    if (std::fabs(a.ny - b.ny) > 0.03f) return a.ny < b.ny;
+    return a.id < b.id;
+  });
+  return out;
+}
+
+bool IsZoneOrChildOfLocked(const EngineMenuState& st, u32 target_zone,
+                           const EngineMenuState::TrackedZone& z) {
+  if (target_zone == 0u) return false;
+  if (z.zone_addr == target_zone) return true;
+  for (const auto& p : st.tracked_zones) {
+    if (p.zone_addr == target_zone) {
+      for (u32 i = 0u; i < p.child_count; ++i) {
+        if (p.child_zones[i] == z.zone_addr) return true;
+      }
+      break;
+    }
+  }
+  return false;
+}
+
+bool WantZoneActiveLocked(const EngineMenuState& st, const EngineMenuState::TrackedZone& z,
+                          int64_t now_ms) {
+  if (st.pending_scroll_dir != 0 && now_ms < st.pending_scroll_until_ms) {
+    const u32 sz = FindScrollZoneLocked(st, st.pending_scroll_dir);
+    return sz != 0u && z.zone_addr == sz;
+  }
+  if (st.pending_confirm_zone != 0u && now_ms < st.pending_confirm_until_ms) {
+    return IsZoneOrChildOfLocked(st, st.pending_confirm_zone, z);
+  }
+  if (st.pending_back_zone != 0u && now_ms < st.pending_back_until_ms) {
+    return IsZoneOrChildOfLocked(st, st.pending_back_zone, z);
+  }
+  return false;
+}
+
+void TriggerZoneConfirmLocked(EngineMenuState& st, u32 zone_addr, int64_t now_ms) {
+  bool side = false;
+  for (const auto& z : st.tracked_zones) {
+    if (z.zone_addr == zone_addr) {
+      side = z.is_right;
+      break;
+    }
+  }
+  st.pending_back_zone = 0u;
+  st.pending_confirm_zone = zone_addr;
+  st.pending_confirm_side = side;
+  st.pending_confirm_start_ms = now_ms;
+  st.pending_confirm_until_ms = now_ms + 950;
+}
+
+void TriggerZoneBackLocked(EngineMenuState& st, u32 zone_addr, int64_t now_ms) {
+  bool side = false;
+  for (const auto& z : st.tracked_zones) {
+    if (z.zone_addr == zone_addr) {
+      side = z.is_right;
+      break;
+    }
+  }
+  st.pending_confirm_zone = 0u;
+  st.pending_back_zone = zone_addr;
+  st.pending_back_side = side;
+  st.pending_back_start_ms = now_ms;
+  st.pending_back_until_ms = now_ms + 950;
+}
+
+}
+
+void OnCircularTriggerZoneEvalPost(PPCContext& ctx, u8* base, u32 zone_addr) {
+  if (!IsValidGuestPtr(zone_addr)) return;
+  const float start_ang = RdF32(base, zone_addr + 896u);
+  const float end_ang = RdF32(base, zone_addr + 900u);
+  const float min_r = RdF32(base, zone_addr + 904u);
+  const float max_r = RdF32(base, zone_addr + 908u);
+  if (!std::isfinite(start_ang) || !std::isfinite(end_ang) || !std::isfinite(min_r) ||
+      !std::isfinite(max_r) || min_r < 100.0f || max_r <= min_r) {
+    return;
+  }
+
+  const u32 st_obj = Rd32(base, zone_addr + 436u);
+  const u32 fe_addr = Rd32(base, zone_addr + 388u);
+  const u32 orig_res = ctx.r3.u32;
+  const bool state5 =
+      ((orig_res & 0x40u) != 0u) || (IsValidGuestPtr(st_obj) && Rd32(base, st_obj + 72u) == 5u);
+  const bool has_fe = IsValidGuestPtr(fe_addr) && Rd32(base, fe_addr) == kVtFireEntity;
+  const bool hidden = has_fe && (Rd32(base, fe_addr + 984u) == 0u);
+
+  float fe_x = 0.0f;
+  float fe_y = 0.0f;
+  float fe_z = 0.0f;
+  float mat_x = 0.0f;
+  float mat_y = 0.0f;
+  float mat_z = 0.0f;
+  std::string loc_key;
+  if (has_fe) {
+    NativeButtonInfo info{};
+    InspectFireEntity(base, fe_addr, info);
+    fe_x = info.pos_x;
+    fe_y = info.pos_y;
+    fe_z = info.pos_z;
+    mat_x = RdF32(base, fe_addr + 388u + 48u);
+    mat_y = RdF32(base, fe_addr + 388u + 52u);
+    mat_z = RdF32(base, fe_addr + 388u + 56u);
+    loc_key = std::move(info.loc_key);
+  }
+
+  bool is_right = false;
+  float elev_deg = 0.0f;
+  float half_span_deg = 0.0f;
+  ComputeZoneAnglesAndSide(start_ang, end_ang, has_fe, fe_x, is_right, elev_deg, half_span_deg);
+
+  float pnx = 0.0f;
+  float pny = 0.0f;
+  bool projected = false;
+  if (has_fe) {
+    if (std::isfinite(mat_x) && std::isfinite(mat_y) && std::isfinite(mat_z) &&
+        (std::fabs(mat_x) > 0.01f || std::fabs(mat_y) > 0.01f || std::fabs(mat_z) > 0.01f) &&
+        applehead::gfx::ProjectWorldPointToScreen(mat_x, mat_y, mat_z, pnx, pny) &&
+        pnx >= 0.04f && pnx <= 0.96f && pny >= 0.10f && pny <= 0.90f) {
+      projected = true;
+    } else if (applehead::gfx::ProjectWorldPointToScreen(fe_x, fe_y, fe_z, pnx, pny) &&
+               pnx >= 0.04f && pnx <= 0.96f && pny >= 0.10f && pny <= 0.90f) {
+      projected = true;
+    }
+  }
+  if (!projected) {
+    pnx = is_right ? 0.70f : 0.30f;
+    pny = std::clamp(0.50f - elev_deg / 160.0f, 0.18f, 0.84f);
+  }
+
+  const int64_t now_ms = SteadyNowMs();
+  auto& st = State();
+  std::lock_guard<std::mutex> lk(st.dm_mtx);
+  EngineMenuState::TrackedZone* slot = nullptr;
+  for (auto& z : st.tracked_zones) {
+    if (z.zone_addr == zone_addr) {
+      slot = &z;
+      break;
+    }
+  }
+  if (!slot) {
+    st.tracked_zones.emplace_back();
+    slot = &st.tracked_zones.back();
+  }
+  slot->zone_addr = zone_addr;
+  slot->st_obj = st_obj;
+  slot->fe_addr = fe_addr;
+  if (!loc_key.empty()) slot->loc_key = std::move(loc_key);
+  slot->state5 = state5;
+  slot->is_right = is_right;
+  slot->hidden = hidden;
+  slot->child_count = 0u;
+  const u32 subc = Rd32(base, zone_addr + 336u) >> 3;
+  const u32 subp = Rd32(base, zone_addr + 344u);
+  if (IsValidGuestPtr(subp) && subc > 0u && subc <= 16u) {
+    for (u32 i = 0u; i < subc && slot->child_count < 4u; ++i) {
+      const u32 child = Rd32(base, subp + i * 24u + 12u);
+      if (IsValidGuestPtr(child)) {
+        slot->child_zones[slot->child_count++] = child;
+      }
+    }
+  }
+  slot->elev_deg = elev_deg;
+  slot->half_span_deg = half_span_deg;
+  slot->screen_nx = pnx;
+  slot->screen_ny = pny;
+  slot->last_seen_ms = now_ms;
+
+  PruneTrackedZonesLocked(st, now_ms);
+  ReclassifyTrackedZonesLocked(st, now_ms);
+
+  const bool direct_nav = ComputeDirectNavActiveLocked(st, now_ms);
+  st.atomic_direct_nav_active.store(direct_nav, std::memory_order_release);
+  if (!direct_nav) {
+    return;
+  }
+
+  const bool active = WantZoneActiveLocked(st, *slot, now_ms);
+  if (state5) {
+    ctx.r3.u64 = 0x40u;
+  } else {
+    ctx.r3.u64 = active ? 1u : 0u;
+  }
+}
+
+void OnCircularTriggerStateStepPre(PPCContext& ctx, u8* base, u32 st_obj_addr) {
+  (void)base;
+  if (!IsValidGuestPtr(st_obj_addr)) return;
+  const int64_t now_ms = SteadyNowMs();
+  auto& st = State();
+  std::lock_guard<std::mutex> lk(st.dm_mtx);
+  if (!ComputeDirectNavActiveLocked(st, now_ms)) {
+    return;
+  }
+  for (const auto& z : st.tracked_zones) {
+    if (z.st_obj == st_obj_addr && WantZoneActiveLocked(st, z, now_ms)) {
+      ctx.r4.u64 = std::max<u32>(ctx.r4.u32 * 14u, 280u);
+      return;
+    }
+  }
+}
+
+void OnAnyCarouselTick(u8* base, u32 carousel_addr) {
+  if (!IsValidGuestPtr(carousel_addr)) return;
+  const int64_t now_ms = SteadyNowMs();
+  auto& st = State();
+  std::lock_guard<std::mutex> lk(st.dm_mtx);
+  st.last_any_carousel_addr = carousel_addr;
+  st.last_any_carousel_ms = now_ms;
+  if (now_ms < st.pending_any_carousel_confirm_until_ms) {
+    const u32 flags = Rd32(base, carousel_addr + 96u);
+    Wr32(base, carousel_addr + 96u, flags | 0x40000000u);
+    st.pending_any_carousel_confirm_until_ms = 0;
+  }
+}
+
+void UpdateDirectMenuInput(const DirectMenuInputFrame& in) {
+  const int64_t now_ms = SteadyNowMs();
+  auto& st = State();
+
+  bool trigger_opciones = false;
+  bool trigger_quit_prompt = false;
+  bool trigger_guide_pause = false;
+
+  {
+    std::lock_guard<std::mutex> lk(st.dm_mtx);
+    PruneTrackedZonesLocked(st, now_ms);
+    ReclassifyTrackedZonesLocked(st, now_ms);
+
+    st.direct_nav_ui_suppressed = in.overlay_open || in.freecam_active;
+    if (in.overlay_open || in.freecam_active) {
+      st.atomic_direct_nav_active.store(false, std::memory_order_release);
+      return;
+    }
+
+    if (in.move_up || in.move_down || in.move_left || in.move_right || in.confirm ||
+        in.back || in.mouse_moved || in.mouse_click || std::fabs(in.mouse_wheel) > 0.05f) {
+      st.last_direct_input_ms = now_ms;
+    }
+
+    const bool direct_nav = ComputeDirectNavActiveLocked(st, now_ms);
+    st.atomic_direct_nav_active.store(direct_nav, std::memory_order_release);
+
+    const auto cands = BuildFocusCandidatesLocked(st, now_ms);
+    const bool carousel_open =
+        IsOptionsCarouselActive() ||
+        (st.last_any_carousel_ms > 0 && (now_ms - st.last_any_carousel_ms) < 260);
+    const bool main_menu_now = IsMainMenuCurrentlyTicking(st, now_ms);
+    const bool has_menus = !cands.empty() || carousel_open;
+
+    if (main_menu_now && !carousel_open) {
+      if (st.main_menu_stable_since_ms == 0) {
+        st.main_menu_stable_since_ms = now_ms;
+      }
+    } else {
+      st.main_menu_stable_since_ms = 0;
+    }
+    if (has_menus || main_menu_now) {
+      st.last_any_menu_seen_ms = now_ms;
+    }
+
+    if (!cands.empty()) {
+      bool found = false;
+      for (const auto& c : cands) {
+        if (c.id == st.focused_zone) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        st.focused_zone = cands.front().id;
+        for (const auto& c : cands) {
+          if (carousel_open && c.is_right) {
+            st.focused_zone = c.id;
+            break;
+          }
+          if (!c.is_back) {
+            st.focused_zone = c.id;
+            break;
+          }
+        }
+      }
+    } else {
+      st.focused_zone = 0u;
+    }
+
+    u32 mouse_hit_id = 0u;
+    if ((in.mouse_moved || (in.mouse_click && !in.pointer_captured)) && has_menus) {
+      st.focus_from_mouse = true;
+      if (IsPointOverNativeOpciones(in.mouse_nx, in.mouse_ny)) {
+        st.focused_zone = kSentinelOpciones;
+        mouse_hit_id = kSentinelOpciones;
+      } else {
+        float best_d2 = 1e9f;
+        u32 best_id = 0u;
+        for (const auto& c : cands) {
+          if (c.id == kSentinelOpciones) continue;
+          const float dx = in.mouse_nx - c.nx;
+          const float dy = in.mouse_ny - c.ny;
+          if (std::fabs(dx) <= 0.22f && std::fabs(dy) <= 0.085f) {
+            const float d2 = dx * dx + dy * dy;
+            if (d2 < best_d2) {
+              best_d2 = d2;
+              best_id = c.id;
+            }
+          }
+        }
+        if (best_id != 0u) {
+          st.focused_zone = best_id;
+          mouse_hit_id = best_id;
+        }
+      }
+    }
+
+    bool focused_is_back = false;
+    bool focused_is_right = false;
+    float focused_ny = 0.5f;
+    int right_cnt = 0;
+    for (const auto& c : cands) {
+      if (c.is_right) ++right_cnt;
+      if (c.id == st.focused_zone) {
+        focused_is_back = c.is_back;
+        focused_is_right = c.is_right;
+        focused_ny = c.ny;
+      }
+    }
+    const bool use_carousel_scroll = carousel_open && (right_cnt <= 1) && !focused_is_back;
+
+    if (std::fabs(in.mouse_wheel) > 0.05f && carousel_open) {
+      st.pending_scroll_dir = (in.mouse_wheel > 0.0f) ? -1 : 1;
+      st.pending_scroll_until_ms = now_ms + 160;
+    }
+
+    if (in.move_up || in.move_down || in.move_left || in.move_right) {
+      st.focus_from_mouse = false;
+      if (use_carousel_scroll && (in.move_up || in.move_down)) {
+        st.pending_scroll_dir = in.move_up ? -1 : 1;
+        st.pending_scroll_until_ms = now_ms + 160;
+      } else if (!cands.empty()) {
+        if (in.move_left || in.move_right) {
+          const bool want_right = in.move_right;
+          if (focused_is_right != want_right) {
+            float best_dy = 1e9f;
+            u32 best_id = 0u;
+            for (const auto& c : cands) {
+              if (c.is_right == want_right) {
+                const float dy = std::fabs(c.ny - focused_ny);
+                if (dy < best_dy) {
+                  best_dy = dy;
+                  best_id = c.id;
+                }
+              }
+            }
+            if (best_id != 0u) st.focused_zone = best_id;
+          }
+        } else if (in.move_up || in.move_down) {
+          std::vector<FocusCandidate> col;
+          for (const auto& c : cands) {
+            if (c.is_right == focused_is_right) col.push_back(c);
+          }
+          if (col.size() > 1u) {
+            size_t cur_i = 0u;
+            for (size_t i = 0; i < col.size(); ++i) {
+              if (col[i].id == st.focused_zone) {
+                cur_i = i;
+                break;
+              }
+            }
+            const size_t n = col.size();
+            const size_t next_i = in.move_up ? ((cur_i + n - 1u) % n) : ((cur_i + 1u) % n);
+            st.focused_zone = col[next_i].id;
+          } else if (carousel_open) {
+            st.pending_scroll_dir = in.move_up ? -1 : 1;
+            st.pending_scroll_until_ms = now_ms + 160;
+          }
+        }
+      }
+    }
+
+    if (in.confirm) {
+      if (IsOptionsCarouselActive()) {
+        RequestOptionsCarouselConfirm();
+      } else if (st.focused_zone == kSentinelOpciones) {
+        trigger_opciones = true;
+      } else if (st.focused_zone != 0u) {
+        TriggerZoneConfirmLocked(st, st.focused_zone, now_ms);
+        if (carousel_open && focused_is_right) {
+          st.pending_any_carousel_confirm_until_ms = now_ms + 250;
+        }
+      } else if (carousel_open) {
+        st.pending_any_carousel_confirm_until_ms = now_ms + 250;
+      }
+    }
+
+    if (in.mouse_click && !in.pointer_captured && has_menus) {
+      if (mouse_hit_id == kSentinelOpciones) {
+        trigger_opciones = true;
+      } else if (mouse_hit_id != 0u) {
+        TriggerZoneConfirmLocked(st, mouse_hit_id, now_ms);
+        if (carousel_open) {
+          st.pending_any_carousel_confirm_until_ms = now_ms + 250;
+        }
+      } else if (IsOptionsCarouselActive() && in.mouse_nx >= 0.45f && in.mouse_nx <= 0.98f &&
+                 in.mouse_ny >= 0.22f && in.mouse_ny <= 0.78f) {
+        RequestOptionsCarouselConfirm();
+      } else if (carousel_open && in.mouse_nx >= 0.45f && in.mouse_nx <= 0.98f &&
+                 in.mouse_ny >= 0.28f && in.mouse_ny <= 0.68f) {
+        st.pending_any_carousel_confirm_until_ms = now_ms + 250;
+      }
+    }
+
+    if (in.back) {
+      if (st.pending_back_zone == 0u && (now_ms - st.last_back_action_ms) >= 650) {
+        u32 back_id = 0u;
+        for (const auto& c : cands) {
+          if (c.is_back) {
+            back_id = c.id;
+            break;
+          }
+        }
+        if (back_id == 0u && carousel_open) {
+          for (const auto& c : cands) {
+            if (!c.is_right && c.id != kSentinelOpciones) {
+              back_id = c.id;
+              break;
+            }
+          }
+        }
+        if (back_id != 0u) {
+          st.last_back_action_ms = now_ms;
+          TriggerZoneBackLocked(st, back_id, now_ms);
+        } else if (main_menu_now && !carousel_open) {
+          if (st.main_menu_stable_since_ms > 0 &&
+              (now_ms - st.main_menu_stable_since_ms) >= 900) {
+            st.last_back_action_ms = now_ms;
+            trigger_quit_prompt = true;
+          }
+        } else if (cands.empty() && !carousel_open &&
+                   (st.last_any_menu_seen_ms == 0 ||
+                    (now_ms - st.last_any_menu_seen_ms) >= 2500)) {
+          st.last_back_action_ms = now_ms;
+          trigger_guide_pause = true;
+        }
+      }
+    }
+
+    const bool hover_opciones = (st.focused_zone == kSentinelOpciones) && main_menu_now;
+    const bool confirm_opciones =
+        trigger_opciones || (st.pending_confirm_zone == kSentinelOpciones);
+    if (main_menu_now) {
+      SetNativeOpcionesInteraction(hover_opciones, confirm_opciones ? 1.0f : 0.0f);
+    } else if (st.native_opciones_active.load(std::memory_order_acquire)) {
+      SetNativeOpcionesInteraction(false, 0.0f);
+    }
+  }
+
+  if (trigger_opciones) {
+    ExecuteButtonAction("open_native_options");
+  } else if (trigger_quit_prompt) {
+    NativeOptionsCallbacks cbs{};
+    {
+      std::lock_guard<std::mutex> lk(st.mtx);
+      cbs = st.callbacks;
+    }
+    if (cbs.request_quit_prompt) {
+      cbs.request_quit_prompt();
+    } else if (cbs.request_exit_game) {
+      cbs.request_exit_game();
+    }
+  } else if (trigger_guide_pause) {
+    applehead::nui::TriggerGuidePauseNow();
+  }
+}
+
+bool IsDirectMenuNavActive() {
+  return State().atomic_direct_nav_active.load(std::memory_order_acquire);
+}
+
+bool HasActiveDirectMenuBackZone() {
+  return State().atomic_has_back_zone.load(std::memory_order_acquire);
+}
+
+void RequestNativeBackNavigation() {
+  const int64_t now_ms = SteadyNowMs();
+  auto& st = State();
+  std::lock_guard<std::mutex> lk(st.dm_mtx);
+  PruneTrackedZonesLocked(st, now_ms);
+  ReclassifyTrackedZonesLocked(st, now_ms);
+  if (st.pending_back_zone != 0u || (now_ms - st.last_back_action_ms) < 650) {
+    return;
+  }
+  const auto cands = BuildFocusCandidatesLocked(st, now_ms);
+  for (const auto& c : cands) {
+    if (c.is_back) {
+      st.last_back_action_ms = now_ms;
+      TriggerZoneBackLocked(st, c.id, now_ms);
+      return;
+    }
+  }
+  for (const auto& c : cands) {
+    if (!c.is_right && c.id != kSentinelOpciones) {
+      st.last_back_action_ms = now_ms;
+      TriggerZoneBackLocked(st, c.id, now_ms);
+      return;
+    }
+  }
+}
+
+DirectMenuFocusVisual GetDirectMenuFocusVisual() {
+  DirectMenuFocusVisual vis{};
+  const int64_t now_ms = SteadyNowMs();
+  auto& st = State();
+  std::lock_guard<std::mutex> lk(st.dm_mtx);
+  PruneTrackedZonesLocked(st, now_ms);
+  if (st.direct_nav_ui_suppressed ||
+      !st.atomic_direct_nav_active.load(std::memory_order_acquire)) {
+    return vis;
+  }
+  const auto cands = BuildFocusCandidatesLocked(st, now_ms);
+  vis.zone_count = static_cast<int>(cands.size());
+  vis.is_carousel = IsOptionsCarouselActive() ||
+                    (st.last_any_carousel_ms > 0 && (now_ms - st.last_any_carousel_ms) < 260);
+  if (vis.is_carousel) {
+    for (const auto& c : cands) {
+      if (c.id == st.focused_zone && c.is_back) {
+        vis.visible = true;
+        vis.nx = c.nx;
+        vis.ny = c.ny;
+        vis.is_back = true;
+        return vis;
+      }
+    }
+    vis.visible = true;
+    vis.nx = 0.80f;
+    vis.ny = 0.54f;
+    vis.is_back = false;
+    return vis;
+  }
+  if (cands.empty() || st.focused_zone == 0u) {
+    return vis;
+  }
+  for (const auto& c : cands) {
+    if (c.id == st.focused_zone) {
+      vis.visible = true;
+      vis.nx = c.nx;
+      vis.ny = c.ny;
+      vis.is_options_btn = (c.id == kSentinelOpciones);
+      vis.is_back = c.is_back;
+      return vis;
+    }
+  }
+  return vis;
 }
 
 }

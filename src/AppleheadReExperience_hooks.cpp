@@ -49,13 +49,13 @@ u32 Hook_XamShowNuiHardwareRequiredUI() {
 
 u32 Hook_XamShowNuiTroubleshooterUI() {
   REXLOG_INFO("Hook_XamShowNuiTroubleshooterUI -> opening Applehead Kinect Configurator");
-  applehead::nui::OpenKinectTuner();
+  applehead::nui::OpenKinectTuner(true);
   return 0u;
 }
 
 u32 Hook_XamShowNuiGuideUI() {
   REXLOG_INFO("Hook_XamShowNuiGuideUI -> opening Applehead Kinect Configurator");
-  applehead::nui::OpenKinectTuner();
+  applehead::nui::OpenKinectTuner(true);
   return 0u;
 }
 
@@ -152,12 +152,19 @@ std::string ReadGuestWStringAscii(rex::u8* base, u32 guest_addr) {
   }
   const auto* p = rex::memory::GuestPtr<const rex::be_u16*>(base, guest_addr);
   std::string out;
-  for (size_t i = 0; i < 256; ++i) {
+  out.reserve(256);
+  for (size_t i = 0; i < 512; ++i) {
     const uint16_t ch = p[i];
     if (ch == 0) {
       break;
     }
-    out.push_back((ch >= 0x20 && ch < 0x7F) ? static_cast<char>(ch) : '?');
+    if (ch == '\n') {
+      out.push_back('\n');
+    } else if (ch >= 0x20 && ch < 0x7F) {
+      out.push_back(static_cast<char>(ch));
+    } else {
+      out.push_back('?');
+    }
   }
   return out;
 }
@@ -618,9 +625,13 @@ std::string ReadGearString(rex::u8* base, u32 str_obj) {
   if (hdr < 0x10000u || hdr >= 0xF0000000u) return "<badhdr>";
   const char* s = rex::memory::GuestPtr<const char*>(base, hdr + 12u);
   std::string out;
-  for (int i = 0; i < 96 && s[i] != '\0'; ++i) {
+  for (int i = 0; i < 512 && s[i] != '\0'; ++i) {
     const unsigned char c = static_cast<unsigned char>(s[i]);
-    out.push_back((c >= 32 && c < 127) ? static_cast<char>(c) : '?');
+    if (c == '\n') {
+      out.push_back('\n');
+    } else {
+      out.push_back((c >= 32 && c < 127) ? static_cast<char>(c) : '?');
+    }
   }
   return out;
 }
@@ -628,6 +639,8 @@ std::string ReadGearString(rex::u8* base, u32 str_obj) {
 }
 
 REX_EXTERN(__imp__sub_82898228);
+REX_EXTERN(__imp__sub_828974C8);
+REX_EXTERN(__imp__sub_82556D70);
 REX_EXTERN(__imp__sub_82E02250);
 REX_EXTERN(__imp__sub_82DF9110);
 REX_EXTERN(__imp__sub_82E02558);
@@ -635,6 +648,11 @@ REX_EXTERN(__imp__sub_82EC7658);
 REX_EXTERN(__imp__sub_82E4FC98);
 REX_EXTERN(__imp__sub_82E62948);
 REX_EXTERN(__imp__sub_82E5C6D0);
+REX_EXTERN(__imp__sub_82DFFEC8);
+REX_EXTERN(__imp__sub_82E02898);
+REX_EXTERN(__imp__sub_82E01A98);
+REX_EXTERN(__imp__sub_82E5C418);
+REX_EXTERN(__imp__sub_82E5C5A8);
 REX_EXTERN(__imp__sub_82E05DE0);
 REX_EXTERN(__imp__sub_82898350);
 
@@ -691,10 +709,37 @@ REX_HOOK_RAW(sub_82E62948) {
 }
 
 REX_HOOK_RAW(sub_82E5C6D0) {
+  applehead::shape360::OnAnyCarouselTick(base, ctx.r3.u32);
   if (applehead::shape360::TryHandleCarouselProcessSelection(ctx, base, ctx.r3.u32)) {
     return;
   }
   __imp__sub_82E5C6D0(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82E5C418) {
+  applehead::shape360::OnAnyCarouselTick(base, ctx.r3.u32);
+  __imp__sub_82E5C418(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82E5C5A8) {
+  applehead::shape360::OnAnyCarouselTick(base, ctx.r3.u32);
+  __imp__sub_82E5C5A8(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82DFFEC8) {
+  const u32 zone_addr = ctx.r3.u32;
+  __imp__sub_82DFFEC8(ctx, base);
+  applehead::shape360::OnCircularTriggerZoneEvalPost(ctx, base, zone_addr);
+}
+
+REX_HOOK_RAW(sub_82E02898) {
+  applehead::shape360::OnCircularTriggerStateStepPre(ctx, base, ctx.r3.u32);
+  __imp__sub_82E02898(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82E01A98) {
+  applehead::shape360::OnCircularTriggerStateStepPre(ctx, base, ctx.r3.u32);
+  __imp__sub_82E01A98(ctx, base);
 }
 
 REX_HOOK_RAW(sub_82E05DE0) {
@@ -707,7 +752,18 @@ REX_HOOK_RAW(sub_82898350) {
   __imp__sub_82898350(ctx, base);
 }
 
-REX_HOOK_RAW(sub_82898228) {
+REX_HOOK_RAW(sub_82556D70) {
+  if (applehead::shape360::RunGearStringToFireWStringHook(ctx, base, ctx.r3.u32, ctx.r4.u32)) {
+    return;
+  }
+  __imp__sub_82556D70(ctx, base);
+}
+
+namespace {
+
+using RawPpcFn = void (*)(PPCContext&, rex::u8*);
+
+void RunUtf16FlashTextHook(PPCContext& ctx, rex::u8* base, RawPpcFn orig_fn, const char* tag) {
   const u32 handle_ptr = ctx.r4.u32;
   const u32 utf16_addr = ctx.r5.u32;
   if (utf16_addr >= 0x10000u && utf16_addr < 0xF0000000u) {
@@ -715,59 +771,17 @@ REX_HOOK_RAW(sub_82898228) {
     if (applehead::nui::GetLogMenuButtons() && !s.empty()) {
       static std::mutex mtx;
       static std::set<std::string> seen;
-      char kbuf[160];
-      std::snprintf(kbuf, sizeof(kbuf), "%#x|%s", handle_ptr, s.c_str());
-      if (seen.size() < 120u) {
+      char kbuf[192];
+      std::snprintf(kbuf, sizeof(kbuf), "%s|%#x|%s", tag, handle_ptr, s.c_str());
+      if (seen.size() < 160u) {
         std::lock_guard<std::mutex> lk(mtx);
         if (seen.insert(kbuf).second) {
-          REXLOG_INFO("SHAPE360_FLASH_TEXT: fh={:#x} text='{}'", handle_ptr, s);
+          REXLOG_INFO("SHAPE360_FLASH_{}: fh={:#x} text='{}'", tag, handle_ptr, s);
         }
       }
     }
 
-    std::string replacement;
-    const auto fam = applehead::nui::GetControllerGlyphFamily();
-    if (s.find("Mueve") != std::string::npos && s.find("EMPEZAR") != std::string::npos) {
-      if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
-        replacement = "Pulsa X o mueve la mano para EMPEZAR.";
-      } else if (fam == applehead::nui::ControllerGlyphFamily::kXbox ||
-                 fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
-        replacement = "Pulsa A o mueve la mano para EMPEZAR.";
-      } else {
-        replacement = "Pulsa ENTER o mueve la mano para EMPEZAR.";
-      }
-    } else if ((s.find("Wave") != std::string::npos || s.find("Move") != std::string::npos) &&
-               s.find("START") != std::string::npos) {
-      if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
-        replacement = "Press X or wave your hand to START.";
-      } else if (fam == applehead::nui::ControllerGlyphFamily::kXbox ||
-                 fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
-        replacement = "Press A or wave your hand to START.";
-      } else {
-        replacement = "Press ENTER or wave your hand to START.";
-      }
-    } else if (s.find("CONFIGURADOR") != std::string::npos &&
-               s.find("KINECT") != std::string::npos &&
-               fam != applehead::nui::ControllerGlyphFamily::kXbox) {
-      if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
-        replacement = "CONFIGURADOR DE KINECT [TRIANGULO]";
-      } else if (fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
-        replacement = "CONFIGURADOR DE KINECT [X / Y]";
-      } else {
-        replacement = "CONFIGURADOR DE KINECT [TECLA Y]";
-      }
-    } else if (s.find("KINECT") != std::string::npos &&
-               s.find("TUNER") != std::string::npos &&
-               fam != applehead::nui::ControllerGlyphFamily::kXbox) {
-      if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
-        replacement = "LAUNCH KINECT TUNER [TRIANGLE]";
-      } else if (fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
-        replacement = "LAUNCH KINECT TUNER [X / Y]";
-      } else {
-        replacement = "LAUNCH KINECT TUNER [Y KEY]";
-      }
-    }
-
+    const std::string replacement = applehead::shape360::RewriteDynamicPromptText(s);
     if (!replacement.empty()) {
       const u32 old_sp = ctx.r1.u32;
       const u32 new_sp = (old_sp - 512u) & ~15u;
@@ -782,11 +796,21 @@ REX_HOOK_RAW(sub_82898228) {
       const u64 saved_r5 = ctx.r5.u64;
       ctx.r1.u32 = new_sp;
       ctx.r5.u64 = wstr_addr;
-      __imp__sub_82898228(ctx, base);
+      orig_fn(ctx, base);
       ctx.r5.u64 = saved_r5;
       ctx.r1.u32 = old_sp;
       return;
     }
   }
-  __imp__sub_82898228(ctx, base);
+  orig_fn(ctx, base);
+}
+
+}
+
+REX_HOOK_RAW(sub_82898228) {
+  RunUtf16FlashTextHook(ctx, base, __imp__sub_82898228, "TEXT");
+}
+
+REX_HOOK_RAW(sub_828974C8) {
+  RunUtf16FlashTextHook(ctx, base, __imp__sub_828974C8, "TEXT74C8");
 }

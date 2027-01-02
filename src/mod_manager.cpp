@@ -105,15 +105,16 @@ bool DirectoryHasModFiles(const std::filesystem::path& dir) {
 
 }
 
-void EnsureModsFolderAndGuide(const std::filesystem::path& exe_dir) {
-  if (exe_dir.empty()) {
+void EnsureModsFolderAndGuide(const std::filesystem::path& docs_root,
+                              const std::filesystem::path& data_root) {
+  if (data_root.empty()) {
     return;
   }
   std::error_code ec;
-  const auto mods_dir = exe_dir / "mods";
+  const auto mods_dir = data_root / "mods";
   std::filesystem::create_directories(mods_dir, ec);
   const auto dst = mods_dir / "LEEME-MODS.txt";
-  const auto src = exe_dir / "docs" / "LEEME-MODS.txt";
+  const auto src = docs_root / "docs" / "LEEME-MODS.txt";
   if (!std::filesystem::exists(dst, ec) && std::filesystem::is_regular_file(src, ec)) {
     std::filesystem::copy_file(src, dst, ec);
   }

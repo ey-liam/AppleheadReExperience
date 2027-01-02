@@ -95,6 +95,7 @@ enum class ControllerGlyphFamily : rex::u8 {
   kXbox = 1,
   kPlayStation = 2,
   kNintendo = 3,
+  kGeneric = 4,
 };
 
 constexpr int kPreviewWidth = 80;
@@ -184,14 +185,22 @@ void SetControllerGlyphFamily(ControllerGlyphFamily family);
 ControllerGlyphFamily GetControllerGlyphFamily();
 
 void SetOpenSettingsCallback(std::function<void()> callback);
-void SetOpenKinectTunerCallback(std::function<void()> callback);
+void SetOpenKinectTunerCallback(std::function<void(bool)> callback);
 void SetOverlayOpenQuery(std::function<bool()> query);
 void OpenSettingsMenu();
-void OpenKinectTuner();
+void OpenKinectTuner(bool from_game_guide = false);
 
 void SetHudPointerCaptured(bool captured);
+void SetPreviewCaptureEnabled(bool enabled);
 void TriggerVirtualWaveNow();
 void TriggerGuidePauseNow();
+
+void SetNintendoSwapAB(bool swap);
+bool GetNintendoSwapAB();
+void UpdateGamepadSnapshot(float lx, float ly, rex::u16 buttons, bool nintendo_family);
+bool IsGamepadBackDown();
+bool IsGamepadConfirmDown();
+void GetGamepadUiAxes(float& out_lx, float& out_ly, rex::u16& out_buttons);
 
 void ReportMenuButtonSample(rex::u32 btn_addr, bool is_right, float start_ang, float end_ang,
                             float min_r, float max_r, bool state5, bool hovered);

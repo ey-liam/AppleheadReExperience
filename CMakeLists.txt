@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(AppleheadReExperience LANGUAGES CXX)
+project(AppleheadReExperience LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,6 +13,10 @@ add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
 rexglue_project(AppleheadReExperience OUTPUT_DIR generated/default)
 
 add_subdirectory(native_x_renderer EXCLUDE_FROM_ALL)
+set(RL_ACH_RETROACHIEVEMENTS OFF CACHE BOOL "" FORCE)
+set(RL_ACH_SAMPLES OFF CACHE BOOL "" FORCE)
+set(RL_ACH_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory(thirdparty/recomp-achievements/sdk recomp-achievements EXCLUDE_FROM_ALL)
 if (WIN32)
   if (TARGET Diligent-Win32Platform)
     target_include_directories(Diligent-Win32Platform PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/nxr_atl_compat")
@@ -31,12 +35,13 @@ set(APPLEHEADREEXPERIENCE_HOST_SOURCES
   src/mod_manager.cpp
   src/native_x_renderer_applehead.cpp
   src/native_x_renderer_profile.cpp
+  src/recomp_achievements_bridge.cpp
   src/shape360_menu_mod.cpp
 )
 
 add_library(AppleheadReExperience_common OBJECT ${APPLEHEADREEXPERIENCE_HOST_SOURCES})
 rexglue_setup_host_library(AppleheadReExperience_common)
-target_link_libraries(AppleheadReExperience_common PRIVATE native_x_renderer::native_x_renderer)
+target_link_libraries(AppleheadReExperience_common PRIVATE native_x_renderer::native_x_renderer rl_achievements)
 if (APPLEHEAD_PUBLIC_RELEASE)
   target_compile_definitions(AppleheadReExperience_common PRIVATE APPLEHEAD_PUBLIC_RELEASE=1)
 endif ()
@@ -56,9 +61,9 @@ set_target_properties(AppleheadReExperience PROPERTIES OUTPUT_NAME "Applehead Re
 rexglue_setup_target(AppleheadReExperience)
 native_x_renderer_copy_runtime(AppleheadReExperience)
 if (WIN32)
-  target_link_libraries(AppleheadReExperience PRIVATE AppleheadReExperience_common native_x_renderer::native_x_renderer ole32 shell32 winhttp)
+  target_link_libraries(AppleheadReExperience PRIVATE AppleheadReExperience_common native_x_renderer::native_x_renderer rl_achievements ole32 shell32 winhttp)
 else ()
-  target_link_libraries(AppleheadReExperience PRIVATE AppleheadReExperience_common native_x_renderer::native_x_renderer)
+  target_link_libraries(AppleheadReExperience PRIVATE AppleheadReExperience_common native_x_renderer::native_x_renderer rl_achievements)
 endif ()
 
 add_custom_command(TARGET AppleheadReExperience POST_BUILD

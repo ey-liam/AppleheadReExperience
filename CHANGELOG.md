@@ -2,23 +2,38 @@
 
 Todos los cambios relevantes de **Applehead Re-Experience** se registran en este archivo.
 
-## [0.1.0] - Beta Pública 1 (Desarrollo local: `0.1.0-alpha.17`)
+## [0.1.0] - Beta Pública 1 (Desarrollo local: `0.1.0-alpha.19`)
 
-### Añadido
+### Añadido y mejorado
+- **Navegación directa con mando, teclado y ratón + corrección de bloqueo con `Esc`:**
+  - Navegación directa en menús 3D de Shape360 / Yeti con cruceta, joystick izquierdo, flechas del teclado, confirmar (`A` / `Enter` / `X`), atrás (`B` / `Esc`) y clic izquierdo de 1 toque sin simular gestos virtuales.
+  - Compatibilidad con controles **Xbox**, **PlayStation**, **Nintendo Switch Pro / Joy-Con** (con opción de intercambio A/B) y **controles genéricos USB** auto-mapeados en SDL3 (`patches/rexglue-sdk-generic-gamepad.patch`).
+  - Corrección del bloqueo al pulsar `Esc` más de dos veces consecutivas en menús y sincronización segura de pausa/Guía Kinect.
+- **Hub de inicio en 3 columnas (estilo *GHWoR: Ultimate Edition*):**
+  - Nuevo diseño de **3 columnas** para *Ajustes* (categorías con íconos vectoriales, lista de controles con indicadores de cambios/recomendado y tarjeta derecha de descripción y radio en vivo), navegable al 100% con teclado y control (`Q`/`E` o `LB`/`RB`, `Z`/`C` o `LT`/`RT`, flechas y `Enter`/`A`) sin advertencias de Dear ImGui.
+- **Correcciones gráficas y renderizado de efectos:**
+  - Eliminado el fallo de pantalla blanca al reducir o desactivar desenfoque/post-procesado y partículas; unificadas las rutas de resolución, relación de aspecto, HDR, V-Sync y cambio de backend gráfico (`NativeXRenderer` / `D3D12`).
+- **RecompLauncher Enhanced y RecompAchievements (`x360`):**
+  - Integrado el SDK oficial de **RecompAchievements** (`thirdparty/recomp-achievements/`, puente nativo `src/recomp_achievements_bridge.cpp`) con detección automática de modo silencioso (`quiet`) para evitar notificaciones duplicadas.
+  - Enrutamiento automático de `mods/` y `textures/` hacia `{data}` cuando el juego corre administrado por **RecompLauncher** (`RECOMPLAUNCHER_DATA`), y manifiesto `recomplauncher.json` actualizado con entrada runtime opcional `nvidia.dlss`, `looks`, `mods.loader = "folder"`, `scene_scale`, `scaling`, `sharpness`, `shadow_scale` y `nintendo_swap_ab`.
 - **Menú y carrusel 3D nativo en el motor Yeti / Shape360 (`shape360_menu_mod`):**
-  - Botón `OPCIONES` nativo (`FireEntity` + `FireMovieClip` + `FireTextField`) integrado directamente en el Menú Principal 3D con soporte para ratón y gesto con Kinect real.
-  - Ampliación no destructiva del carrusel 3D de opciones del juego conservando las 5 opciones originales esenciales (*Volumen del micrófono*, *Corrección de pitch*, *Subtítulos*, *Idioma de voces* y *Créditos*), retirando las 3 opciones obsoletas de consola (*Cambiar perfil*, *Guía de Kinect* y *Unidad de almacenamiento*) e integrando ajustes directos de PC (*Nombre de jugador*, *Pantalla*, *Resolución*, *V-Sync*, *Escalado/AA*, *Post-procesado*, *Partículas*, *Modo Foto*, *Configurador de Kinect*, *Micrófono PC*, *Ajustes avanzados* y *Salir del juego* exclusivo del Menú Principal).
+  - Botón `OPCIONES` nativo (`FireEntity` + `FireMovieClip` + `FireTextField`) integrado en el Menú Principal 3D con proyección a pantalla en tiempo real, respuesta directa al pasar el ratón o hacer clic, y activación por gesto con Kinect real.
+  - Ampliación no destructiva del carrusel 3D de opciones conservando las 5 opciones originales esenciales (*Volumen del micrófono*, *Corrección de pitch*, *Subtítulos*, *Idioma de voces* y *Créditos*), retirando las 3 opciones obsoletas de consola (*Cambiar perfil*, *Guía de Kinect* y *Unidad de almacenamiento*) e integrando ajustes directos de PC (*Nombre de jugador*, *Pantalla*, *Resolución*, *V-Sync*, *Escalado/AA*, *Post-procesado*, *Partículas*, *Modo Foto*, *Configurador de Kinect*, *Micrófono PC*, *Ajustes avanzados* y *Salir del juego* exclusivo del Menú Principal).
   - Pantalla previa de **Créditos del Recompilado** al seleccionar `CRÉDITOS`, seguida automáticamente por los créditos originales del juego.
+  - Apuntado mejorado en menús inferiores (como listas de 3 barras y opciones en la mitad inferior de la pantalla) para evitar perder el enfoque al bajar el cursor.
   - Soporte declarativo de mods de menús mediante `menu_patches.toml`.
-- **Gráficos avanzados, partículas y Modo Foto / Cámara Libre (`F8` / `L3 + R3`):**
+- **Gráficos avanzados, rendimiento en iGPU, partículas y Modo Foto (`F8` / `L3 + R3`):**
   - Integración completa de **NativeXRenderer** sobre Vulkan con **SMAA**, **FXAA**, **AMD FSR 3.1** (Nativo, Calidad, Equilibrado, Rendimiento, Ultra Rendimiento), **NVIDIA DLAA / DLSS 3.10** (modelos Transformer y CNN) y **Frame Generation (AMD FSR 3.1)**.
-  - Modo **DXGI Swapchain** para compatibilidad con **Windows 11 Auto HDR** y **NVIDIA RTX HDR**.
+  - Botón directo **Optimizar 60 FPS (GPU integrada / Laptop)** tanto en el Hub como en el menú avanzado de Gráficos.
+  - Modo **DXGI Swapchain** compatible con **Windows 11 Auto HDR** y **NVIDIA RTX HDR**.
+  - Ruta de cámara/proyección y cámara libre sin mutexes en el bucle de render (`std::atomic` + seqlock), más captura de vista previa Kinect bajo demanda únicamente cuando el Configurador está abierto.
   - Control en tiempo real de densidad de partículas del escenario, pases de desenfoque/post-procesado y reflejos planares del motor Yeti.
   - **Modo Foto / Cámara Libre 3D** con 6 grados de libertad, zoom FOV y ocultamiento total del HUD (`H`).
-- **Controles de inicio conscientes del mando y Configurador de Kinect (`Y` / `Triángulo`):**
-  - Inicio en pantalla de título y salto opcional de la cinemática de apertura mediante **`Enter`**, **`A`** (Xbox / Nintendo) o **`X`** (PlayStation), con textos dinámicos adaptados al control detectado.
+- **HUD superior izquierdo por íconos vectoriales y Configurador de Kinect (`Y` / `Triángulo`):**
+  - Nueva barra minimalista en la esquina superior izquierda con íconos vectoriales propios para **Ajustes**, **Configurador de Kinect** (con indicador de estado en vivo), **Pausa / Guía**, **Saltar / Empezar** e indicador compacto de FPS.
+  - Corrección del aviso de límites de Dear ImGui en la pestaña **Ajustes** del Hub de inicio.
+  - Inicio en pantalla de título y salto opcional de la cinemática inicial con **`Enter`**, **`A`** (Xbox / Nintendo) o **`X`** (PlayStation), reescribiendo textos dinámicos en las rutas Flash (`Gear::String` -> `FireWString` y cadenas localizadas) según el dispositivo detectado.
   - **Configurador de Kinect interactivo (`Y` / `Triángulo`)** con vista previa en vivo de cámara/profundidad y esqueleto, telemetría de distancia, guía oficial de espacio/iluminación y selector entre *Kinect Real (v1)*, *Kinect Virtual* y *Webcam (En desarrollo)*.
-- **Hub previo al juego, Auto-Actualizador y RecompLauncher SDK v1:**
-  - Hub de inicio con selección de Kinect, micrófono de canto con medidor dBFS en vivo, perfil de usuario, gráficos, audio y gestor de mods (`mods/`) y texturas HD (`textures/`).
+- **Auto-Actualizador y RecompLauncher SDK v1:**
   - Verificador y actualizador automático desde GitHub Releases (desactivado automáticamente bajo `RECOMPLAUNCHER=1`).
   - Manifiesto `recomplauncher.json` (`format: 1`) completo con `inputs`, `prepare`, `start --from_launcher`, `config`, `saves`, `folders`, `settings` y `actions`.

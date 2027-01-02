@@ -18,12 +18,66 @@ std::atomic<int> g_yeti_particle_mode{2};
 
 std::atomic<bool> g_freecam_enabled{false};
 std::atomic<bool> g_freecam_hide_hud{false};
-std::mutex g_freecam_mtx;
-applehead::gfx::FreeCameraSnapshot g_freecam_state{};
+std::atomic<float> g_fc_pos_x{0.0f};
+std::atomic<float> g_fc_pos_y{0.0f};
+std::atomic<float> g_fc_pos_z{0.0f};
+std::atomic<float> g_fc_yaw{0.0f};
+std::atomic<float> g_fc_pitch{0.0f};
+std::atomic<float> g_fc_roll{0.0f};
+std::atomic<float> g_fc_fov{1.0f};
+std::mutex g_freecam_write_mtx;
+
+std::atomic<uint32_t> g_vp_seq{0};
+std::atomic<bool> g_vp_valid{false};
+float g_vp_rows[16] = {};
 
 thread_local bool g_in_hud_2d = false;
 
 constexpr float kDegToRad = 0.01745329251994329577f;
+
+inline applehead::gfx::FreeCameraSnapshot LoadFreeCamAtomic() {
+  applehead::gfx::FreeCameraSnapshot s{};
+  s.enabled = g_freecam_enabled.load(std::memory_order_acquire);
+  s.hide_hud = g_freecam_hide_hud.load(std::memory_order_acquire);
+  s.pos_x = g_fc_pos_x.load(std::memory_order_relaxed);
+  s.pos_y = g_fc_pos_y.load(std::memory_order_relaxed);
+  s.pos_z = g_fc_pos_z.load(std::memory_order_relaxed);
+  s.yaw_deg = g_fc_yaw.load(std::memory_order_relaxed);
+  s.pitch_deg = g_fc_pitch.load(std::memory_order_relaxed);
+  s.roll_deg = g_fc_roll.load(std::memory_order_relaxed);
+  s.fov_scale = g_fc_fov.load(std::memory_order_relaxed);
+  return s;
+}
+
+void StoreLatestVpRows(const float rows[16]) {
+  const uint32_t seq = g_vp_seq.load(std::memory_order_relaxed);
+  g_vp_seq.store(seq + 1u, std::memory_order_release);
+  for (int i = 0; i < 16; ++i) {
+    g_vp_rows[i] = rows[i];
+  }
+  g_vp_valid.store(true, std::memory_order_relaxed);
+  g_vp_seq.store(seq + 2u, std::memory_order_release);
+}
+
+bool ReadLatestVpRows(double out_rows[16]) {
+  if (!g_vp_valid.load(std::memory_order_acquire)) {
+    return false;
+  }
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    const uint32_t s1 = g_vp_seq.load(std::memory_order_acquire);
+    if ((s1 & 1u) != 0u) {
+      continue;
+    }
+    for (int i = 0; i < 16; ++i) {
+      out_rows[i] = static_cast<double>(g_vp_rows[i]);
+    }
+    const uint32_t s2 = g_vp_seq.load(std::memory_order_acquire);
+    if (s1 == s2) {
+      return true;
+    }
+  }
+  return false;
+}
 
 double Dot3(const float* a, const float* b) {
   return static_cast<double>(a[0]) * b[0] + static_cast<double>(a[1]) * b[1] +
@@ -31,14 +85,17 @@ double Dot3(const float* a, const float* b) {
 }
 
 bool LooksLikePerspective(const float* m) {
+  const float* w = m + 12;
+  const double ww = Dot3(w, w);
+  if (!(ww > 1e-8) || !std::isfinite(ww)) {
+    return false;
+  }
   const float* x = m + 0;
   const float* y = m + 4;
   const float* z = m + 8;
-  const float* w = m + 12;
-  const double ww = Dot3(w, w);
   const double xx = Dot3(x, x);
   const double yy = Dot3(y, y);
-  if (!(ww > 1e-8) || !(xx > 1e-8) || !(yy > 1e-8)) {
+  if (!(xx > 1e-8) || !(yy > 1e-8)) {
     return false;
   }
   const double k = Dot3(z, w) / ww;
@@ -53,8 +110,8 @@ bool LooksLikePerspective(const float* m) {
   if (residual > 0.0025 * ww) {
     return false;
   }
-  const double aspect_ratio = std::sqrt(xx / yy);
-  return aspect_ratio > 0.48 && aspect_ratio < 0.65;
+  const double ratio_sq = xx / yy;
+  return ratio_sq > 0.2304 && ratio_sq < 0.4225;
 }
 
 int Detect16x9Perspective(const float m[16]) {
@@ -168,11 +225,8 @@ YetiParticleMode GetYetiParticleMode() {
 
 void SetFreeCameraEnabled(bool enabled) {
   g_freecam_enabled.store(enabled, std::memory_order_release);
-  std::lock_guard<std::mutex> lk(g_freecam_mtx);
-  g_freecam_state.enabled = enabled;
   if (!enabled) {
     g_freecam_hide_hud.store(false, std::memory_order_release);
-    g_freecam_state.hide_hud = false;
   }
 }
 
@@ -182,8 +236,6 @@ bool IsFreeCameraEnabled() {
 
 void SetFreeCameraHideHud(bool hide_hud) {
   g_freecam_hide_hud.store(hide_hud, std::memory_order_release);
-  std::lock_guard<std::mutex> lk(g_freecam_mtx);
-  g_freecam_state.hide_hud = hide_hud;
 }
 
 bool IsFreeCameraHideHud() {
@@ -191,30 +243,31 @@ bool IsFreeCameraHideHud() {
 }
 
 void ResetFreeCamera() {
-  std::lock_guard<std::mutex> lk(g_freecam_mtx);
-  const bool en = g_freecam_state.enabled;
-  const bool hh = g_freecam_state.hide_hud;
-  g_freecam_state = {};
-  g_freecam_state.enabled = en;
-  g_freecam_state.hide_hud = hh;
-  g_freecam_state.fov_scale = 1.0f;
+  std::lock_guard<std::mutex> lk(g_freecam_write_mtx);
+  g_fc_pos_x.store(0.0f, std::memory_order_relaxed);
+  g_fc_pos_y.store(0.0f, std::memory_order_relaxed);
+  g_fc_pos_z.store(0.0f, std::memory_order_relaxed);
+  g_fc_yaw.store(0.0f, std::memory_order_relaxed);
+  g_fc_pitch.store(0.0f, std::memory_order_relaxed);
+  g_fc_roll.store(0.0f, std::memory_order_relaxed);
+  g_fc_fov.store(1.0f, std::memory_order_relaxed);
 }
 
 void StepFreeCamera(float forward_cm, float right_cm, float up_cm, float yaw_delta_deg,
                     float pitch_delta_deg, float roll_delta_deg, float fov_delta) {
-  std::lock_guard<std::mutex> lk(g_freecam_mtx);
-  g_freecam_state.yaw_deg += yaw_delta_deg;
-  while (g_freecam_state.yaw_deg > 180.0f) g_freecam_state.yaw_deg -= 360.0f;
-  while (g_freecam_state.yaw_deg < -180.0f) g_freecam_state.yaw_deg += 360.0f;
-  g_freecam_state.pitch_deg =
-      std::clamp(g_freecam_state.pitch_deg + pitch_delta_deg, -85.0f, 85.0f);
-  g_freecam_state.roll_deg =
-      std::clamp(g_freecam_state.roll_deg + roll_delta_deg, -75.0f, 75.0f);
-  g_freecam_state.fov_scale =
-      std::clamp(g_freecam_state.fov_scale + fov_delta, 0.35f, 1.65f);
+  std::lock_guard<std::mutex> lk(g_freecam_write_mtx);
+  float next_yaw = g_fc_yaw.load(std::memory_order_relaxed) + yaw_delta_deg;
+  while (next_yaw > 180.0f) next_yaw -= 360.0f;
+  while (next_yaw < -180.0f) next_yaw += 360.0f;
+  const float next_pitch =
+      std::clamp(g_fc_pitch.load(std::memory_order_relaxed) + pitch_delta_deg, -85.0f, 85.0f);
+  const float next_roll =
+      std::clamp(g_fc_roll.load(std::memory_order_relaxed) + roll_delta_deg, -75.0f, 75.0f);
+  const float next_fov =
+      std::clamp(g_fc_fov.load(std::memory_order_relaxed) + fov_delta, 0.35f, 1.65f);
 
-  const float yaw = g_freecam_state.yaw_deg * kDegToRad;
-  const float pitch = g_freecam_state.pitch_deg * kDegToRad;
+  const float yaw = next_yaw * kDegToRad;
+  const float pitch = next_pitch * kDegToRad;
   const float cy = std::cos(yaw);
   const float sy = std::sin(yaw);
   const float cp = std::cos(pitch);
@@ -226,16 +279,42 @@ void StepFreeCamera(float forward_cm, float right_cm, float up_cm, float yaw_del
   const float rgt_x = cy;
   const float rgt_z = -sy;
 
-  g_freecam_state.pos_x += forward_cm * fwd_x + right_cm * rgt_x;
-  g_freecam_state.pos_y += forward_cm * fwd_y + up_cm;
-  g_freecam_state.pos_z += forward_cm * fwd_z + right_cm * rgt_z;
+  g_fc_yaw.store(next_yaw, std::memory_order_relaxed);
+  g_fc_pitch.store(next_pitch, std::memory_order_relaxed);
+  g_fc_roll.store(next_roll, std::memory_order_relaxed);
+  g_fc_fov.store(next_fov, std::memory_order_relaxed);
+  g_fc_pos_x.store(g_fc_pos_x.load(std::memory_order_relaxed) + forward_cm * fwd_x + right_cm * rgt_x,
+                   std::memory_order_relaxed);
+  g_fc_pos_y.store(g_fc_pos_y.load(std::memory_order_relaxed) + forward_cm * fwd_y + up_cm,
+                   std::memory_order_relaxed);
+  g_fc_pos_z.store(g_fc_pos_z.load(std::memory_order_relaxed) + forward_cm * fwd_z + right_cm * rgt_z,
+                   std::memory_order_relaxed);
 }
 
 FreeCameraSnapshot GetFreeCameraSnapshot() {
-  std::lock_guard<std::mutex> lk(g_freecam_mtx);
-  g_freecam_state.enabled = g_freecam_enabled.load(std::memory_order_relaxed);
-  g_freecam_state.hide_hud = g_freecam_hide_hud.load(std::memory_order_relaxed);
-  return g_freecam_state;
+  return LoadFreeCamAtomic();
+}
+
+bool ProjectWorldPointToScreen(float wx, float wy, float wz, float& out_nx, float& out_ny) {
+  double rows[16];
+  if (!ReadLatestVpRows(rows)) {
+    return false;
+  }
+  const double clip_x = rows[0] * wx + rows[1] * wy + rows[2] * wz + rows[3];
+  const double clip_y = rows[4] * wx + rows[5] * wy + rows[6] * wz + rows[7];
+  const double clip_w = rows[12] * wx + rows[13] * wy + rows[14] * wz + rows[15];
+  if (!(clip_w > 0.001) || !std::isfinite(clip_w)) {
+    return false;
+  }
+  const double nx = 0.5 + 0.5 * (clip_x / clip_w);
+  const double ny = 0.5 - 0.5 * (clip_y / clip_w);
+  if (!std::isfinite(nx) || !std::isfinite(ny) || nx < 0.05 || nx > 0.95 || ny < 0.05 ||
+      ny > 0.95) {
+    return false;
+  }
+  out_nx = static_cast<float>(nx);
+  out_ny = static_cast<float>(ny);
+  return true;
 }
 
 }
@@ -288,8 +367,7 @@ REX_HOOK_RAW(sub_825723E0) {
   }
   const double af = ::native_x_renderer::AspectFactor();
   const bool freecam = g_freecam_enabled.load(std::memory_order_relaxed);
-  if (!g_in_hud_2d && (freecam || std::abs(af - 1.0) > 0.01) && ctx.r6.u32 == 4u &&
-      ctx.r5.u32 != 0u) {
+  if (!g_in_hud_2d && ctx.r6.u32 == 4u && ctx.r5.u32 != 0u) {
     auto* ptr = ::rex::memory::GuestPtr<::rex::be_f32*>(base, ctx.r5.u32);
     float m[16];
     for (int i = 0; i < 16; ++i) {
@@ -297,17 +375,19 @@ REX_HOOK_RAW(sub_825723E0) {
     }
     const int layout = Detect16x9Perspective(m);
     if (layout != 0) {
-      if (freecam) {
-        const auto fc = applehead::gfx::GetFreeCameraSnapshot();
-        float rows[16];
-        if (layout == 1) {
-          for (int i = 0; i < 16; ++i) rows[i] = m[i];
-        } else {
-          for (int r = 0; r < 4; ++r) {
-            for (int c = 0; c < 4; ++c) rows[r * 4 + c] = m[c * 4 + r];
-          }
+      float rows[16];
+      if (layout == 1) {
+        for (int i = 0; i < 16; ++i) rows[i] = m[i];
+      } else {
+        for (int r = 0; r < 4; ++r) {
+          for (int c = 0; c < 4; ++c) rows[r * 4 + c] = m[c * 4 + r];
         }
+      }
+
+      if (freecam) {
+        const auto fc = LoadFreeCamAtomic();
         ApplyFreeCamAndAspectToRows(rows, af, fc);
+        StoreLatestVpRows(rows);
         for (int r = 0; r < 4; ++r) {
           for (int c = 0; c < 4; ++c) {
             ptr[r * 4 + c] = (layout == 1) ? rows[r * 4 + c] : rows[c * 4 + r];
@@ -324,27 +404,34 @@ REX_HOOK_RAW(sub_825723E0) {
         return;
       }
 
-      const int idx[4] = {
-          layout == 1 ? 0 : 0,
-          layout == 1 ? 1 : 4,
-          layout == 1 ? 2 : 8,
-          layout == 1 ? 3 : 12,
-      };
-      float saved[4];
-      const float inv_af = static_cast<float>(1.0 / af);
-      for (int k = 0; k < 4; ++k) {
-        saved[k] = m[idx[k]];
-        ptr[idx[k]] = saved[k] * inv_af;
+      if (std::abs(af - 1.0) > 0.01) {
+        const float inv_af = static_cast<float>(1.0 / af);
+        for (int k = 0; k < 4; ++k) {
+          rows[k] *= inv_af;
+        }
+        StoreLatestVpRows(rows);
+        const int idx[4] = {
+            layout == 1 ? 0 : 0,
+            layout == 1 ? 1 : 4,
+            layout == 1 ? 2 : 8,
+            layout == 1 ? 3 : 12,
+        };
+        float saved[4];
+        for (int k = 0; k < 4; ++k) {
+          saved[k] = m[idx[k]];
+          ptr[idx[k]] = saved[k] * inv_af;
+        }
+        ::native_x_renderer::detail::Enter(
+            ::native_x_renderer::Call::kSetVertexShaderConstantF, ctx, base);
+        __imp__sub_825723E0(ctx, base);
+        ::native_x_renderer::detail::Leave(
+            ::native_x_renderer::Call::kSetVertexShaderConstantF, ctx, base);
+        for (int k = 0; k < 4; ++k) {
+          ptr[idx[k]] = saved[k];
+        }
+        return;
       }
-      ::native_x_renderer::detail::Enter(
-          ::native_x_renderer::Call::kSetVertexShaderConstantF, ctx, base);
-      __imp__sub_825723E0(ctx, base);
-      ::native_x_renderer::detail::Leave(
-          ::native_x_renderer::Call::kSetVertexShaderConstantF, ctx, base);
-      for (int k = 0; k < 4; ++k) {
-        ptr[idx[k]] = saved[k];
-      }
-      return;
+      StoreLatestVpRows(rows);
     }
   }
   ::native_x_renderer::detail::Enter(
@@ -367,27 +454,33 @@ NATIVE_X_RENDERER_HOOK(8257F7F0, Present)
 REX_EXTERN(__imp__sub_82F897C8);
 REX_HOOK_RAW(sub_82F897C8) {
   const int mode = g_yeti_blur_mode.load(std::memory_order_relaxed);
-  if (mode == static_cast<int>(applehead::gfx::YetiBlurMode::kOff) ||
-      mode == static_cast<int>(applehead::gfx::YetiBlurMode::kNoPostFx)) {
-    return;
-  }
-  if (mode == static_cast<int>(applehead::gfx::YetiBlurMode::kReduced) && ctx.r3.u32 != 0u) {
-    auto* iter_ptr = ::rex::memory::GuestPtr<::rex::be_u32*>(base, ctx.r3.u32 + 192u);
-    const ::rex::u32 orig = *iter_ptr;
-    *iter_ptr = 0u;
-    __imp__sub_82F897C8(ctx, base);
-    *iter_ptr = orig;
-    return;
+  if (ctx.r3.u32 >= 0x10000u && ctx.r3.u32 < 0xF0000000u) {
+    if (mode == static_cast<int>(applehead::gfx::YetiBlurMode::kOff)) {
+      auto* iter_ptr = ::rex::memory::GuestPtr<::rex::be_u32*>(base, ctx.r3.u32 + 192u);
+      auto* flags_ptr = ::rex::memory::GuestPtr<::rex::be_u32*>(base, ctx.r3.u32 + 308u);
+      const ::rex::u32 orig_iter = *iter_ptr;
+      const ::rex::u32 orig_flags = *flags_ptr;
+      *iter_ptr = 0u;
+      *flags_ptr = orig_flags & ~0x20000000u;
+      __imp__sub_82F897C8(ctx, base);
+      *flags_ptr = orig_flags;
+      *iter_ptr = orig_iter;
+      return;
+    }
+    if (mode == static_cast<int>(applehead::gfx::YetiBlurMode::kReduced)) {
+      auto* iter_ptr = ::rex::memory::GuestPtr<::rex::be_u32*>(base, ctx.r3.u32 + 192u);
+      const ::rex::u32 orig = *iter_ptr;
+      *iter_ptr = 0u;
+      __imp__sub_82F897C8(ctx, base);
+      *iter_ptr = orig;
+      return;
+    }
   }
   __imp__sub_82F897C8(ctx, base);
 }
 
 REX_EXTERN(__imp__sub_82F80388);
 REX_HOOK_RAW(sub_82F80388) {
-  const int mode = g_yeti_blur_mode.load(std::memory_order_relaxed);
-  if (mode == static_cast<int>(applehead::gfx::YetiBlurMode::kNoPostFx)) {
-    return;
-  }
   __imp__sub_82F80388(ctx, base);
 }
 
@@ -401,12 +494,6 @@ REX_HOOK_RAW(sub_82F89C30) {
 
 REX_EXTERN(__imp__sub_82F8B9C0);
 REX_HOOK_RAW(sub_82F8B9C0) {
-  const int pmode = g_yeti_particle_mode.load(std::memory_order_relaxed);
-  const int bmode = g_yeti_blur_mode.load(std::memory_order_relaxed);
-  if (pmode <= static_cast<int>(applehead::gfx::YetiParticleMode::kReduced) ||
-      bmode == static_cast<int>(applehead::gfx::YetiBlurMode::kNoPostFx)) {
-    return;
-  }
   __imp__sub_82F8B9C0(ctx, base);
 }
 

@@ -63,6 +63,7 @@
 #include "launcher_hub.h"
 #include "mod_manager.h"
 #include "native_x_renderer_profile.h"
+#include "recomp_achievements_bridge.h"
 #include "shape360_menu_mod.h"
 #include "version.h"
 
@@ -108,13 +109,15 @@ class AppleheadSettings final : public rex::SettingOwner {
   REX_SETTING(std::string, hdr_mode, "off",
               "HDR output mode: off (SDR) or auto_hdr (DXGI Swapchain for Windows Auto HDR / RTX HDR)");
   REX_SETTING(std::string, yeti_blur_mode, "original",
-              "Yeti post-processing mode: original, reduced, off, or no_postfx");
+              "Yeti post-processing mode: original, reduced, or off");
   REX_SETTING(std::string, yeti_particles, "normal",
               "Yeti stage particle density: off, reduced, normal, or ultra");
   REX_SETTING(bool, yeti_reflections, true,
               "Enable Yeti planar floor reflection pass");
   REX_SETTING(bool, skip_launcher, false,
               "Skip the Pre-Launch Hub and boot straight into the game");
+  REX_SETTING(bool, nintendo_swap_ab, true,
+              "Swap A/B confirm and back buttons to match Nintendo controller labels");
   REX_SETTING(std::string, mic_device, "default",
               "Singing microphone: '' (disabled), 'default' (Windows default), or device name");
   REX_SETTING(bool, log_menu_buttons, false,
@@ -138,8 +141,21 @@ void ApplyRegistryText(rex::SettingLayer layer, std::string_view name, std::stri
   }
 }
 
+bool IsTemporalUpscalerMode(std::string_view aa) {
+  return aa == "dlaa" || aa.rfind("fsr_", 0) == 0 || aa.rfind("dlss_", 0) == 0;
+}
+
+void ApplyAntialiasingMode(std::string_view aa, rex::SettingLayer layer) {
+  ApplyRegistryText(layer, "native_x_renderer.antialiasing", aa);
+  if (IsTemporalUpscalerMode(aa)) {
+    ApplyRegistryText(layer, "native_x_renderer.scene_scale", "0");
+  } else {
+    ApplyRegistryText(layer, "native_x_renderer.frame_generation", "false");
+  }
+}
+
 void ApplyAspectMode(std::string_view mode, rex::SettingLayer layer,
-                     bool include_native_startup = true) {
+                     bool include_native_startup = true, bool native_backend_active = false) {
   if (mode == "stretch") {
     ApplyRegistryText(layer, "gpu.xenos.present_letterbox", "false");
     ApplyRegistryText(layer, "gpu.xenos.present_aspect", "");
@@ -152,7 +168,8 @@ void ApplyAspectMode(std::string_view mode, rex::SettingLayer layer,
              mode == "4:3") {
     ApplyRegistryText(layer, "gpu.xenos.present_letterbox", "true");
     ApplyRegistryText(layer, "gpu.xenos.present_aspect", mode == "32:9" ? "21:9" : mode);
-    ApplyRegistryText(layer, "ui.aspect_ratio", mode == "32:9" ? "stretch" : mode);
+    ApplyRegistryText(layer, "ui.aspect_ratio",
+                      native_backend_active ? "stretch" : (mode == "32:9" ? "stretch" : mode));
     if (include_native_startup) {
       if (mode == "16:10") {
         ApplyRegistryText(layer, "native_x_renderer.fill_screen", "true");
@@ -245,10 +262,7 @@ void ApplyAudioInitSettings(std::string_view output_device, std::string_view cha
 }
 
 applehead::gfx::YetiBlurMode ParseYetiBlurMode(std::string_view text) {
-  if (text == "no_postfx") {
-    return applehead::gfx::YetiBlurMode::kNoPostFx;
-  }
-  if (text == "off") {
+  if (text == "no_postfx" || text == "off") {
     return applehead::gfx::YetiBlurMode::kOff;
   }
   if (text == "reduced") {
@@ -355,15 +369,50 @@ std::filesystem::path GetExecutableDir() {
   return std::filesystem::current_path(ec).lexically_normal();
 }
 
-void EnsureCustomTexturesFolderAndGuide(const std::filesystem::path& exe_dir) {
-  if (exe_dir.empty()) {
+std::filesystem::path RecompLauncherDataDir() {
+#ifdef _WIN32
+  char* env = nullptr;
+  size_t len = 0;
+  if (_dupenv_s(&env, &len, "RECOMPLAUNCHER_DATA") == 0 && env != nullptr) {
+    std::filesystem::path out = (*env != '\0') ? std::filesystem::path(env)
+                                               : (GetExecutableDir() / "data");
+    std::free(env);
+    return out;
+  }
+  return GetExecutableDir() / "data";
+#else
+  if (const char* env = std::getenv("RECOMPLAUNCHER_DATA"); env && *env) {
+    return std::filesystem::path(env);
+  }
+  return GetExecutableDir() / "data";
+#endif
+}
+
+std::filesystem::path GetUserDataRoot() {
+  const auto exe_dir = GetExecutableDir();
+  std::error_code ec;
+  if (!exe_dir.empty() && std::filesystem::exists(exe_dir / "portable.txt", ec)) {
+    return exe_dir;
+  }
+  if (applehead::updater::IsManagedByRecompLauncher()) {
+    const auto data_dir = RecompLauncherDataDir();
+    if (!data_dir.empty()) {
+      return data_dir;
+    }
+  }
+  return exe_dir;
+}
+
+void EnsureCustomTexturesFolderAndGuide(const std::filesystem::path& docs_root,
+                                        const std::filesystem::path& data_root) {
+  if (data_root.empty()) {
     return;
   }
   std::error_code ec;
-  const auto tex_dir = exe_dir / "textures";
+  const auto tex_dir = data_root / "textures";
   std::filesystem::create_directories(tex_dir, ec);
   const auto dst = tex_dir / "LEEME-TEXTURAS.txt";
-  const auto src = exe_dir / "docs" / "LEEME-TEXTURAS.txt";
+  const auto src = docs_root / "docs" / "LEEME-TEXTURAS.txt";
   if (!std::filesystem::exists(dst, ec) && std::filesystem::is_regular_file(src, ec)) {
     std::filesystem::copy_file(src, dst, ec);
   }
@@ -557,16 +606,104 @@ rex::i32 FindStringIndex(const std::array<const char*, N>& items, std::string_vi
   return fallback;
 }
 
+enum class HudIconKind {
+  kSettings,
+  kKinect,
+  kPause,
+  kSkip,
+};
+
+bool DrawHudIconButton(const char* id, HudIconKind kind, float btn_sz, float scale,
+                       bool has_status_dot, ImU32 status_dot_col, const char* tooltip,
+                       ImFont* ui_font, bool& out_hovered, ImVec2& out_tip_anchor,
+                       const char*& out_tip_text) {
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const ImVec2 p0 = ImGui::GetCursorScreenPos();
+  const ImVec2 p1(p0.x + btn_sz, p0.y + btn_sz);
+  const bool clicked = ImGui::InvisibleButton(id, ImVec2(btn_sz, btn_sz));
+  const bool hovered = ImGui::IsItemHovered();
+  const bool active = ImGui::IsItemActive();
+  out_hovered = out_hovered || hovered;
+
+  const ImU32 bg = active ? IM_COL32(52, 78, 114, 245)
+                          : (hovered ? IM_COL32(34, 52, 78, 235) : IM_COL32(20, 29, 44, 185));
+  const ImU32 stroke = hovered ? IM_COL32(215, 236, 255, 220) : IM_COL32(175, 210, 242, 48);
+  const ImU32 icon_col = hovered ? IM_COL32(246, 251, 255, 255) : IM_COL32(212, 230, 248, 235);
+  const float rnd = 8.0f * scale;
+  dl->AddRectFilled(p0, p1, bg, rnd);
+  dl->AddRect(p0, p1, stroke, rnd, 0, hovered ? 1.4f : 1.0f);
+
+  const ImVec2 c(p0.x + btn_sz * 0.5f, p0.y + btn_sz * 0.5f);
+  if (kind == HudIconKind::kSettings) {
+    const float r_ring = 5.4f * scale;
+    const float r_in = 6.2f * scale;
+    const float r_out = 8.6f * scale;
+    for (int i = 0; i < 8; ++i) {
+      const float a = static_cast<float>(i) * (3.14159265f * 0.25f);
+      const float ca = std::cos(a);
+      const float sa = std::sin(a);
+      dl->AddLine(ImVec2(c.x + ca * r_in, c.y + sa * r_in),
+                  ImVec2(c.x + ca * r_out, c.y + sa * r_out), icon_col, 2.3f * scale);
+    }
+    dl->AddCircle(c, r_ring, icon_col, 20, 2.0f * scale);
+    dl->AddCircleFilled(c, 2.1f * scale, IM_COL32(16, 24, 36, 240), 12);
+  } else if (kind == HudIconKind::kKinect) {
+    const float bw = 9.4f * scale;
+    const float bh = 2.6f * scale;
+    const float bar_y = c.y - 2.6f * scale;
+    dl->AddRectFilled(ImVec2(c.x - bw, bar_y - bh), ImVec2(c.x + bw, bar_y + bh), icon_col,
+                      2.3f * scale);
+    dl->AddRectFilled(ImVec2(c.x - 1.3f * scale, bar_y + bh - 0.5f),
+                      ImVec2(c.x + 1.3f * scale, bar_y + bh + 3.2f * scale), icon_col, 0.5f);
+    dl->AddRectFilled(ImVec2(c.x - 5.2f * scale, c.y + 3.8f * scale),
+                      ImVec2(c.x + 5.2f * scale, c.y + 5.8f * scale), icon_col, 1.2f * scale);
+    const ImU32 dark_lens = IM_COL32(16, 24, 38, 255);
+    dl->AddCircleFilled(ImVec2(c.x - 4.8f * scale, bar_y), 1.3f * scale, dark_lens, 10);
+    dl->AddCircleFilled(ImVec2(c.x + 0.5f * scale, bar_y), 1.8f * scale, dark_lens, 12);
+    dl->AddCircleFilled(ImVec2(c.x + 5.1f * scale, bar_y), 1.2f * scale, dark_lens, 10);
+    if (has_status_dot) {
+      dl->AddCircleFilled(ImVec2(p1.x - 4.5f * scale, p0.y + 4.5f * scale), 2.7f * scale,
+                          status_dot_col, 12);
+    }
+  } else if (kind == HudIconKind::kPause) {
+    const float bar_w = 3.0f * scale;
+    const float bar_h = 6.2f * scale;
+    const float gap = 2.6f * scale;
+    dl->AddRectFilled(ImVec2(c.x - gap - bar_w, c.y - bar_h),
+                      ImVec2(c.x - gap, c.y + bar_h), icon_col, 1.2f * scale);
+    dl->AddRectFilled(ImVec2(c.x + gap, c.y - bar_h),
+                      ImVec2(c.x + gap + bar_w, c.y + bar_h), icon_col, 1.2f * scale);
+  } else if (kind == HudIconKind::kSkip) {
+    const float th = 5.4f * scale;
+    const float x0 = c.x - 7.4f * scale;
+    const float x1 = c.x - 1.6f * scale;
+    const float x2 = c.x + 4.2f * scale;
+    dl->AddTriangleFilled(ImVec2(x0, c.y - th), ImVec2(x0, c.y + th), ImVec2(x1, c.y), icon_col);
+    dl->AddTriangleFilled(ImVec2(x1, c.y - th), ImVec2(x1, c.y + th), ImVec2(x2, c.y), icon_col);
+    dl->AddRectFilled(ImVec2(x2 + 1.0f * scale, c.y - th),
+                      ImVec2(x2 + 3.2f * scale, c.y + th), icon_col, 1.0f * scale);
+  }
+
+  if (hovered && tooltip && *tooltip) {
+    out_tip_anchor = ImVec2(p0.x, p1.y + 6.0f * scale);
+    out_tip_text = tooltip;
+  }
+  (void)ui_font;
+  return clicked;
+}
+
 class VirtualKinectHudDialog final : public rex::ui::DialogBase {
  public:
   void Bind(rex::ui::IUISystem* ui, rex::gpu::IGraphicsSystem* graphics,
             rex::hid::IInputSystem* input, AppleheadSettings* settings,
-            applehead::overlays::AppleheadModalOverlays* modal_overlays) {
+            applehead::overlays::AppleheadModalOverlays* modal_overlays,
+            std::function<bool()> is_spanish) {
     ui_ = ui;
     graphics_ = graphics;
     input_ = input;
     settings_ = settings;
     modal_overlays_ = modal_overlays;
+    is_spanish_fn_ = std::move(is_spanish);
   }
 
   void SetSuppressed(bool suppressed) { suppressed_ = suppressed; }
@@ -584,6 +721,7 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
     input_ = nullptr;
     settings_ = nullptr;
     modal_overlays_ = nullptr;
+    is_spanish_fn_ = {};
     std::lock_guard<std::mutex> lock(pending_mtx_);
     pending_actions_.clear();
   }
@@ -601,6 +739,7 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
         if (fn) fn();
       }
     }
+    applehead::achievements::TickFrame(ui_);
     if (suppressed_ || !ui_ || !settings_) {
       applehead::nui::SetHudPointerCaptured(false);
       return true;
@@ -613,17 +752,23 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
 
     if (modal_overlays_ && modal_overlays_->IsAnyOpen()) {
       applehead::nui::SetHudPointerCaptured(true);
+      applehead::shape360::UpdateDirectMenuInput({.overlay_open = true});
       modal_overlays_->Draw(io);
       return true;
     }
 
     if (ui_->IsAnyOverlayVisible() || ui_->IsSettingsMenuOpen() || ui_->IsGameMenuOpen()) {
       applehead::nui::SetHudPointerCaptured(false);
+      applehead::shape360::UpdateDirectMenuInput({.overlay_open = true});
       return true;
     }
 
     const auto hud = applehead::nui::GetVirtualHudState();
     const bool carousel_open = applehead::shape360::IsOptionsCarouselActive();
+    if (native_x_renderer::Renders()) {
+      native_x_renderer::SetMainActivity(!hud.has_menu_buttons && !hud.on_main_menu &&
+                                         !carousel_open);
+    }
 
     rex::u16 pad_buttons = 0;
     rex::u16 pad_just_pressed = 0;
@@ -636,6 +781,16 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
       }
     }
     prev_pad_buttons_ = pad_buttons;
+
+    const auto glyph_fam = applehead::nui::GetControllerGlyphFamily();
+    const bool is_nintendo_pad =
+        (glyph_fam == applehead::nui::ControllerGlyphFamily::kNintendo);
+    const bool swap_ab = is_nintendo_pad && applehead::nui::GetNintendoSwapAB();
+    {
+      const float lx = static_cast<float>(pad_state.thumb_lx) / 32767.0f;
+      const float ly = static_cast<float>(pad_state.thumb_ly) / 32767.0f;
+      applehead::nui::UpdateGamepadSnapshot(lx, ly, pad_buttons, is_nintendo_pad);
+    }
 
     const bool l3_r3_chord =
         ((pad_buttons & (rex::hid::kPadLeftThumb | rex::hid::kPadRightThumb)) ==
@@ -651,7 +806,15 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
       }
     }
 
+    bool dm_up = false;
+    bool dm_down = false;
+    bool dm_left = false;
+    bool dm_right = false;
+    bool dm_confirm = false;
+    bool dm_back = false;
+
     if (applehead::gfx::IsFreeCameraEnabled()) {
+      applehead::shape360::UpdateDirectMenuInput({.freecam_active = true});
       const float dt = std::clamp(io.DeltaTime, 0.001f, 0.10f);
       const float speed_mult = io.KeyShift ? 2.6f : (io.KeyCtrl ? 0.30f : 1.0f);
       const float move_speed = 320.0f * speed_mult * dt;
@@ -723,43 +886,96 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
         return true;
       }
     } else {
-      if ((pad_just_pressed & (rex::hid::kPadA | rex::hid::kPadStart)) != 0) {
+      const float lx_n = static_cast<float>(pad_state.thumb_lx) / 32767.0f;
+      const float ly_n = static_cast<float>(pad_state.thumb_ly) / 32767.0f;
+      const double now_s = ImGui::GetTime();
+      auto sample_pad_dir = [&](int slot, bool held_now) -> bool {
+        if (!held_now) {
+          pad_next_repeat_s_[slot] = 0.0;
+          return false;
+        }
+        if (pad_next_repeat_s_[slot] <= 0.0) {
+          pad_next_repeat_s_[slot] = now_s + 0.36;
+          return true;
+        }
+        if (now_s >= pad_next_repeat_s_[slot]) {
+          pad_next_repeat_s_[slot] = now_s + 0.095;
+          return true;
+        }
+        return false;
+      };
+
+      const bool dir_u = (pad_buttons & rex::hid::kPadDPadUp) != 0 || ly_n > 0.45f;
+      const bool dir_d = (pad_buttons & rex::hid::kPadDPadDown) != 0 || ly_n < -0.45f;
+      const bool dir_l = (pad_buttons & rex::hid::kPadDPadLeft) != 0 || lx_n < -0.45f;
+      const bool dir_r = (pad_buttons & rex::hid::kPadDPadRight) != 0 || lx_n > 0.45f;
+      const bool pad_up_trig = sample_pad_dir(0, dir_u);
+      const bool pad_dn_trig = sample_pad_dir(1, dir_d);
+      const bool pad_lt_trig = sample_pad_dir(2, dir_l);
+      const bool pad_rt_trig = sample_pad_dir(3, dir_r);
+
+      const rex::u16 confirm_mask = swap_ab ? rex::hid::kPadB : rex::hid::kPadA;
+      const rex::u16 back_mask = swap_ab ? rex::hid::kPadA : rex::hid::kPadB;
+      const rex::u16 tuner_mask =
+          swap_ab ? (rex::hid::kPadX | rex::hid::kPadY) : rex::hid::kPadY;
+
+      const bool pad_confirm_trig = (pad_just_pressed & confirm_mask) != 0;
+      const bool pad_back_trig = (pad_just_pressed & back_mask) != 0;
+      const bool key_confirm_trig =
+          ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
+          ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
+          ImGui::IsKeyPressed(ImGuiKey_Space, false);
+      const bool key_back_trig =
+          ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+          ImGui::IsKeyPressed(ImGuiKey_Backspace, false);
+
+      const bool allow_wasd = hud.has_menu_buttons || carousel_open;
+      dm_up = ImGui::IsKeyPressed(ImGuiKey_UpArrow, true) ||
+              (allow_wasd && ImGui::IsKeyPressed(ImGuiKey_W, true)) || pad_up_trig;
+      dm_down = ImGui::IsKeyPressed(ImGuiKey_DownArrow, true) ||
+                (allow_wasd && ImGui::IsKeyPressed(ImGuiKey_S, true)) || pad_dn_trig;
+      dm_left = ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true) ||
+                (allow_wasd && ImGui::IsKeyPressed(ImGuiKey_A, true)) || pad_lt_trig;
+      dm_right = ImGui::IsKeyPressed(ImGuiKey_RightArrow, true) ||
+                 (allow_wasd && ImGui::IsKeyPressed(ImGuiKey_D, true)) || pad_rt_trig;
+      dm_confirm = key_confirm_trig || pad_confirm_trig;
+      dm_back = key_back_trig || pad_back_trig;
+
+      if (!hud.has_menu_buttons && !carousel_open &&
+          (key_confirm_trig || pad_confirm_trig || (pad_just_pressed & rex::hid::kPadStart) != 0)) {
+        applehead::nui::TriggerVirtualWaveNow();
+      } else if ((pad_just_pressed & rex::hid::kPadStart) != 0) {
         if (carousel_open) {
           applehead::shape360::RequestOptionsCarouselConfirm();
         } else if (!hud.has_menu_buttons) {
-          applehead::nui::TriggerVirtualWaveNow();
+          applehead::nui::TriggerGuidePauseNow();
         }
       }
-      if ((pad_just_pressed & rex::hid::kPadY) != 0 && !carousel_open) {
-        if (modal_overlays_) {
-          modal_overlays_->OpenKinectTuner();
-        }
+      if ((pad_just_pressed & tuner_mask) != 0 && !carousel_open && modal_overlays_) {
+        modal_overlays_->OpenKinectTuner(false);
       }
     }
     const float w = io.DisplaySize.x;
     const float h = io.DisplaySize.y;
     const float scale = std::clamp(h / 720.0f, 0.80f, 2.0f);
+    const bool es = is_spanish_fn_ ? is_spanish_fn_() : true;
     ImFont* ui_font = ui_->GetDialogFont(rex::ui::DialogFont::kSemiBold);
     bool toolbar_hovered = false;
+    ImVec2 tip_anchor{};
+    const char* tip_text = nullptr;
 
     if (settings_->show_virtual_hud.Get()) {
-      ImGui::SetNextWindowPos(ImVec2(16.0f * scale, h - 16.0f * scale), ImGuiCond_Always,
-                              ImVec2(0.0f, 1.0f));
-      ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * scale);
-      ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 7.0f * scale);
-      ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.2f);
-      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * scale, 6.0f * scale));
-      ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f * scale, 5.0f * scale));
-      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(7.0f * scale, 4.0f * scale));
+      ImGui::SetNextWindowPos(ImVec2(14.0f * scale, 14.0f * scale), ImGuiCond_Always,
+                              ImVec2(0.0f, 0.0f));
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 11.0f * scale);
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.1f);
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f * scale, 5.0f * scale));
+      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(5.0f * scale, 0.0f));
 
-      ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.05f, 0.07f, 0.11f, 0.86f));
+      ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.04f, 0.06f, 0.10f, 0.80f));
       ImGui::PushStyleColor(ImGuiCol_Border,
-                            hud.hovered ? ImVec4(0.84f, 0.93f, 1.00f, 0.90f)
-                                        : ImVec4(0.72f, 0.85f, 0.98f, 0.42f));
-      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.12f, 0.16f, 0.23f, 0.95f));
-      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.26f, 0.36f, 0.50f, 0.98f));
-      ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.36f, 0.49f, 0.66f, 1.00f));
-      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.98f, 1.00f, 1.00f));
+                            hud.hovered ? ImVec4(0.84f, 0.93f, 1.00f, 0.82f)
+                                        : ImVec4(0.75f, 0.87f, 0.98f, 0.34f));
 
       if (ui_font) {
         ImGui::PushFont(ui_font);
@@ -771,51 +987,53 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
           ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove;
 
       if (ImGui::Begin("##AppleheadHudBar", nullptr, kBarFlags)) {
-        if (ImGui::Button("Configuración")) {
+        const float btn_sz = 30.0f * scale;
+        bool icon_hov = false;
+        const ImU32 kinect_dot =
+            !hud.active_virtual
+                ? ((hud.real_tracked_count > 0) ? IM_COL32(102, 224, 158, 255)
+                                                : IM_COL32(250, 200, 110, 255))
+                : IM_COL32(166, 216, 255, 235);
+
+        if (DrawHudIconButton("##hud_icon_cfg", HudIconKind::kSettings, btn_sz, scale, false, 0,
+                              es ? "Ajustes (F2)" : "Settings (F2)", ui_font, icon_hov,
+                              tip_anchor, tip_text)) {
           ui_->OpenSettingsMenu(0u);
         }
         ImGui::SameLine();
-        if (ImGui::Button("Pausa / Guía")) {
-          applehead::nui::TriggerGuidePauseNow();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Kinect (Y)")) {
+        if (DrawHudIconButton("##hud_icon_kinect", HudIconKind::kKinect, btn_sz, scale, true,
+                              kinect_dot,
+                              es ? "Configurador de Kinect (Y)" : "Kinect Configurator (Y)",
+                              ui_font, icon_hov, tip_anchor, tip_text)) {
           if (modal_overlays_) {
             modal_overlays_->OpenKinectTuner();
           }
         }
+        ImGui::SameLine();
+        if (DrawHudIconButton("##hud_icon_pause", HudIconKind::kPause, btn_sz, scale, false, 0,
+                              es ? "Pausar / Guia (Esc)" : "Pause / Guide (Esc)", ui_font,
+                              icon_hov, tip_anchor, tip_text)) {
+          applehead::nui::TriggerGuidePauseNow();
+        }
         if (!hud.has_menu_buttons) {
           ImGui::SameLine();
-          if (ImGui::Button("Empezar / Saltar")) {
+          if (DrawHudIconButton("##hud_icon_skip", HudIconKind::kSkip, btn_sz, scale, false, 0,
+                                es ? "Empezar / Saltar intro (Enter)"
+                                   : "Start / Skip Intro (Enter)",
+                                ui_font, icon_hov, tip_anchor, tip_text)) {
             applehead::nui::TriggerVirtualWaveNow();
           }
         }
 
         const double fps = graphics_ ? graphics_->GetFrameStats().fps : 0.0;
-        char info[64];
-        if (!hud.active_virtual) {
-          if (hud.real_tracked_count > 0) {
-            std::snprintf(info, sizeof(info), "%.0f FPS - Kinect (%d jug.)", fps,
-                          hud.real_tracked_count);
-          } else if (hud.real_detected_count > 0) {
-            std::snprintf(info, sizeof(info), "%.0f FPS - Kinect (detectado)", fps);
-          } else {
-            std::snprintf(info, sizeof(info), "%.0f FPS - Kinect (sin jugador)", fps);
-          }
-        } else if (hud.confirm_glove_ready) {
-          std::snprintf(info, sizeof(info), "%.0f FPS - Clic/Baja", fps);
-        } else if (hud.hovered) {
-          std::snprintf(info, sizeof(info), "%.0f FPS - %s", fps,
-                        hud.is_right_arm ? "Der *" : "Izq *");
-        } else {
-          std::snprintf(info, sizeof(info), "%.0f FPS - Virtual", fps);
-        }
-        ImGui::SameLine();
-        ImGui::TextColored(
-            hud.hovered ? ImVec4(0.86f, 0.95f, 1.00f, 1.00f) : ImVec4(0.74f, 0.84f, 0.94f, 0.92f),
-            "%s", info);
+        char fps_txt[24];
+        std::snprintf(fps_txt, sizeof(fps_txt), "%.0f FPS", fps);
+        ImGui::SameLine(0.0f, 7.0f * scale);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(ImVec4(0.80f, 0.90f, 0.98f, 0.92f), "%s", fps_txt);
 
         toolbar_hovered =
+            icon_hov ||
             ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) ||
             ImGui::IsAnyItemHovered() || ImGui::IsAnyItemActive();
       }
@@ -824,81 +1042,130 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
       if (ui_font) {
         ImGui::PopFont();
       }
-      ImGui::PopStyleColor(6);
-      ImGui::PopStyleVar(6);
-    }
+      ImGui::PopStyleColor(2);
+      ImGui::PopStyleVar(4);
 
-    bool opciones_hovered = false;
-    const bool on_main_menu =
-        hud.on_main_menu && applehead::shape360::IsNativeOpcionesButtonActive();
-    if (on_main_menu) {
-      ImGui::SetNextWindowPos(ImVec2(0.297f * w, 0.595f * h), ImGuiCond_Always,
-                              ImVec2(0.5f, 0.5f));
-      ImGui::SetNextWindowBgAlpha(0.0f);
-      if (ImGui::Begin("##AppleheadOpcionesHitZone", nullptr,
-                       ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                           ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-                           ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove |
-                           ImGuiWindowFlags_NoBackground)) {
-        if (ImGui::InvisibleButton("##NativeOpcionesHitBtn",
-                                   ImVec2(340.0f * scale, 78.0f * scale))) {
-          applehead::nui::TriggerGuidePauseNow();
-        }
-        opciones_hovered = ImGui::IsItemHovered();
-      }
-      ImGui::End();
-
-      if (hud.active_virtual || opciones_hovered) {
-        applehead::shape360::SetNativeOpcionesInteraction(
-            opciones_hovered || hud.opciones_hover, hud.opciones_progress);
-      }
-      if (opciones_hovered) {
-        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-      }
-    }
-
-    applehead::nui::SetHudPointerCaptured(toolbar_hovered || opciones_hovered);
-
-    if (!toolbar_hovered && !opciones_hovered && applehead::shape360::IsOptionsCarouselActive()) {
-      const float mnx = io.MousePos.x / w;
-      const float mny = io.MousePos.y / h;
-      if (mnx >= 0.45f && mnx <= 0.98f && mny >= 0.20f && mny <= 0.78f &&
-          ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-        applehead::shape360::RequestOptionsCarouselConfirm();
-      }
-    }
-
-    if (settings_->show_virtual_hud.Get() && hud.active_virtual && !toolbar_hovered && hud.aiming) {
-      ImDrawList* dl = ImGui::GetForegroundDrawList();
-      if (dl) {
-        const ImVec2 center(hud.cursor_nx * w, hud.cursor_ny * h);
-        const float r = (hud.hovered ? 18.0f : 13.0f) * scale;
-        const ImU32 ring_col =
-            hud.hovered ? IM_COL32(235, 246, 255, 240) : IM_COL32(180, 220, 255, 200);
-        dl->AddCircle(center, r, ring_col, 24, 2.2f * scale);
-        if (hud.hovered) {
-          dl->AddCircle(center, r + 4.5f * scale, IM_COL32(205, 232, 255, 230), 24, 1.8f * scale);
-        }
-        dl->AddCircleFilled(center, 3.2f * scale, ring_col, 12);
-
-        if (hud.has_menu_buttons && (hud.hovered || hud.confirm_glove_ready)) {
-          const char* tag = hud.confirm_glove_ready
-                                ? "MANTEN CLIC / BAJA"
-                                : (hud.is_right_arm ? "MANO DER *" : "MANO IZQ *");
-          const float font_px = 14.0f * scale;
-          const ImVec2 tsz = ui_font ? ui_font->CalcTextSizeA(font_px, FLT_MAX, 0.0f, tag)
-                                     : ImGui::CalcTextSize(tag);
-          const ImVec2 tpos(std::min(center.x + r + 8.0f * scale, w - tsz.x - 16.0f),
-                            std::max(8.0f, center.y - tsz.y * 0.5f));
-          dl->AddRectFilled(ImVec2(tpos.x - 6.0f, tpos.y - 3.0f),
-                            ImVec2(tpos.x + tsz.x + 6.0f, tpos.y + tsz.y + 3.0f),
-                            IM_COL32(12, 18, 28, 225), 6.0f);
+      if (tip_text && *tip_text) {
+        if (ImDrawList* tdl = ImGui::GetForegroundDrawList()) {
+          const float fpx = 12.5f * scale;
+          const ImVec2 tsz = ui_font ? ui_font->CalcTextSizeA(fpx, FLT_MAX, 0.0f, tip_text)
+                                     : ImGui::CalcTextSize(tip_text);
+          const ImVec2 pmin(tip_anchor.x, tip_anchor.y);
+          const ImVec2 pmax(pmin.x + tsz.x + 14.0f * scale, pmin.y + tsz.y + 8.0f * scale);
+          tdl->AddRectFilled(pmin, pmax, IM_COL32(10, 16, 26, 240), 6.0f * scale);
+          tdl->AddRect(pmin, pmax, IM_COL32(205, 231, 255, 180), 6.0f * scale);
+          const ImVec2 tpos(pmin.x + 7.0f * scale, pmin.y + 4.0f * scale);
           if (ui_font) {
-            dl->AddText(ui_font, font_px, tpos, IM_COL32(235, 246, 255, 255), tag);
+            tdl->AddText(ui_font, fpx, tpos, IM_COL32(240, 248, 255, 255), tip_text);
           } else {
-            dl->AddText(tpos, IM_COL32(235, 246, 255, 255), tag);
+            tdl->AddText(tpos, IM_COL32(240, 248, 255, 255), tip_text);
           }
         }
+      }
+    }
+
+    const float mnx = (w > 0.0f) ? (io.MousePos.x / w) : 0.0f;
+    const float mny = (h > 0.0f) ? (io.MousePos.y / h) : 0.0f;
+    const bool mouse_moved =
+        (io.MousePos.x >= 0.0f && io.MousePos.y >= 0.0f) &&
+        (prev_mouse_x_ < 0.0f || std::fabs(io.MousePos.x - prev_mouse_x_) > 1.5f ||
+         std::fabs(io.MousePos.y - prev_mouse_y_) > 1.5f);
+    prev_mouse_x_ = io.MousePos.x;
+    prev_mouse_y_ = io.MousePos.y;
+    const bool mouse_click = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+
+    applehead::nui::SetHudPointerCaptured(toolbar_hovered);
+
+    if (!applehead::gfx::IsFreeCameraEnabled()) {
+      applehead::shape360::DirectMenuInputFrame dm_in{};
+      dm_in.move_up = dm_up;
+      dm_in.move_down = dm_down;
+      dm_in.move_left = dm_left;
+      dm_in.move_right = dm_right;
+      dm_in.confirm = dm_confirm;
+      dm_in.back = dm_back;
+      dm_in.mouse_moved = mouse_moved && !toolbar_hovered;
+      dm_in.mouse_click = mouse_click && !toolbar_hovered;
+      dm_in.mouse_nx = mnx;
+      dm_in.mouse_ny = mny;
+      dm_in.mouse_wheel = toolbar_hovered ? 0.0f : io.MouseWheel;
+      dm_in.pointer_captured = toolbar_hovered;
+      dm_in.overlay_open = false;
+      dm_in.freecam_active = false;
+      dm_in.on_main_menu = hud.on_main_menu;
+      applehead::shape360::UpdateDirectMenuInput(dm_in);
+
+      if (!hud.has_menu_buttons && !carousel_open && mouse_click && !toolbar_hovered &&
+          !applehead::shape360::IsDirectMenuNavActive()) {
+        applehead::nui::TriggerVirtualWaveNow();
+      }
+    }
+
+    const auto focus_vis = applehead::shape360::GetDirectMenuFocusVisual();
+    if (settings_->show_virtual_hud.Get() && !applehead::gfx::IsFreeCameraEnabled()) {
+      ImDrawList* dl = ImGui::GetForegroundDrawList();
+      if (dl && focus_vis.visible) {
+        const ImVec2 fc(std::clamp(focus_vis.nx, 0.06f, 0.94f) * w,
+                        std::clamp(focus_vis.ny, 0.08f, 0.92f) * h);
+        const float box_w = focus_vis.is_carousel ? (140.0f * scale) : (108.0f * scale);
+        const float box_h = focus_vis.is_carousel ? (32.0f * scale) : (26.0f * scale);
+        const float len = 14.0f * scale;
+        const ImU32 col_outer = IM_COL32(205, 231, 255, 225);
+        const ImU32 col_inner = IM_COL32(245, 249, 253, 255);
+        const float x0 = fc.x - box_w;
+        const float y0 = fc.y - box_h;
+        const float x1 = fc.x + box_w;
+        const float y1 = fc.y + box_h;
+        dl->AddLine(ImVec2(x0, y0 + len), ImVec2(x0, y0), col_outer, 2.4f * scale);
+        dl->AddLine(ImVec2(x0, y0), ImVec2(x0 + len, y0), col_outer, 2.4f * scale);
+        dl->AddLine(ImVec2(x1 - len, y0), ImVec2(x1, y0), col_outer, 2.4f * scale);
+        dl->AddLine(ImVec2(x1, y0), ImVec2(x1, y0 + len), col_outer, 2.4f * scale);
+        dl->AddLine(ImVec2(x0, y1 - len), ImVec2(x0, y1), col_outer, 2.4f * scale);
+        dl->AddLine(ImVec2(x0, y1), ImVec2(x0 + len, y1), col_outer, 2.4f * scale);
+        dl->AddLine(ImVec2(x1 - len, y1), ImVec2(x1, y1), col_outer, 2.4f * scale);
+        dl->AddLine(ImVec2(x1, y1 - len), ImVec2(x1, y1), col_outer, 2.4f * scale);
+        dl->AddCircleFilled(fc, 3.6f * scale, col_inner, 14);
+        dl->AddCircle(fc, 8.5f * scale, col_outer, 20, 1.5f * scale);
+      }
+
+      if (dl && (focus_vis.visible || hud.has_menu_buttons || carousel_open)) {
+        const char* hint = nullptr;
+        if (glyph_fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
+          hint = es ? "[Cruceta] Mover  -  [X] Elegir  -  [Circulo] Atras  -  [Clic] Directo"
+                    : "[D-Pad] Move  -  [X] Select  -  [Circle] Back  -  [Click] Direct";
+        } else if (glyph_fam == applehead::nui::ControllerGlyphFamily::kNintendo) {
+          hint = es ? (swap_ab ? "[Cruceta] Mover  -  [A] Elegir  -  [B] Atras  -  [Clic] Directo"
+                               : "[Cruceta] Mover  -  [B] Elegir  -  [A] Atras  -  [Clic] Directo")
+                    : (swap_ab ? "[D-Pad] Move  -  [A] Select  -  [B] Back  -  [Click] Direct"
+                               : "[D-Pad] Move  -  [B] Select  -  [A] Back  -  [Click] Direct");
+        } else if (glyph_fam == applehead::nui::ControllerGlyphFamily::kXbox ||
+                   glyph_fam == applehead::nui::ControllerGlyphFamily::kGeneric) {
+          hint = es ? "[Cruceta] Mover  -  [A] Elegir  -  [B] Atras  -  [Clic] Directo"
+                    : "[D-Pad] Move  -  [A] Select  -  [B] Back  -  [Click] Direct";
+        } else {
+          hint = es ? "[Flechas] Mover  -  [Enter / Clic] Elegir  -  [Esc] Atras"
+                    : "[Arrows] Move  -  [Enter / Click] Select  -  [Esc] Back";
+        }
+        const float hpx = 12.5f * scale;
+        const ImVec2 hsz = ui_font ? ui_font->CalcTextSizeA(hpx, FLT_MAX, 0.0f, hint)
+                                   : ImGui::CalcTextSize(hint);
+        const ImVec2 hp((w - hsz.x) * 0.5f, h - 32.0f * scale);
+        dl->AddRectFilled(ImVec2(hp.x - 12.0f * scale, hp.y - 5.0f * scale),
+                          ImVec2(hp.x + hsz.x + 12.0f * scale, hp.y + hsz.y + 5.0f * scale),
+                          IM_COL32(11, 15, 23, 212), 8.0f * scale);
+        dl->AddRect(ImVec2(hp.x - 12.0f * scale, hp.y - 5.0f * scale),
+                    ImVec2(hp.x + hsz.x + 12.0f * scale, hp.y + hsz.y + 5.0f * scale),
+                    IM_COL32(205, 231, 255, 72), 8.0f * scale);
+        if (ui_font) {
+          dl->AddText(ui_font, hpx, hp, IM_COL32(226, 240, 252, 245), hint);
+        } else {
+          dl->AddText(hp, IM_COL32(226, 240, 252, 245), hint);
+        }
+      } else if (dl && hud.active_virtual && !toolbar_hovered && hud.aiming) {
+        const ImVec2 center(hud.cursor_nx * w, hud.cursor_ny * h);
+        const float r = 13.0f * scale;
+        dl->AddCircle(center, r, IM_COL32(180, 220, 255, 195), 24, 2.0f * scale);
+        dl->AddCircleFilled(center, 3.0f * scale, IM_COL32(235, 246, 255, 235), 12);
       }
     }
 
@@ -940,6 +1207,10 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
   applehead::overlays::AppleheadModalOverlays* modal_overlays_ = nullptr;
   rex::u16 prev_pad_buttons_ = 0;
   bool prev_l3_r3_ = false;
+  double pad_next_repeat_s_[4] = {0.0, 0.0, 0.0, 0.0};
+  float prev_mouse_x_ = -1.0f;
+  float prev_mouse_y_ = -1.0f;
+  std::function<bool()> is_spanish_fn_;
   std::mutex pending_mtx_;
   std::vector<std::function<void()>> pending_actions_;
 };
@@ -996,6 +1267,8 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     });
     yeti_reflections_guard_ = applehead_settings_.yeti_reflections.Bind(
         [](const bool& value) { applehead::gfx::SetYetiReflectionsEnabled(value); });
+    nintendo_swap_ab_guard_ = applehead_settings_.nintendo_swap_ab.Bind(
+        [](const bool& value) { applehead::nui::SetNintendoSwapAB(value); });
 
     if (const auto auto_game_root = FindDefaultGameRoot(); !auto_game_root.empty()) {
       REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "title.game_root",
@@ -1006,6 +1279,7 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
 
     REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "ui.title", APPLEHEAD_WINDOW_TITLE));
     REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "ui.fullscreen", "false"));
+    REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "ui.resolution", ""));
     REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "ui.window_width", "1280"));
     REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle, "ui.window_height", "720"));
 
@@ -1052,23 +1326,25 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
 
     const auto cfg_path = root.Get() / "AppleheadReExperience.toml";
     const auto exe_dir = GetExecutableDir();
-    EnsureCustomTexturesFolderAndGuide(exe_dir);
-    applehead::mods::EnsureModsFolderAndGuide(exe_dir);
+    const auto data_root = GetUserDataRoot();
+    EnsureCustomTexturesFolderAndGuide(exe_dir, data_root);
+    applehead::mods::EnsureModsFolderAndGuide(exe_dir, data_root);
 
-    const auto initial_mods = applehead::mods::ScanMods(exe_dir);
+    const auto initial_mods = applehead::mods::ScanMods(data_root);
     const std::string initial_overlays = applehead::mods::BuildGameOverlaysValue(initial_mods);
     if (!initial_overlays.empty()) {
       ApplyRegistryText(rex::SettingLayer::kTitle, "title.game_overlays", initial_overlays);
     }
-    applehead::shape360::LoadMenuPatches(exe_dir);
+    applehead::shape360::LoadMenuPatches(exe_dir, data_root);
 
     const std::string initial_custom_tex =
         ReadSavedAppleheadSetting(cfg_path, "custom_textures", "true");
     const std::string initial_tex_dump =
         ReadSavedSectionSetting(cfg_path, "native_x_renderer", "texture_dump", "false");
+    const std::string tex_dir_utf8 = rex::string::PathToUTF8(data_root / "textures");
     if (initial_custom_tex != "false" || initial_tex_dump == "true") {
       ApplyRegistryText(rex::SettingLayer::kTitle, "native_x_renderer.texture_replacements",
-                        "textures");
+                        tex_dir_utf8);
     } else {
       ApplyRegistryText(rex::SettingLayer::kTitle, "native_x_renderer.texture_replacements", "");
     }
@@ -1090,22 +1366,39 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       ApplyRegistryText(rex::SettingLayer::kTitle, "applehead.force_virtual_kinect", "false");
     }
 
+    const std::string initial_backend =
+        ReadSavedAppleheadSetting(cfg_path, "gpu_backend", "native");
+    const bool initial_native = (initial_backend != "d3d12" && initial_backend != "vulkan");
+    if (!initial_native) {
+      ApplyRegistryText(rex::SettingLayer::kTitle, "native_x_renderer.enabled", "false");
+      ApplyRegistryText(rex::SettingLayer::kTitle, "gpu.driver", initial_backend);
+    } else {
+      ApplyRegistryText(rex::SettingLayer::kTitle, "native_x_renderer.enabled", "true");
+      ApplyRegistryText(rex::SettingLayer::kRuntime, "ui.resolution", "");
+    }
+
     const std::string initial_aspect =
         ReadSavedAppleheadSetting(cfg_path, "aspect_mode", "auto");
-    ApplyAspectMode(initial_aspect, rex::SettingLayer::kTitle);
+    ApplyAspectMode(initial_aspect, rex::SettingLayer::kTitle, true, initial_native);
 
     const std::string initial_profile =
         ReadSavedAppleheadSetting(cfg_path, "perf_profile", "performance");
     ApplyPerfProfileSettings(initial_profile, rex::SettingLayer::kTitle,
                               true);
 
-    const std::string initial_backend =
-        ReadSavedAppleheadSetting(cfg_path, "gpu_backend", "native");
-    if (initial_backend == "d3d12" || initial_backend == "vulkan") {
-      ApplyRegistryText(rex::SettingLayer::kTitle, "native_x_renderer.enabled", "false");
-      ApplyRegistryText(rex::SettingLayer::kTitle, "gpu.driver", initial_backend);
-    } else {
-      ApplyRegistryText(rex::SettingLayer::kTitle, "native_x_renderer.enabled", "true");
+    const std::string saved_aa =
+        ReadSavedSectionSetting(cfg_path, "native_x_renderer", "antialiasing", "smaa");
+    if (IsTemporalUpscalerMode(saved_aa)) {
+      ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.scene_scale", "0");
+    } else if (ReadSavedSectionSetting(cfg_path, "native_x_renderer", "frame_generation", "false") ==
+               "true") {
+      ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.frame_generation", "false");
+    }
+
+    const std::string saved_blur =
+        ReadSavedAppleheadSetting(cfg_path, "yeti_blur_mode", "original");
+    if (saved_blur == "no_postfx") {
+      ApplyRegistryText(rex::SettingLayer::kRuntime, "applehead.yeti_blur_mode", "off");
     }
 
     const std::string initial_audio_dev =
@@ -1176,8 +1469,12 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
         ParseYetiParticleMode(applehead_settings_.yeti_particles.Get()));
     applehead::gfx::SetYetiReflectionsEnabled(applehead_settings_.yeti_reflections.Get());
 
+    const bool active_native = (applehead_settings_.gpu_backend.Get() == "native");
+    if (active_native) {
+      ApplyRegistryText(rex::SettingLayer::kRuntime, "ui.resolution", "");
+    }
     ApplyAspectMode(applehead_settings_.aspect_mode.Get(), rex::SettingLayer::kRuntime,
-                     false);
+                     false, active_native);
     ApplyPerfProfileSettings(applehead_settings_.perf_profile.Get(), rex::SettingLayer::kRuntime,
                               false);
 
@@ -1212,7 +1509,7 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     }
 
     hud_dialog_.Bind(&GetUI(), &GetGraphics(), &GetInput(), &applehead_settings_,
-                     &modal_overlays_);
+                     &modal_overlays_, [this]() { return IsSpanishLocalePreferred(); });
     hud_dialog_guard_ = GetUI().AddDialog(hud_dialog_);
 
     RefreshPadGlyphFamilySync();
@@ -1345,19 +1642,18 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       };
       static const std::array<const char*, 3> kNxrPresentModes = {
           "vsync",
-          "",
           "mailbox",
+          "immediate",
       };
       static const std::array<const char*, 3> kLodBiases = {
           "0",
           "-0.5",
           "-1",
       };
-      static const std::array<const char*, 4> kYetiBlurModes = {
+      static const std::array<const char*, 3> kYetiBlurModes = {
           "original",
           "reduced",
           "off",
-          "no_postfx",
       };
       static const std::array<const char*, 4> kYetiParticleModes = {
           "off",
@@ -1756,12 +2052,6 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
                      "1920x1080 (1080p)", "2560x1080 (UW 1080p)", "2560x1440 (1440p 2K)",
                      "3440x1440 (UW 1440p)", "3840x2160 (4K)"},
           .get = [&ui_settings]() -> rex::i32 {
-            const std::string res = NormalizeResPreset(ui_settings.resolution.Get());
-            for (size_t i = 0; i < kWindowResPresets.size(); ++i) {
-              if (res == kWindowResPresets[i]) {
-                return static_cast<rex::i32>(i);
-              }
-            }
             const rex::i32 w = ui_settings.window_width.Get();
             const rex::i32 h = ui_settings.window_height.Get();
             for (size_t i = 0; i < kWindowWidths.size(); ++i) {
@@ -1769,11 +2059,17 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
                 return static_cast<rex::i32>(i);
               }
             }
+            const std::string res = NormalizeResPreset(ui_settings.resolution.Get());
+            for (size_t i = 0; i < kWindowResPresets.size(); ++i) {
+              if (res == kWindowResPresets[i]) {
+                return static_cast<rex::i32>(i);
+              }
+            }
             return 1;
           },
           .set = [&ui_settings](rex::i32 idx) {
             const size_t i = static_cast<size_t>(std::clamp(idx, 0, 8));
-            ApplyRuntimeSetting(ui_settings.resolution, std::string(kWindowResPresets[i]));
+            ApplyRuntimeSetting(ui_settings.resolution, std::string(""));
             ApplyRuntimeSetting(ui_settings.window_width, kWindowWidths[i]);
             ApplyRuntimeSetting(ui_settings.window_height, kWindowHeights[i]);
           },
@@ -1800,8 +2096,9 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
             const std::string mode = kAspectModes[i];
             if (mode != applehead_settings_.aspect_mode.Get()) {
               ApplyRuntimeSetting(applehead_settings_.aspect_mode, mode);
-              ApplyAspectMode(mode, rex::SettingLayer::kRuntime);
-              if (applehead_settings_.gpu_backend.Get() == "native") {
+              const bool is_native = (applehead_settings_.gpu_backend.Get() == "native");
+              ApplyAspectMode(mode, rex::SettingLayer::kRuntime, true, is_native);
+              if (is_native) {
                 pending_restart_ = true;
               }
             }
@@ -1848,7 +2145,12 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
           .hint = es ? "Sincronización vertical para evitar tearing en video Bink"
                      : "Vertical sync to prevent screen tearing in Bink videos",
           .get = [&gpu_settings]() -> rex::i32 { return gpu_settings.vsync.Get() ? 1 : 0; },
-          .set = [&gpu_settings](rex::i32 v) { ApplyRuntimeSetting(gpu_settings.vsync, v != 0); },
+          .set = [&gpu_settings](rex::i32 v) {
+            const bool en = (v != 0);
+            ApplyRuntimeSetting(gpu_settings.vsync, en);
+            ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.present_mode",
+                              en ? "vsync" : "immediate");
+          },
           .default_index = 1,
           .help = es ? "Recomendado activado para mantener sincronía entre música, baile y video."
                      : "Recommended ON to keep music, choreography, and video synchronized.",
@@ -1899,6 +2201,15 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
           es ? "NativeXRenderer (Vulkan nativo), escala 3D, SMAA/FSR/NIS, fluidez y respaldo Xenos."
              : "NativeXRenderer (native Vulkan), 3D scale, SMAA/FSR/NIS, pacing & Xenos fallback.";
       graphics.rows.push_back({
+          .kind = rex::ui::GameMenuRow::Kind::kButton,
+          .label = es ? "Optimizar 60 FPS (GPU integrada / Laptop)"
+                      : "Optimize 60 FPS (Integrated GPU / Laptop)",
+          .hint = es ? "Aplica 720p + SMAA + NIS 45% + XeGTAO Off + efectos ligeros para 60 FPS"
+                     : "Sets 720p + SMAA + NIS 45% + XeGTAO Off + fast post-FX for locked 60 FPS",
+          .press = [this]() { ApplyIntegrated60FpsPreset(); },
+          .primary = true,
+      });
+      graphics.rows.push_back({
           .kind = rex::ui::GameMenuRow::Kind::kGroup,
           .label = es ? "RENDERIZADOR" : "RENDERER",
       });
@@ -1919,6 +2230,9 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
             const std::string val = kGpuBackends[i];
             if (val != applehead_settings_.gpu_backend.Get()) {
               ApplyRuntimeSetting(applehead_settings_.gpu_backend, val);
+              ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.enabled",
+                                val == "native" ? "true" : "false");
+              ApplyRegistryText(rex::SettingLayer::kRuntime, "gpu.driver", val);
               pending_restart_ = true;
             }
           },
@@ -1986,6 +2300,10 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
             if (GetRegistryTextOr("native_x_renderer.scene_scale", "0") != kSceneScales[i]) {
               ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.scene_scale",
                                 kSceneScales[i]);
+              if (i != 0 &&
+                  IsTemporalUpscalerMode(GetRegistryTextOr("native_x_renderer.antialiasing", "smaa"))) {
+                ApplyAntialiasingMode("smaa", rex::SettingLayer::kRuntime);
+              }
               pending_restart_ = true;
             }
           },
@@ -2021,8 +2339,7 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
           .set = [this](rex::i32 idx) {
             const size_t i = static_cast<size_t>(std::clamp(idx, 0, 12));
             if (GetRegistryTextOr("native_x_renderer.antialiasing", "smaa") != kNxrAA[i]) {
-              ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.antialiasing",
-                                kNxrAA[i]);
+              ApplyAntialiasingMode(kNxrAA[i], rex::SettingLayer::kRuntime);
               pending_restart_ = true;
             }
           },
@@ -2169,28 +2486,26 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       graphics.rows.push_back({
           .kind = rex::ui::GameMenuRow::Kind::kChoice,
           .label = es ? "Sincronización Vulkan" : "Vulkan Present Mode",
-          .hint = es ? "V-Sync FIFO elimina tearing y tirones en 60 Hz (Recomendado)"
-                     : "FIFO V-Sync eliminates tearing & pacing judder at 60 Hz (Recommended)",
+          .hint = es ? "V-Sync FIFO elimina tearing; Desactivado (Immediate) baja latencia o usa VRR"
+                     : "FIFO V-Sync removes tearing; Off (Immediate) lowers latency / supports VRR",
           .values = {es ? "V-Sync (FIFO - Recomendado)" : "V-Sync (FIFO - Recommended)",
-                     es ? "Automático (Baja latencia)" : "Auto (Low Latency)",
-                     es ? "Mailbox (Sin tearing)" : "Mailbox (No Tearing)"},
+                     es ? "Mailbox (Sin tearing)" : "Mailbox (No Tearing)",
+                     es ? "Desactivado / VRR (Immediate)" : "Off / VRR (Immediate)"},
           .get = []() -> rex::i32 {
             return FindStringIndex(
                 kNxrPresentModes, GetRegistryTextOr("native_x_renderer.present_mode", "vsync"), 0);
           },
-          .set = [this](rex::i32 idx) {
+          .set = [&gpu_settings](rex::i32 idx) {
             const size_t i = static_cast<size_t>(std::clamp(idx, 0, 2));
-            if (GetRegistryTextOr("native_x_renderer.present_mode", "vsync") !=
-                kNxrPresentModes[i]) {
-              ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.present_mode",
-                                kNxrPresentModes[i]);
-              pending_restart_ = true;
-            }
+            ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.present_mode",
+                              kNxrPresentModes[i]);
+            ApplyRuntimeSetting(gpu_settings.vsync, i == 0);
           },
           .default_index = 0,
-          .help = es ? "Mantiene el ritmo uniforme de 16.67 ms en pantallas 60 Hz sin cortes."
-                     : "Locks steady 16.67 ms scanout on 60 Hz displays without tearing.",
-          .when = when_next_launch,
+          .help = es ? "Se aplica en vivo al instante: V-Sync FIFO evita cortes; Immediate "
+                       "muestra cada cuadro de inmediato para G-Sync/FreeSync."
+                     : "Applies live immediately: FIFO prevents tearing; Immediate pairs with "
+                       "VRR displays.",
       });
       graphics.rows.push_back({
           .kind = rex::ui::GameMenuRow::Kind::kSwitch,
@@ -2396,20 +2711,21 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
                      : "Changes live without restart for extra sharpness and FPS",
           .values = {es ? "Original (Juego)" : "Original (Game)",
                      es ? "Reducido (Más nítido)" : "Reduced (Sharper)",
-                     es ? "Sin Blur (Color original)" : "No Blur (Keep Color Pass)",
-                     es ? "Todo Post-Procesado Apagado (+FPS)" : "All Post-FX Off (+Max FPS)"},
+                     es ? "Sin Blur / Bloom (+FPS)" : "Blur & Bloom Off (+FPS)"},
           .get = [this]() -> rex::i32 {
-            return FindStringIndex(kYetiBlurModes, applehead_settings_.yeti_blur_mode.Get(), 0);
+            std::string val = applehead_settings_.yeti_blur_mode.Get();
+            if (val == "no_postfx") val = "off";
+            return FindStringIndex(kYetiBlurModes, val, 0);
           },
           .set = [this](rex::i32 idx) {
-            const size_t i = static_cast<size_t>(std::clamp(idx, 0, 3));
+            const size_t i = static_cast<size_t>(std::clamp(idx, 0, 2));
             ApplyRuntimeSetting(applehead_settings_.yeti_blur_mode, std::string(kYetiBlurModes[i]));
           },
           .default_index = 0,
-          .help = es ? "'Reducido' quita iteraciones extra de blur; 'Sin Blur' apaga el bloom; "
-                       "'Todo Apagado' desactiva también los pases secundarios de post-proceso."
-                     : "'Reduced' trims blur passes; 'No Blur' skips bloom; 'All Post-FX Off' "
-                       "skips secondary post-processing passes too for maximum FPS.",
+          .help = es ? "'Reducido' quita iteraciones extra de blur; 'Sin Blur / Bloom' apaga el "
+                       "resplandor del motor Yeti conservando intacta la escena."
+                     : "'Reduced' trims extra blur iterations; 'Blur & Bloom Off' disables Yeti "
+                       "bloom safely while keeping the full scene intact.",
       });
       effects.rows.push_back({
           .kind = rex::ui::GameMenuRow::Kind::kChoice,
@@ -2633,8 +2949,11 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
             const bool val = (v != 0);
             if (val != applehead_settings_.custom_textures.Get()) {
               ApplyRuntimeSetting(applehead_settings_.custom_textures, val);
+              const std::string tex_dir_utf8 =
+                  rex::string::PathToUTF8(GetUserDataRoot() / "textures");
               ApplyRegistryText(rex::SettingLayer::kRuntime,
-                                "native_x_renderer.texture_replacements", val ? "textures" : "");
+                                "native_x_renderer.texture_replacements",
+                                val ? tex_dir_utf8 : "");
               pending_restart_ = true;
             }
           },
@@ -2753,8 +3072,9 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
                      : "VFS overlay mods for Scripts, PostureRecording, Bink, Audio, or .LIN",
           .press = []() {
             const auto exe_dir = GetExecutableDir();
-            applehead::mods::EnsureModsFolderAndGuide(exe_dir);
-            OpenFolderInExplorer(exe_dir / "mods");
+            const auto data_root = GetUserDataRoot();
+            applehead::mods::EnsureModsFolderAndGuide(exe_dir, data_root);
+            OpenFolderInExplorer(data_root / "mods");
           },
       });
       textures.rows.push_back({
@@ -2764,8 +3084,9 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
                      : "Opens textures/ containing LEEME-TEXTURAS.txt instructions",
           .press = []() {
             const auto exe_dir = GetExecutableDir();
-            EnsureCustomTexturesFolderAndGuide(exe_dir);
-            OpenFolderInExplorer(exe_dir / "textures");
+            const auto data_root = GetUserDataRoot();
+            EnsureCustomTexturesFolderAndGuide(exe_dir, data_root);
+            OpenFolderInExplorer(data_root / "textures");
           },
       });
       textures.rows.push_back({
@@ -3073,8 +3394,8 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       kinect.rows.push_back({
           .kind = rex::ui::GameMenuRow::Kind::kSwitch,
           .label = es ? "Control de mano con Mouse" : "Mouse Hand Control",
-          .hint = es ? "Barrido libre en cualquier menú (arriba, en medio y abajo)"
-                     : "Free vertical/horizontal cursor aiming across 1-, 2-, and 3-bar menus",
+          .hint = es ? "Clic directo sin mantener pulsado en menús y navegación fluida"
+                     : "Single-click menu activation and smooth hover navigation",
           .get = [this]() -> rex::i32 {
             return applehead_settings_.mouse_cursor_control.Get() ? 1 : 0;
           },
@@ -3084,14 +3405,28 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
           .default_index = 1,
       });
       kinect.rows.push_back({
+          .kind = rex::ui::GameMenuRow::Kind::kSwitch,
+          .label = es ? "Confirmar con A / Volver con B en Nintendo"
+                      : "Nintendo A Confirm / B Back Layout",
+          .hint = es ? "Respeta la posición física de Switch Pro y Joy-Con en menús y Launcher"
+                     : "Matches physical Switch Pro / Joy-Con A & B layout in menus and Hub",
+          .get = [this]() -> rex::i32 {
+            return applehead_settings_.nintendo_swap_ab.Get() ? 1 : 0;
+          },
+          .set = [this](rex::i32 v) {
+            ApplyRuntimeSetting(applehead_settings_.nintendo_swap_ab, v != 0);
+          },
+          .default_index = 1,
+      });
+      kinect.rows.push_back({
           .kind = rex::ui::GameMenuRow::Kind::kGroup,
           .label = es ? "GUÍA RÁPIDA DE CONTROLES" : "QUICK CONTROLS GUIDE",
       });
       kinect.rows.push_back({
           .kind = rex::ui::GameMenuRow::Kind::kNote,
-          .label = es ? "Botones en pantalla (abajo izquierda): Configuración, Pausa / Guía y "
-                        "Saludar con un clic."
-                      : "Bottom-left HUD bar: 1-click Settings, Pause / Guide, and Wave.",
+          .label = es ? "Barra de íconos (arriba izquierda): Ajustes, Kinect, Pausa y Saltar "
+                        "intro con un clic."
+                      : "Top-left icon bar: 1-click Settings, Kinect, Pause, and Skip Intro.",
       });
       kinect.rows.push_back({
           .kind = rex::ui::GameMenuRow::Kind::kNote,
@@ -3210,8 +3545,10 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
         ui->OpenSettingsMenu(0u);
       }
     });
-    applehead::nui::SetOpenKinectTunerCallback([this]() {
-      hud_dialog_.EnqueueUiAction([this]() { modal_overlays_.OpenKinectTuner(); });
+    applehead::nui::SetOpenKinectTunerCallback([this](bool from_guide) {
+      hud_dialog_.EnqueueUiAction([this, from_guide]() {
+        modal_overlays_.OpenKinectTuner(from_guide);
+      });
     });
     applehead::nui::SetOverlayOpenQuery([this]() -> bool {
       auto* ui = FindUI();
@@ -3239,11 +3576,11 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
           "SMAA", "FSR 3.1 NATIVO", "FSR 3.1 CALIDAD", "FSR 3.1 RENDIMIENTO",
           "DLAA (RTX)", "DLSS CALIDAD (RTX)", "APAGADO",
       };
-      static const std::array<const char*, 4> kQuickPostFx = {
-          "original", "reduced", "off", "no_postfx",
+      static const std::array<const char*, 3> kQuickPostFx = {
+          "original", "reduced", "off",
       };
-      static const std::array<const char*, 4> kQuickPostFxLabels = {
-          "ORIGINAL", "NITIDO", "SIN BLUR", "APAGADO (+FPS)",
+      static const std::array<const char*, 3> kQuickPostFxLabels = {
+          "ORIGINAL", "NITIDO", "SIN BLUR (+FPS)",
       };
       static const std::array<const char*, 4> kQuickParticles = {
           "normal", "reduced", "off", "ultra",
@@ -3304,7 +3641,7 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
         hud_dialog_.EnqueueUiAction([this, next]() {
           auto& u = GetUI().GetSettings();
           const size_t i = static_cast<size_t>(next);
-          ApplyRuntimeSetting(u.resolution, std::string(kNativeResPresets[i]));
+          ApplyRuntimeSetting(u.resolution, std::string(""));
           ApplyRuntimeSetting(u.window_width, kNativeResW[i]);
           ApplyRuntimeSetting(u.window_height, kNativeResH[i]);
           native_res_pending_.store(-1, std::memory_order_release);
@@ -3314,6 +3651,8 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       ncb.get_vsync = [this]() { return GetGraphics().GetSettings().vsync.Get(); };
       ncb.set_vsync = [this](bool v) {
         ApplyRuntimeSetting(GetGraphics().GetSettings().vsync, v);
+        ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.present_mode",
+                          v ? "vsync" : "immediate");
         hud_dialog_.EnqueueUiAction([this]() { SaveSettingsToDisk(); });
       };
       ncb.get_upscaler_label = []() -> std::string {
@@ -3326,18 +3665,21 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
         const int idx = FindStringIndex(kQuickUpscalers, cur, 0);
         const int n = static_cast<int>(kQuickUpscalers.size());
         const size_t next = static_cast<size_t>((idx + delta + n) % n);
-        ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.antialiasing",
-                          kQuickUpscalers[next]);
+        ApplyAntialiasingMode(kQuickUpscalers[next], rex::SettingLayer::kRuntime);
         pending_restart_ = true;
         hud_dialog_.EnqueueUiAction([this]() { SaveSettingsToDisk(); });
       };
       ncb.get_postfx_label = [this]() -> std::string {
-        const int idx = FindStringIndex(kQuickPostFx, applehead_settings_.yeti_blur_mode.Get(), 0);
+        std::string cur = applehead_settings_.yeti_blur_mode.Get();
+        if (cur == "no_postfx") cur = "off";
+        const int idx = FindStringIndex(kQuickPostFx, cur, 0);
         return std::string(kQuickPostFxLabels[static_cast<size_t>(idx)]);
       };
       ncb.step_postfx = [this](int delta) {
-        const int idx = FindStringIndex(kQuickPostFx, applehead_settings_.yeti_blur_mode.Get(), 0);
-        const size_t next = static_cast<size_t>((idx + delta + 4) % 4);
+        std::string cur = applehead_settings_.yeti_blur_mode.Get();
+        if (cur == "no_postfx") cur = "off";
+        const int idx = FindStringIndex(kQuickPostFx, cur, 0);
+        const size_t next = static_cast<size_t>((idx + delta + 3) % 3);
         ApplyRuntimeSetting(applehead_settings_.yeti_blur_mode, std::string(kQuickPostFx[next]));
         hud_dialog_.EnqueueUiAction([this]() { SaveSettingsToDisk(); });
       };
@@ -3359,7 +3701,7 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
         if (v) applehead::gfx::ResetFreeCamera();
       };
       ncb.open_kinect_tuner = [this]() {
-        hud_dialog_.EnqueueUiAction([this]() { modal_overlays_.OpenKinectTuner(); });
+        hud_dialog_.EnqueueUiAction([this]() { modal_overlays_.OpenKinectTuner(false); });
       };
       ncb.get_mic_enabled = [this]() {
         const std::string m = applehead_settings_.mic_device.Get();
@@ -3388,6 +3730,9 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
           rex::app::RequestShutdown(0);
         });
       };
+      ncb.request_quit_prompt = [this]() {
+        hud_dialog_.EnqueueUiAction([this]() { ShowQuitConfirmPrompt(); });
+      };
       applehead::shape360::SetNativeOptionsCallbacks(std::move(ncb));
     }
 
@@ -3395,6 +3740,12 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       StartLauncherHub();
     }
 
+    return rex::Ok();
+  }
+
+  rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
+    REX_TRY_VOID(TitleApp::OnTitleLaunch(title));
+    applehead::achievements::InitForTitle(title, FindUI());
     return rex::Ok();
   }
 
@@ -3419,6 +3770,7 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     applehead::nui::SetOpenKinectTunerCallback({});
     applehead::nui::SetOverlayOpenQuery({});
     applehead::nui::StopTicker();
+    applehead::achievements::Shutdown();
     TitleApp::OnStop();
   }
 
@@ -3486,7 +3838,7 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
 
     const std::string overlays = applehead::mods::BuildGameOverlaysValue(mods);
     ApplyRegistryText(rex::SettingLayer::kRuntime, "title.game_overlays", overlays);
-    applehead::shape360::LoadMenuPatches(GetExecutableDir());
+    applehead::shape360::LoadMenuPatches(GetExecutableDir(), GetUserDataRoot());
     if (!overlays.empty()) {
       REXLOG_INFO("Active Yeti VFS mod overlays: '{}'", overlays);
     }
@@ -3505,18 +3857,24 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     static const std::array<const char*, 7> kAspects = {
         "auto", "stretch", "16:9", "16:10", "21:9", "32:9", "4:3",
     };
+    static const std::array<double, 6> kFrameLimits = {0.0, 30.0, 60.0, 75.0, 120.0, 144.0};
     static const std::array<const char*, 3> kBackends = {"native", "d3d12", "vulkan"};
+    static const std::array<double, 5> kScalesD = {0.0, 1.0, 1.25, 1.5, 2.0};
     static const std::array<const char*, 5> kScales = {"0", "1", "1.25", "1.5", "2"};
-    static const std::array<const char*, 5> kScaleLabels = {
-        "Auto", "1.0x (720p)", "1.25x (900p)", "1.5x (1080p)", "2.0x (1440p)",
-    };
+    static const std::array<const char*, 3> kScalings = {"nis", "fsr", "bilinear"};
+    static const std::array<const char*, 4> kSceneScales = {"0", "0.85", "0.75", "0.67"};
+    static const std::array<double, 5> kSharpnessesD = {0.0, 0.25, 0.5, 0.75, 1.0};
+    static const std::array<const char*, 5> kSharpnesses = {"0", "0.25", "0.5", "0.75", "1"};
     static const std::array<const char*, 9> kAAs = {
         "smaa",        "fxaa",            "off",        "fsr_native",       "fsr_quality",
         "fsr_performance", "dlaa",        "dlss_quality", "dlss_performance",
     };
+    static const std::array<const char*, 3> kPresentModes = {"vsync", "mailbox", "immediate"};
+    static const std::array<const char*, 5> kShadowScales = {"0", "1.5", "2", "3", "4"};
+    static const std::array<const char*, 3> kLodBiases = {"0", "-0.5", "-1"};
     static const std::array<const char*, 2> kHdrs = {"off", "auto_hdr"};
     static const std::array<const char*, 5> kAOs = {"off", "low", "medium", "high", "ultra"};
-    static const std::array<const char*, 4> kBlurs = {"original", "reduced", "off", "no_postfx"};
+    static const std::array<const char*, 3> kBlurs = {"original", "reduced", "off"};
     static const std::array<const char*, 4> kParticles = {"off", "reduced", "normal", "ultra"};
     static const std::array<const char*, 3> kAudioModes = {"stable", "balanced", "low_latency"};
     static const std::array<const char*, 3> kAudioChans = {"auto", "stereo", "mono"};
@@ -3525,19 +3883,17 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     };
 
     applehead::hub::HubCallbacks cb{};
-    cb.is_spanish = [this]() -> bool {
-      const rex::i32 pref = applehead_settings_.game_language.Get();
-      if (pref == 5) return true;
-      if (pref == 1) return false;
-      for (const auto& loc : GetUI().GetPreferredLocales()) {
-        return loc.language.rfind("es", 0) == 0;
-      }
-      return true;
-    };
+    cb.is_spanish = [this]() -> bool { return IsSpanishLocalePreferred(); };
     cb.get_game_language = [this]() { return applehead_settings_.game_language.Get(); };
     cb.set_game_language = [this](rex::i32 lang) {
-      ApplyRuntimeSetting(applehead_settings_.game_language, lang);
-      GetUI().SetOverlayLanguage(static_cast<rex::u32>(std::max(lang, 0)));
+      if (lang != applehead_settings_.game_language.Get()) {
+        ApplyRuntimeSetting(applehead_settings_.game_language, lang);
+        ApplyRegistryText(rex::SettingLayer::kRuntime, "kernel.user_language",
+                          std::to_string(std::max(lang, 0)));
+        GetUI().SetOverlayLanguage(static_cast<rex::u32>(std::max(lang, 0)));
+        SyncShape360Language(lang);
+        SaveSettingsToDisk();
+      }
     };
     cb.get_player_name = [this]() -> std::string {
       const std::string n = rex::xam::UserProfile::TitleName(applehead_settings_.player_name.Get());
@@ -3547,6 +3903,7 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       const std::string clean = rex::xam::UserProfile::TitleName(name);
       ApplyRuntimeSetting(applehead_settings_.player_name, clean);
       ApplyRegistryText(rex::SettingLayer::kRuntime, "kernel.profile_name", clean);
+      SaveSettingsToDisk();
     };
     cb.get_game_root = [this]() { return GetTitleRuntime().GetTitlePaths().game_root.Get(); };
     cb.has_valid_game_root = [this]() -> bool {
@@ -3576,92 +3933,226 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     cb.get_mouse_cursor_control = [this]() { return applehead_settings_.mouse_cursor_control.Get(); };
     cb.set_mouse_cursor_control = [this](bool v) {
       ApplyRuntimeSetting(applehead_settings_.mouse_cursor_control, v);
+      SaveSettingsToDisk();
     };
     cb.get_show_virtual_hud = [this]() { return applehead_settings_.show_virtual_hud.Get(); };
     cb.set_show_virtual_hud = [this](bool v) {
       ApplyRuntimeSetting(applehead_settings_.show_virtual_hud, v);
+      SaveSettingsToDisk();
     };
     cb.get_auto_skip_intro = [this]() { return applehead_settings_.auto_skip_intro.Get(); };
     cb.set_auto_skip_intro = [this](bool v) {
       ApplyRuntimeSetting(applehead_settings_.auto_skip_intro, v);
+      SaveSettingsToDisk();
     };
     cb.get_skip_launcher = [this]() { return applehead_settings_.skip_launcher.Get(); };
     cb.set_skip_launcher = [this](bool v) {
       ApplyRuntimeSetting(applehead_settings_.skip_launcher, v);
+      SaveSettingsToDisk();
+    };
+    cb.get_quit_prompt = [this]() { return GetUI().GetSettings().quit_prompt.Get(); };
+    cb.set_quit_prompt = [this](bool v) {
+      ApplyRuntimeSetting(GetUI().GetSettings().quit_prompt, v);
+      SaveSettingsToDisk();
+    };
+    cb.get_achievement_toasts = [this]() {
+      return GetUI().GetSettings().achievement_toasts.GetText() != "false";
+    };
+    cb.set_achievement_toasts = [this](bool v) {
+      ApplyRuntimeSetting(GetUI().GetSettings().achievement_toasts, v);
+      SaveSettingsToDisk();
+    };
+    cb.get_nintendo_swap_ab = [this]() { return applehead_settings_.nintendo_swap_ab.Get(); };
+    cb.set_nintendo_swap_ab = [this](bool v) {
+      ApplyRuntimeSetting(applehead_settings_.nintendo_swap_ab, v);
+      SaveSettingsToDisk();
     };
 
-    cb.get_fullscreen = [this]() { return GetUI().GetSettings().fullscreen.Get(); };
-    cb.set_fullscreen = [this](bool v) {
-      ApplyRuntimeSetting(GetUI().GetSettings().fullscreen_exclusive, false);
-      ApplyRuntimeSetting(GetUI().GetSettings().fullscreen, v);
+    cb.get_display_mode = [this]() {
+      const auto& u = GetUI().GetSettings();
+      if (!u.fullscreen.Get()) return 0;
+      return u.fullscreen_exclusive.Get() ? 2 : 1;
+    };
+    cb.set_display_mode = [this](int mode) {
+      const int m = std::clamp(mode, 0, 2);
+      auto& u = GetUI().GetSettings();
+      ApplyRuntimeSetting(u.fullscreen, m != 0);
+      ApplyRuntimeSetting(u.fullscreen_exclusive, m == 2);
+      SaveSettingsToDisk();
+    };
+    cb.get_resolution_index = [this]() {
+      auto& u = GetUI().GetSettings();
+      const rex::i32 w = u.window_width.Get();
+      const rex::i32 h = u.window_height.Get();
+      for (int i = 0; i < 9; ++i) {
+        if (w == kResW[static_cast<size_t>(i)] && h == kResH[static_cast<size_t>(i)]) {
+          return i;
+        }
+      }
+      const std::string r = NormalizeResPreset(u.resolution.Get());
+      for (int i = 0; i < 9; ++i) {
+        if (r == kResPresets[static_cast<size_t>(i)]) return i;
+      }
+      return 1;
+    };
+    cb.set_resolution_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 8));
+      auto& u = GetUI().GetSettings();
+      ApplyRuntimeSetting(u.resolution, std::string(""));
+      ApplyRuntimeSetting(u.window_width, kResW[i]);
+      ApplyRuntimeSetting(u.window_height, kResH[i]);
       SaveSettingsToDisk();
     };
     cb.get_resolution_label = [this]() -> std::string {
       auto& u = GetUI().GetSettings();
-      const std::string r = NormalizeResPreset(u.resolution.Get());
-      if (!r.empty()) return r;
       return std::format("{}x{}", u.window_width.Get(), u.window_height.Get());
     };
-    cb.step_resolution = [this](int delta) {
-      auto& u = GetUI().GetSettings();
-      const std::string cur = NormalizeResPreset(u.resolution.Get());
-      int idx = 1;
-      for (int i = 0; i < 9; ++i) {
-        if (cur == kResPresets[static_cast<size_t>(i)] ||
-            (u.window_width.Get() == kResW[static_cast<size_t>(i)] &&
-             u.window_height.Get() == kResH[static_cast<size_t>(i)])) {
-          idx = i;
-          break;
-        }
+    cb.get_aspect_index = [this]() {
+      return FindStringIndex(kAspects, applehead_settings_.aspect_mode.Get(), 0);
+    };
+    cb.set_aspect_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 6));
+      const std::string mode = kAspects[i];
+      if (mode != applehead_settings_.aspect_mode.Get()) {
+        ApplyRuntimeSetting(applehead_settings_.aspect_mode, mode);
+        const bool is_native = (applehead_settings_.gpu_backend.Get() == "native");
+        ApplyAspectMode(mode, rex::SettingLayer::kRuntime, true, is_native);
+        if (is_native) pending_restart_ = true;
+        SaveSettingsToDisk();
       }
-      const size_t next = static_cast<size_t>((idx + delta + 9) % 9);
-      ApplyRuntimeSetting(u.resolution, std::string(kResPresets[next]));
-      ApplyRuntimeSetting(u.window_width, kResW[next]);
-      ApplyRuntimeSetting(u.window_height, kResH[next]);
+    };
+    cb.get_vsync = [this]() { return GetGraphics().GetSettings().vsync.Get(); };
+    cb.set_vsync = [this](bool v) {
+      ApplyRuntimeSetting(GetGraphics().GetSettings().vsync, v);
+      ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.present_mode",
+                        v ? "vsync" : "immediate");
       SaveSettingsToDisk();
     };
-    cb.get_aspect_mode = [this]() { return applehead_settings_.aspect_mode.Get(); };
-    cb.step_aspect_mode = [this](int delta) {
-      const int idx = FindStringIndex(kAspects, applehead_settings_.aspect_mode.Get(), 0);
-      const size_t next = static_cast<size_t>((idx + delta + 7) % 7);
-      const std::string mode = kAspects[next];
-      ApplyRuntimeSetting(applehead_settings_.aspect_mode, mode);
-      ApplyAspectMode(mode, rex::SettingLayer::kRuntime);
-      if (applehead_settings_.gpu_backend.Get() == "native") pending_restart_ = true;
+    cb.get_present_mode_index = []() {
+      return FindStringIndex(kPresentModes,
+                             GetRegistryTextOr("native_x_renderer.present_mode", "vsync"), 0);
+    };
+    cb.set_present_mode_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 2));
+      ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.present_mode",
+                        kPresentModes[i]);
+      ApplyRuntimeSetting(GetGraphics().GetSettings().vsync, i == 0);
       SaveSettingsToDisk();
+    };
+    cb.get_frame_limit_index = [this]() {
+      const double cur = GetGraphics().GetSettings().frame_limit.Get();
+      for (int i = 0; i < 6; ++i) {
+        if (std::fabs(cur - kFrameLimits[static_cast<size_t>(i)]) < 0.5) return i;
+      }
+      return 0;
+    };
+    cb.set_frame_limit_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 5));
+      ApplyRuntimeSetting(GetGraphics().GetSettings().frame_limit, kFrameLimits[i]);
+      SaveSettingsToDisk();
+    };
+    cb.get_hdr_index = [this]() {
+      return FindStringIndex(kHdrs, applehead_settings_.hdr_mode.Get(), 0);
+    };
+    cb.set_hdr_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 1));
+      const std::string mode = kHdrs[i];
+      if (mode != applehead_settings_.hdr_mode.Get()) {
+        ApplyRuntimeSetting(applehead_settings_.hdr_mode, mode);
+        ApplyHdrInitSettings(mode, rex::SettingLayer::kRuntime);
+        pending_restart_ = true;
+        SaveSettingsToDisk();
+      }
+    };
+
+    cb.get_gpu_backend_index = [this]() {
+      return FindStringIndex(kBackends, applehead_settings_.gpu_backend.Get(), 0);
+    };
+    cb.set_gpu_backend_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 2));
+      const std::string val = kBackends[i];
+      if (val != applehead_settings_.gpu_backend.Get()) {
+        ApplyRuntimeSetting(applehead_settings_.gpu_backend, val);
+        ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.enabled",
+                          val == "native" ? "true" : "false");
+        ApplyRegistryText(rex::SettingLayer::kRuntime, "gpu.driver", val);
+        pending_restart_ = true;
+        SaveSettingsToDisk();
+      }
     };
     cb.get_gpu_backend = [this]() { return applehead_settings_.gpu_backend.Get(); };
-    cb.step_gpu_backend = [this](int delta) {
-      const int idx = FindStringIndex(kBackends, applehead_settings_.gpu_backend.Get(), 0);
-      const size_t next = static_cast<size_t>((idx + delta + 3) % 3);
-      ApplyRuntimeSetting(applehead_settings_.gpu_backend, std::string(kBackends[next]));
-      pending_restart_ = true;
-      SaveSettingsToDisk();
+    cb.get_render_scale_index = []() {
+      const double cur =
+          ParseDoubleOr(GetRegistryTextOr("native_x_renderer.resolution_scale", "1"), 1.0);
+      if (cur <= 0.05) return 0;
+      for (int i = 1; i < 5; ++i) {
+        if (std::fabs(cur - kScalesD[static_cast<size_t>(i)]) < 0.08) return i;
+      }
+      return 1;
     };
-    cb.get_render_scale_label = []() -> std::string {
-      const int idx =
-          FindStringIndex(kScales, GetRegistryTextOr("native_x_renderer.resolution_scale", "1"), 1);
-      return kScaleLabels[static_cast<size_t>(idx)];
+    cb.set_render_scale_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 4));
+      if (GetRegistryTextOr("native_x_renderer.resolution_scale", "1") != kScales[i]) {
+        ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.resolution_scale",
+                          kScales[i]);
+        pending_restart_ = true;
+        SaveSettingsToDisk();
+      }
     };
-    cb.step_render_scale = [this](int delta) {
-      const int idx =
-          FindStringIndex(kScales, GetRegistryTextOr("native_x_renderer.resolution_scale", "1"), 1);
-      const size_t next = static_cast<size_t>((idx + delta + 5) % 5);
-      ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.resolution_scale",
-                        kScales[next]);
-      pending_restart_ = true;
-      SaveSettingsToDisk();
+    cb.get_scaling_index = []() {
+      return FindStringIndex(kScalings, GetRegistryTextOr("native_x_renderer.scaling", "nis"), 0);
     };
-    cb.get_aa_label = []() -> std::string {
-      return GetRegistryTextOr("native_x_renderer.antialiasing", "smaa");
+    cb.set_scaling_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 2));
+      if (GetRegistryTextOr("native_x_renderer.scaling", "nis") != kScalings[i]) {
+        ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.scaling", kScalings[i]);
+        pending_restart_ = true;
+        SaveSettingsToDisk();
+      }
     };
-    cb.step_aa = [this](int delta) {
-      const int idx =
-          FindStringIndex(kAAs, GetRegistryTextOr("native_x_renderer.antialiasing", "smaa"), 0);
-      const size_t next = static_cast<size_t>((idx + delta + 9) % 9);
-      ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.antialiasing", kAAs[next]);
-      pending_restart_ = true;
-      SaveSettingsToDisk();
+    cb.get_scene_scale_index = []() {
+      return FindStringIndex(kSceneScales,
+                             GetRegistryTextOr("native_x_renderer.scene_scale", "0"), 0);
+    };
+    cb.set_scene_scale_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 3));
+      if (GetRegistryTextOr("native_x_renderer.scene_scale", "0") != kSceneScales[i]) {
+        ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.scene_scale",
+                          kSceneScales[i]);
+        if (i != 0 &&
+            IsTemporalUpscalerMode(GetRegistryTextOr("native_x_renderer.antialiasing", "smaa"))) {
+          ApplyAntialiasingMode("smaa", rex::SettingLayer::kRuntime);
+        }
+        pending_restart_ = true;
+        SaveSettingsToDisk();
+      }
+    };
+    cb.get_sharpness_index = []() {
+      const double cur = ParseDoubleOr(GetRegistryTextOr("native_x_renderer.sharpness", "0.5"), 0.5);
+      for (int i = 0; i < 5; ++i) {
+        if (std::fabs(cur - kSharpnessesD[static_cast<size_t>(i)]) < 0.08) return i;
+      }
+      return 2;
+    };
+    cb.set_sharpness_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 4));
+      if (GetRegistryTextOr("native_x_renderer.sharpness", "0.5") != kSharpnesses[i]) {
+        ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.sharpness",
+                          kSharpnesses[i]);
+        pending_restart_ = true;
+        SaveSettingsToDisk();
+      }
+    };
+    cb.get_aa_index = []() {
+      return FindStringIndex(kAAs, GetRegistryTextOr("native_x_renderer.antialiasing", "smaa"), 0);
+    };
+    cb.set_aa_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 8));
+      if (GetRegistryTextOr("native_x_renderer.antialiasing", "smaa") != kAAs[i]) {
+        ApplyAntialiasingMode(kAAs[i], rex::SettingLayer::kRuntime);
+        pending_restart_ = true;
+        SaveSettingsToDisk();
+      }
     };
     cb.get_frame_gen = []() -> bool {
       return GetRegistryBoolOr("native_x_renderer.frame_generation", false);
@@ -3671,48 +4162,71 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
                         v ? "true" : "false");
       if (v) {
         const std::string cur_aa = GetRegistryTextOr("native_x_renderer.antialiasing", "smaa");
-        if (cur_aa == "smaa" || cur_aa == "fxaa" || cur_aa == "off") {
-          ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.antialiasing",
-                            "fsr_native");
+        if (!IsTemporalUpscalerMode(cur_aa)) {
+          ApplyAntialiasingMode("fsr_native", rex::SettingLayer::kRuntime);
         }
       }
       pending_restart_ = true;
       SaveSettingsToDisk();
     };
-    cb.get_hdr_label = [this]() -> std::string {
-      return applehead_settings_.hdr_mode.Get() == "auto_hdr" ? "Auto HDR / RTX HDR (DXGI)" : "SDR";
+    cb.get_anisotropic_index = [this]() {
+      return std::clamp(GetGraphics().GetSettings().anisotropic_override.Get() + 1, 0, 6);
     };
-    cb.step_hdr = [this](int delta) {
-      const int idx = FindStringIndex(kHdrs, applehead_settings_.hdr_mode.Get(), 0);
-      const size_t next = static_cast<size_t>((idx + delta + 2) % 2);
-      const std::string mode = kHdrs[next];
-      ApplyRuntimeSetting(applehead_settings_.hdr_mode, mode);
-      ApplyHdrInitSettings(mode, rex::SettingLayer::kRuntime);
-      pending_restart_ = true;
+    cb.set_anisotropic_index = [this](int idx) {
+      const rex::i32 val = std::clamp(idx, 0, 6) - 1;
+      ApplyRuntimeSetting(GetGraphics().GetSettings().anisotropic_override, val);
       SaveSettingsToDisk();
     };
-    cb.get_ao_label = []() -> std::string {
-      return GetRegistryTextOr("native_x_renderer.ao", "off");
+    cb.get_shadow_scale_index = []() {
+      const double cur = ParseDoubleOr(GetRegistryTextOr("native_x_renderer.shadow_scale", "0"), 0.0);
+      if (cur <= 0.1) return 0;
+      if (cur < 1.75) return 1;
+      if (cur < 2.5) return 2;
+      if (cur < 3.5) return 3;
+      return 4;
     };
-    cb.step_ao = [this](int delta) {
-      const int idx = FindStringIndex(kAOs, GetRegistryTextOr("native_x_renderer.ao", "off"), 0);
-      const size_t next = static_cast<size_t>((idx + delta + 5) % 5);
-      ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.ao", kAOs[next]);
-      pending_restart_ = true;
+    cb.set_shadow_scale_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 4));
+      if (GetRegistryTextOr("native_x_renderer.shadow_scale", "0") != kShadowScales[i]) {
+        ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.shadow_scale",
+                          kShadowScales[i]);
+        pending_restart_ = true;
+        SaveSettingsToDisk();
+      }
+    };
+    cb.get_lod_bias_index = []() {
+      const double cur =
+          ParseDoubleOr(GetRegistryTextOr("native_x_renderer.texture_lod_bias", "0"), 0.0);
+      if (cur <= -0.75) return 2;
+      if (cur <= -0.25) return 1;
+      return 0;
+    };
+    cb.set_lod_bias_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 2));
+      if (GetRegistryTextOr("native_x_renderer.texture_lod_bias", "0") != kLodBiases[i]) {
+        ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.texture_lod_bias",
+                          kLodBiases[i]);
+        pending_restart_ = true;
+        SaveSettingsToDisk();
+      }
+    };
+
+    cb.get_yeti_blur_index = [this]() {
+      std::string v = applehead_settings_.yeti_blur_mode.Get();
+      if (v == "no_postfx") v = "off";
+      return FindStringIndex(kBlurs, v, 0);
+    };
+    cb.set_yeti_blur_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 2));
+      ApplyRuntimeSetting(applehead_settings_.yeti_blur_mode, std::string(kBlurs[i]));
       SaveSettingsToDisk();
     };
-    cb.get_yeti_blur_label = [this]() { return applehead_settings_.yeti_blur_mode.Get(); };
-    cb.step_yeti_blur = [this](int delta) {
-      const int idx = FindStringIndex(kBlurs, applehead_settings_.yeti_blur_mode.Get(), 0);
-      const size_t next = static_cast<size_t>((idx + delta + 4) % 4);
-      ApplyRuntimeSetting(applehead_settings_.yeti_blur_mode, std::string(kBlurs[next]));
-      SaveSettingsToDisk();
+    cb.get_yeti_particles_index = [this]() {
+      return FindStringIndex(kParticles, applehead_settings_.yeti_particles.Get(), 2);
     };
-    cb.get_yeti_particles_label = [this]() { return applehead_settings_.yeti_particles.Get(); };
-    cb.step_yeti_particles = [this](int delta) {
-      const int idx = FindStringIndex(kParticles, applehead_settings_.yeti_particles.Get(), 2);
-      const size_t next = static_cast<size_t>((idx + delta + 4) % 4);
-      ApplyRuntimeSetting(applehead_settings_.yeti_particles, std::string(kParticles[next]));
+    cb.set_yeti_particles_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 3));
+      ApplyRuntimeSetting(applehead_settings_.yeti_particles, std::string(kParticles[i]));
       SaveSettingsToDisk();
     };
     cb.get_yeti_reflections = [this]() { return applehead_settings_.yeti_reflections.Get(); };
@@ -3720,11 +4234,24 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       ApplyRuntimeSetting(applehead_settings_.yeti_reflections, v);
       SaveSettingsToDisk();
     };
+    cb.get_ao_index = []() {
+      return FindStringIndex(kAOs, GetRegistryTextOr("native_x_renderer.ao", "off"), 0);
+    };
+    cb.set_ao_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 4));
+      if (GetRegistryTextOr("native_x_renderer.ao", "off") != kAOs[i]) {
+        ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.ao", kAOs[i]);
+        pending_restart_ = true;
+        SaveSettingsToDisk();
+      }
+    };
+
     cb.get_custom_textures = [this]() { return applehead_settings_.custom_textures.Get(); };
     cb.set_custom_textures = [this](bool v) {
       ApplyRuntimeSetting(applehead_settings_.custom_textures, v);
+      const std::string tex_dir_utf8 = rex::string::PathToUTF8(GetUserDataRoot() / "textures");
       ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.texture_replacements",
-                        v ? "textures" : "");
+                        v ? tex_dir_utf8 : "");
       pending_restart_ = true;
       SaveSettingsToDisk();
     };
@@ -3738,55 +4265,70 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       SaveSettingsToDisk();
     };
 
-    cb.get_audio_mode_label = [this]() -> std::string {
-      const std::string m = applehead_settings_.audio_mode.Get();
-      if (m == "low_latency") return "Baja latencia";
-      if (m == "balanced") return "Equilibrado";
-      return "Sin cortes";
+    cb.list_audio_output_devices = []() { return ListWindowsAudioPlaybackDevices(); };
+    cb.get_audio_output_device = [this]() {
+      return applehead_settings_.audio_output_device.Get();
     };
-    cb.step_audio_mode = [this](int delta) {
-      const int idx = FindStringIndex(kAudioModes, applehead_settings_.audio_mode.Get(), 0);
-      const size_t next = static_cast<size_t>((idx + delta + 3) % 3);
-      const std::string mode = kAudioModes[next];
-      ApplyRuntimeSetting(applehead_settings_.audio_mode, mode);
-      ApplyAudioInitSettings(applehead_settings_.audio_output_device.Get(),
-                             applehead_settings_.audio_channels.Get(), mode,
-                             rex::SettingLayer::kRuntime);
-      pending_restart_ = true;
-      SaveSettingsToDisk();
+    cb.set_audio_output_device = [this](const std::string& dev) {
+      if (dev != applehead_settings_.audio_output_device.Get()) {
+        ApplyRuntimeSetting(applehead_settings_.audio_output_device, dev);
+        ApplyAudioInitSettings(dev, applehead_settings_.audio_channels.Get(),
+                               applehead_settings_.audio_mode.Get(), rex::SettingLayer::kRuntime);
+        pending_restart_ = true;
+        SaveSettingsToDisk();
+      }
     };
-    cb.get_audio_channels_label = [this]() -> std::string {
-      const std::string ch = applehead_settings_.audio_channels.Get();
-      if (ch == "stereo") return "Estéreo";
-      if (ch == "mono") return "Mono";
-      return "Automático";
+    cb.get_audio_mode_index = [this]() {
+      return FindStringIndex(kAudioModes, applehead_settings_.audio_mode.Get(), 0);
     };
-    cb.step_audio_channels = [this](int delta) {
-      const int idx = FindStringIndex(kAudioChans, applehead_settings_.audio_channels.Get(), 0);
-      const size_t next = static_cast<size_t>((idx + delta + 3) % 3);
-      ApplyRuntimeSetting(applehead_settings_.audio_channels, std::string(kAudioChans[next]));
-      pending_restart_ = true;
-      SaveSettingsToDisk();
+    cb.set_audio_mode_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 2));
+      const std::string mode = kAudioModes[i];
+      if (mode != applehead_settings_.audio_mode.Get()) {
+        ApplyRuntimeSetting(applehead_settings_.audio_mode, mode);
+        ApplyAudioInitSettings(applehead_settings_.audio_output_device.Get(),
+                               applehead_settings_.audio_channels.Get(), mode,
+                               rex::SettingLayer::kRuntime);
+        pending_restart_ = true;
+        SaveSettingsToDisk();
+      }
     };
-    cb.get_volume = [this]() { return GetAudio().GetSettings().volume.Get(); };
-    cb.step_volume = [this](int delta) {
-      auto& vs = GetAudio().GetSettings().volume;
-      const rex::i32 cur = vs.Get();
+    cb.get_audio_channels_index = [this]() {
+      return FindStringIndex(kAudioChans, applehead_settings_.audio_channels.Get(), 0);
+    };
+    cb.set_audio_channels_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 2));
+      const std::string ch = kAudioChans[i];
+      if (ch != applehead_settings_.audio_channels.Get()) {
+        ApplyRuntimeSetting(applehead_settings_.audio_channels, ch);
+        ApplyAudioInitSettings(applehead_settings_.audio_output_device.Get(), ch,
+                               applehead_settings_.audio_mode.Get(), rex::SettingLayer::kRuntime);
+        pending_restart_ = true;
+        SaveSettingsToDisk();
+      }
+    };
+    cb.get_volume_index = [this]() {
+      const rex::i32 cur = GetAudio().GetSettings().volume.Get();
       int best = 10;
       int diff = 1000;
       for (int i = 0; i < 13; ++i) {
-        if (std::abs(cur - kVols[static_cast<size_t>(i)]) < diff) {
-          diff = std::abs(cur - kVols[static_cast<size_t>(i)]);
+        const int d = std::abs(cur - kVols[static_cast<size_t>(i)]);
+        if (d < diff) {
+          diff = d;
           best = i;
         }
       }
-      const size_t next = static_cast<size_t>(std::clamp(best + delta, 0, 12));
-      ApplyRuntimeSetting(vs, kVols[next]);
+      return best;
+    };
+    cb.set_volume_index = [this](int idx) {
+      const size_t i = static_cast<size_t>(std::clamp(idx, 0, 12));
+      ApplyRuntimeSetting(GetAudio().GetSettings().volume, kVols[i]);
       SaveSettingsToDisk();
     };
 
     cb.has_pending_restart = [this]() { return pending_restart_; };
     cb.open_full_settings = [this]() { GetUI().OpenSettingsMenu(0u); };
+    cb.apply_low_spec_60fps = [this]() { ApplyIntegrated60FpsPreset(); };
     cb.save_settings = [this]() {
       const std::string mic = GetAudio().GetSettings().usb_microphone_1.Get();
       ApplyRuntimeSetting(applehead_settings_.mic_device, mic == "none" ? std::string() : mic);
@@ -3794,13 +4336,15 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     };
     cb.open_mods_folder = []() {
       const auto exe_dir = GetExecutableDir();
-      applehead::mods::EnsureModsFolderAndGuide(exe_dir);
-      OpenFolderInExplorer(exe_dir / "mods");
+      const auto data_root = GetUserDataRoot();
+      applehead::mods::EnsureModsFolderAndGuide(exe_dir, data_root);
+      OpenFolderInExplorer(data_root / "mods");
     };
     cb.open_textures_folder = []() {
       const auto exe_dir = GetExecutableDir();
-      EnsureCustomTexturesFolderAndGuide(exe_dir);
-      OpenFolderInExplorer(exe_dir / "textures");
+      const auto data_root = GetUserDataRoot();
+      EnsureCustomTexturesFolderAndGuide(exe_dir, data_root);
+      OpenFolderInExplorer(data_root / "textures");
     };
     cb.open_saves_folder = [this]() { OpenFolderInExplorer(GetAppDataRoot() / "user"); };
     cb.open_logs_folder = [this]() { OpenFolderInExplorer(GetAppDataRoot() / "logs"); };
@@ -3818,8 +4362,9 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       shader_cache_cleared_ = true;
     };
     cb.get_exe_dir = []() { return GetExecutableDir(); };
+    cb.get_data_dir = []() { return GetUserDataRoot(); };
 
-    launcher_hub_.Bind(&GetUI(), &GetAudio(), std::move(cb));
+    launcher_hub_.Bind(&GetUI(), &GetAudio(), &GetInput(), std::move(cb));
     hub_dialog_guard_ = GetUI().AddDialog(launcher_hub_);
   }
 
@@ -3923,6 +4468,52 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
         });
   }
 
+  void ApplyIntegrated60FpsPreset() {
+    ApplyRuntimeSetting(applehead_settings_.gpu_backend, std::string("native"));
+    ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.enabled", "true");
+    ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.resolution_scale", "1");
+    ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.scene_scale", "0");
+    ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.shadow_scale", "0");
+    ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.ao", "off");
+    ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.antialiasing", "smaa");
+    ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.scaling", "nis");
+    ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.sharpness", "0.45");
+    ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.frame_generation", "false");
+    ApplyRegistryText(rex::SettingLayer::kRuntime, "native_x_renderer.texture_dump", "false");
+    ApplyRuntimeSetting(applehead_settings_.yeti_blur_mode, std::string("reduced"));
+    ApplyRuntimeSetting(applehead_settings_.yeti_particles, std::string("normal"));
+    ApplyRuntimeSetting(applehead_settings_.yeti_reflections, true);
+    pending_restart_ = true;
+    SaveSettingsToDisk();
+  }
+
+  void ShowQuitConfirmPrompt() {
+    if (!GetUI().GetSettings().quit_prompt.Get()) {
+      SaveSettingsToDisk();
+      rex::app::RequestShutdown(0);
+      return;
+    }
+    if (quit_prompt_open_) {
+      return;
+    }
+    quit_prompt_open_ = true;
+    const bool es = IsSpanishLocalePreferred();
+    GetUI().ShowPrompt(
+        {
+            .title = es ? "Salir de Applehead Re-Experience" : "Exit Applehead Re-Experience",
+            .body = es ? "Deseas cerrar el juego y guardar tus ajustes actuales?"
+                       : "Exit the game and save your current settings?",
+            .buttons = {es ? "Salir" : "Quit", es ? "Cancelar" : "Cancel"},
+        },
+        [this](const rex::ui::PromptResult& res) {
+          quit_prompt_open_ = false;
+          if (!res.canceled && res.button == 0) {
+            SaveSettingsToDisk();
+            rex::app::RequestShutdown(0);
+          }
+        });
+  }
+
   void RefreshPadGlyphFamilySync() {
     applehead::nui::ControllerGlyphFamily fam = applehead::nui::ControllerGlyphFamily::kKeyboard;
     if (auto info = GetInput().GetPadInfo(0)) {
@@ -3933,8 +4524,11 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       } else if (info->type == PadType::kSwitchPro || info->type == PadType::kSwitchJoyCon ||
                  info->vendor == 0x057Eu) {
         fam = applehead::nui::ControllerGlyphFamily::kNintendo;
-      } else if (info->type != PadType::kUnknown) {
+      } else if (info->type == PadType::kX360 || info->type == PadType::kXOne ||
+                 info->vendor == 0x045Eu) {
         fam = applehead::nui::ControllerGlyphFamily::kXbox;
+      } else if (info->type != PadType::kUnknown) {
+        fam = applehead::nui::ControllerGlyphFamily::kGeneric;
       }
     }
     applehead::nui::SetControllerGlyphFamily(fam);
@@ -3959,31 +4553,14 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
   rex::ScopeGuard yeti_blur_guard_;
   rex::ScopeGuard yeti_particles_guard_;
   rex::ScopeGuard yeti_reflections_guard_;
+  rex::ScopeGuard nintendo_swap_ab_guard_;
+  bool quit_prompt_open_ = false;
   bool game_root_changed_ = false;
   bool shader_cache_cleared_ = false;
   bool pending_restart_ = false;
   std::atomic<int> native_fs_pending_{-1};
   std::atomic<int> native_res_pending_{-1};
 };
-
-std::filesystem::path RecompLauncherDataDir() {
-#ifdef _WIN32
-  char* env = nullptr;
-  size_t len = 0;
-  if (_dupenv_s(&env, &len, "RECOMPLAUNCHER_DATA") == 0 && env != nullptr) {
-    std::filesystem::path out = (*env != '\0') ? std::filesystem::path(env)
-                                               : (GetExecutableDir() / "data");
-    std::free(env);
-    return out;
-  }
-  return GetExecutableDir() / "data";
-#else
-  if (const char* env = std::getenv("RECOMPLAUNCHER_DATA"); env && *env) {
-    return std::filesystem::path(env);
-  }
-  return GetExecutableDir() / "data";
-#endif
-}
 
 std::string TomlEscapeSingleQuoted(std::string_view value) {
   std::string out;

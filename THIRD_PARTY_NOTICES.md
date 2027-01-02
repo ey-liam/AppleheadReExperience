@@ -4,8 +4,8 @@ Este proyecto se construye sobre el trabajo de la comunidad de preservación y r
 
 ## 1. ReXGlue SDK y fork de ElGuslml
 
-- **ReXGlue SDK**: https://github.com/rexglue/rexglue-sdk — Licencia **BSD 3-Clause**, Copyright (c) 2026 Tom Clay (`tomc@tctechstuff.com`) y contribuidores.
-- **Fork `ElGuslml/rexglue-sdk` (`main`)**: https://github.com/ElGuslml/rexglue-sdk — Parches y mejoras para títulos de ritmo en Xbox 360 (incluyendo soporte de micrófono USB en PC, `apu.usb_microphone_in_turn`, aliases de configuración y mejoras para `NativeXRenderer`).
+- **ReXGlue SDK**: https://github.com/rexglue/rexglue-sdk  --  Licencia **BSD 3-Clause**, Copyright (c) 2026 Tom Clay (`tomc@tctechstuff.com`) y contribuidores.
+- **Fork `ElGuslml/rexglue-sdk` (`main`)**: https://github.com/ElGuslml/rexglue-sdk  --  Parches y mejoras para títulos de ritmo en Xbox 360 (incluyendo soporte de micrófono USB en PC, `apu.usb_microphone_in_turn`, aliases de configuración y mejoras para `NativeXRenderer`).
 
 ### Nota sobre componentes LGPL en ReXGlue SDK
 
@@ -13,11 +13,11 @@ Cuando el ejecutable se compile enlazando `rexglue-sdk`, sus dependencias incluy
 
 ## 2. Xenia Project
 
-- **Xenia**: https://xenia.jp — Licencia **BSD 3-Clause**, Copyright (c) 2022 Ben Vanik y contribuidores de Xenia. Porciones de la capa de runtime de ReXGlue derivan de Xenia.
+- **Xenia**: https://xenia.jp  --  Licencia **BSD 3-Clause**, Copyright (c) 2022 Ben Vanik y contribuidores de Xenia. Porciones de la capa de runtime de ReXGlue derivan de Xenia.
 
 ## 3. NativeXRenderer
 
-- **NativeXRenderer**: https://github.com/ElGuslml/NativeXRenderer — Licencia **GNU GPL v3.0 only** con términos adicionales (`ADDITIONAL-TERMS.md`), Copyright (c) 2026 Gustavo Garcia (`@ElGuslml`) y contribuidores.
+- **NativeXRenderer**: https://github.com/ElGuslml/NativeXRenderer  --  Licencia **GNU GPL v3.0 only** con términos adicionales (`ADDITIONAL-TERMS.md`), Copyright (c) 2026 Gustavo Garcia (`@ElGuslml`) y contribuidores.
 
 Atribución requerida:
 
@@ -30,17 +30,18 @@ Componentes principales incluidos por `NativeXRenderer` (cada uno conserva su li
 - **AMD FidelityFX FSR 1**, **CAS**, **FidelityFX API** (MIT)
 - **NVIDIA Image Scaling (NIS)** (MIT)
 - **XeGTAO**
-- **NVIDIA DLSS / NGX** (NVIDIA RTX SDKs License — componente propietario opcional en tiempo de ejecución)
+- **NVIDIA DLSS / NGX** (NVIDIA RTX SDKs License  --  componente propietario opcional en tiempo de ejecución)
 
 ## 4. Xenia Canary Kinect y documentación del protocolo NUI
 
-- **Xenia Canary Kinect (`ryantimjohn/xenia-canary`, rama `kinect`)**: https://github.com/ryantimjohn/xenia-canary/tree/kinect — Licencia **BSD 3-Clause**.
+- **Xenia Canary Kinect (`ryantimjohn/xenia-canary`, rama `kinect`)**: https://github.com/ryantimjohn/xenia-canary/tree/kinect  --  Licencia **BSD 3-Clause**.
 - Referencias adicionales estudiadas para el protocolo NUI de Xbox 360: `dcwestra/xenia-edge`, notas de `MMagTech` y `davicarlos/kixenia` (documentación bajo CC BY 4.0).
 
 ## 5. Referencia de arquitectura Kinect HLE y webcam IA (`Free-Riders-Recompiled`)
 
-- **Sonic Free Riders Recompiled (`YuutaTsubasa/Free-Riders-Recompiled`)**: https://github.com/YuutaTsubasa/Free-Riders-Recompiled — Licencia **GNU GPL v3.0**. Referencia arquitectónica estudiada para hooks de alto nivel (HLE) sobre funciones estáticas `Nui*` en código recompilado (`src/nui_hooks.cpp`), backends para **Kinect v1** (`Kinect10.dll`), **Kinect v2** (`Kinect20.dll`) y pipeline opcional de cámara web con **ONNX Runtime 1.30.0** (MIT) y modelos **OpenCV Zoo MediaPipe** de detección de persona y pose (Apache 2.0).
+- **Sonic Free Riders Recompiled (`YuutaTsubasa/Free-Riders-Recompiled`)**: https://github.com/YuutaTsubasa/Free-Riders-Recompiled  --  Licencia **GNU GPL v3.0**. Referencia arquitectónica estudiada para hooks de alto nivel (HLE) sobre funciones estáticas `Nui*` en código recompilado (`src/nui_hooks.cpp`), backends para **Kinect v1** (`Kinect10.dll`), **Kinect v2** (`Kinect20.dll`) y pipeline opcional de cámara web con **ONNX Runtime 1.30.0** (MIT) y modelos **OpenCV Zoo MediaPipe** de detección de persona y pose (Apache 2.0).
 
-## 6. RecompLauncher
+## 6. RecompLauncher y RecompAchievements
 
-- **RecompLauncher**: https://github.com/elripalda/RecompLauncher — Estándar abierto de manifiesto `recomplauncher.json` e integración de launchers de recompilaciones.
+- **RecompLauncher**: https://github.com/elripalda/RecompLauncher  --  Estandar abierto de manifiesto `recomplauncher.json`, integracion de launchers, Looks y soporte runtime de DLSS.
+- **RecompAchievements**: https://github.com/elripalda/RecompAchievements  --  Licencia **Recomp Achievements License 1.1**, Copyright (c) 2026 Ripalda (`thirdparty/recomp-achievements/`). Puente nativo `x360` de logros hacia RecompLauncher, con componentes MIT incluidos (**rcheevos** y **cJSON**).

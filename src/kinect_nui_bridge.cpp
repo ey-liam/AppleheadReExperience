@@ -201,7 +201,14 @@ struct BridgeState {
   std::atomic<bool> y_was_down{false};
   std::atomic<bool> wave_key_was_down{false};
   std::atomic<bool> back_was_down{false};
+  std::atomic<bool> nintendo_swap_ab{true};
+  std::atomic<bool> pad_confirm_down{false};
+  std::atomic<bool> pad_back_down{false};
+  std::atomic<float> pad_lx{0.0f};
+  std::atomic<float> pad_ly{0.0f};
+  std::atomic<rex::u16> pad_buttons{0u};
   std::atomic<bool> hud_pointer_captured{false};
+  std::atomic<bool> preview_capture_enabled{false};
   std::atomic<bool> manual_wave_consume{false};
   std::atomic<bool> manual_wave_anim{false};
   std::atomic<rex::i64> manual_wave_end_ms{-5000};
@@ -214,7 +221,7 @@ struct BridgeState {
 
   std::mutex ui_cb_mutex;
   std::function<void()> open_settings_cb;
-  std::function<void()> open_kinect_tuner_cb;
+  std::function<void(bool)> open_kinect_tuner_cb;
   std::function<bool()> is_overlay_open_cb;
 
   std::mutex preview_mutex;
@@ -623,7 +630,10 @@ bool IsUserWavingInput(bool allow_left_click) {
 
 void UpdatePreviewFromColor(BridgeState& st, const uint8_t* src, uint32_t src_pitch,
                             uint32_t width, uint32_t height) {
-  if (!src || width == 0 || height == 0) return;
+  if (!st.preview_capture_enabled.load(std::memory_order_relaxed) || !src || width == 0 ||
+      height == 0) {
+    return;
+  }
   std::lock_guard<std::mutex> lk(st.preview_mutex);
   for (int py = 0; py < kPreviewHeight; ++py) {
     const uint32_t sy = (static_cast<uint32_t>(py) * height) / kPreviewHeight;
@@ -641,7 +651,10 @@ void UpdatePreviewFromColor(BridgeState& st, const uint8_t* src, uint32_t src_pi
 
 void UpdatePreviewFromDepth(BridgeState& st, const uint16_t* src, uint32_t src_pitch_px,
                             uint32_t width, uint32_t height, rex::u32 player_pixels) {
-  if (!src || width == 0 || height == 0) return;
+  if (!st.preview_capture_enabled.load(std::memory_order_relaxed) || !src || width == 0 ||
+      height == 0) {
+    return;
+  }
   std::lock_guard<std::mutex> lk(st.preview_mutex);
   for (int py = 0; py < kPreviewHeight; ++py) {
     const uint32_t sy = (static_cast<uint32_t>(py) * height) / kPreviewHeight;
@@ -660,6 +673,9 @@ void UpdatePreviewFromDepth(BridgeState& st, const uint16_t* src, uint32_t src_p
 
 void UpdatePreviewFromSkeleton(BridgeState& st, const XboxNuiSkeletonData& skel, bool is_real,
                                int detected, int tracked) {
+  if (!st.preview_capture_enabled.load(std::memory_order_relaxed)) {
+    return;
+  }
   std::lock_guard<std::mutex> lk(st.preview_mutex);
   st.preview_snap.real_sensor_active = is_real;
   st.preview_snap.detected_count = detected;
@@ -873,21 +889,22 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
     const bool y_down = !freecam_active && ((GetAsyncKeyState('Y') & 0x8000) != 0);
     const bool y_prev = st.y_was_down.exchange(y_down, std::memory_order_relaxed);
     if (!post_overlay_cooldown && y_down && !y_prev) {
-      OpenKinectTuner();
+      OpenKinectTuner(false);
     }
 
-    const bool back_down =
-        (!freecam_active && !hud_captured && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
-        (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0 ||
-        (GetAsyncKeyState(VK_BACK) & 0x8000) != 0 ||
-        (!freecam_active && (GetAsyncKeyState('P') & 0x8000) != 0);
+    const bool can_hotkey_pause =
+        !freecam_active && !applehead::shape360::IsOptionsCarouselActive() &&
+        !applehead::shape360::HasActiveDirectMenuBackZone();
+    const bool back_down = can_hotkey_pause && ((GetAsyncKeyState('P') & 0x8000) != 0);
     const bool back_prev = st.back_was_down.exchange(back_down, std::memory_order_relaxed);
 
     if (!post_overlay_cooldown) {
-      back_gesture = back_down;
+      back_gesture = false;
       user_back_pressed = (back_down && !back_prev);
+      const bool direct_nav = applehead::shape360::IsDirectMenuNavActive() && has_menu_buttons;
 
-      if (!hud_captured && st.mouse_cursor_control.load(std::memory_order_relaxed)) {
+      if (!direct_nav && !hud_captured &&
+          st.mouse_cursor_control.load(std::memory_order_relaxed)) {
         RECT rc{};
         POINT pt{};
         if (GetClientRect(fg, &rc) && GetCursorPos(&pt) && ScreenToClient(fg, &pt)) {
@@ -899,8 +916,10 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
 
             const bool over_native_opciones =
                 applehead::shape360::IsPointOverNativeOpciones(cursor_nx, cursor_ny);
+            const bool suppress_main_left_bottom =
+                IsMainMenuSnapshot(menu) && cursor_nx < 0.50f && cursor_ny > 0.45f;
 
-            if (over_native_opciones) {
+            if (over_native_opciones || suppress_main_left_bottom) {
               aim_mouse = false;
             } else if (has_left && !has_right) {
               mouse_is_right = false;
@@ -916,11 +935,15 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
             if (aim_mouse) {
               const auto& side_btns = mouse_is_right ? menu.right_buttons : menu.left_buttons;
               const MenuButtonEntry* closest = nullptr;
+              const MenuButtonEntry* lowest_btn = nullptr;
               float best_diff = 1e9f;
               size_t narrow_count = 0;
               for (const auto& candidate : side_btns) {
                 if (candidate.half_span_deg <= 16.0f) {
                   ++narrow_count;
+                  if (!lowest_btn || candidate.elev_deg < lowest_btn->elev_deg) {
+                    lowest_btn = &candidate;
+                  }
                 }
               }
 
@@ -944,8 +967,11 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
                 }
 
                 if (closest != nullptr) {
-                  const float snap_tol =
-                      (narrow_count == 1u) ? 16.0f : std::min(closest->half_span_deg + 3.0f, 10.0f);
+                  float snap_tol =
+                      (narrow_count == 1u) ? 16.0f : std::min(closest->half_span_deg + 4.0f, 12.0f);
+                  if (closest == lowest_btn && raw_elev < closest->elev_deg) {
+                    snap_tol = std::max(snap_tol, 28.0f);
+                  }
                   if (best_diff <= snap_tol) {
                     target_elev = closest->elev_deg;
                     target_reach = closest->reach_m;
@@ -983,18 +1009,20 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
         }
       }
 
-      if (IsUserWavingInput( !hud_captured && !has_menu_buttons &&
-                            !aim_mouse)) {
+      if (!direct_nav && !applehead::shape360::IsOptionsCarouselActive() &&
+          IsUserWavingInput(!hud_captured && !has_menu_buttons && !aim_mouse)) {
         waving = true;
       }
 
       if (!freecam_active) {
-        k_left =
-            (GetAsyncKeyState(VK_LEFT) & 0x8000) != 0 || (GetAsyncKeyState('A') & 0x8000) != 0;
-        k_right =
-            (GetAsyncKeyState(VK_RIGHT) & 0x8000) != 0 || (GetAsyncKeyState('D') & 0x8000) != 0;
-        k_up = (GetAsyncKeyState(VK_UP) & 0x8000) != 0;
-        k_down = (GetAsyncKeyState(VK_DOWN) & 0x8000) != 0;
+        if (!direct_nav) {
+          k_left =
+              (GetAsyncKeyState(VK_LEFT) & 0x8000) != 0 || (GetAsyncKeyState('A') & 0x8000) != 0;
+          k_right =
+              (GetAsyncKeyState(VK_RIGHT) & 0x8000) != 0 || (GetAsyncKeyState('D') & 0x8000) != 0;
+          k_up = (GetAsyncKeyState(VK_UP) & 0x8000) != 0;
+          k_down = (GetAsyncKeyState(VK_DOWN) & 0x8000) != 0;
+        }
 
         if ((GetAsyncKeyState('1') & 0x8000) != 0) {
           SetVec4(skel.SkeletonPositions[5], -0.34f, 0.54f, 2.39f);
@@ -1075,7 +1103,7 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
       !st.auto_guide_fired.exchange(true, std::memory_order_acq_rel);
   if (user_back_pressed || auto_guide_trigger) {
     const rex::i64 last_guide = st.last_guide_trigger_ms.load(std::memory_order_relaxed);
-    if (auto_guide_trigger || (elapsed_ms - last_guide >= 1500)) {
+    if (auto_guide_trigger || (elapsed_ms - last_guide >= 2000)) {
       st.last_guide_trigger_ms.store(elapsed_ms, std::memory_order_relaxed);
       if (auto* rt = REX_RUNTIME()) {
         rt->GetNotificationBroadcaster().BroadcastNotification(0x0006001Au, 0u);
@@ -2077,7 +2105,7 @@ void SetOpenSettingsCallback(std::function<void()> callback) {
   st.open_settings_cb = std::move(callback);
 }
 
-void SetOpenKinectTunerCallback(std::function<void()> callback) {
+void SetOpenKinectTunerCallback(std::function<void(bool)> callback) {
   auto& st = State();
   std::lock_guard<std::mutex> lock(st.ui_cb_mutex);
   st.open_kinect_tuner_cb = std::move(callback);
@@ -2101,20 +2129,63 @@ void OpenSettingsMenu() {
   }
 }
 
-void OpenKinectTuner() {
+void OpenKinectTuner(bool from_game_guide) {
   auto& st = State();
-  std::function<void()> cb;
+  std::function<void(bool)> cb;
+  std::function<void()> fallback;
   {
     std::lock_guard<std::mutex> lock(st.ui_cb_mutex);
-    cb = st.open_kinect_tuner_cb ? st.open_kinect_tuner_cb : st.open_settings_cb;
+    cb = st.open_kinect_tuner_cb;
+    fallback = st.open_settings_cb;
   }
   if (cb) {
-    cb();
+    cb(from_game_guide);
+  } else if (fallback) {
+    fallback();
   }
+}
+
+void SetNintendoSwapAB(bool swap) {
+  State().nintendo_swap_ab.store(swap, std::memory_order_relaxed);
+}
+
+bool GetNintendoSwapAB() {
+  return State().nintendo_swap_ab.load(std::memory_order_relaxed);
+}
+
+void UpdateGamepadSnapshot(float lx, float ly, rex::u16 buttons, bool nintendo_family) {
+  auto& st = State();
+  st.pad_lx.store(lx, std::memory_order_relaxed);
+  st.pad_ly.store(ly, std::memory_order_relaxed);
+  st.pad_buttons.store(buttons, std::memory_order_relaxed);
+  const bool swap = nintendo_family && st.nintendo_swap_ab.load(std::memory_order_relaxed);
+  const bool a_raw = (buttons & 0x1000u) != 0;
+  const bool b_raw = (buttons & 0x2000u) != 0;
+  st.pad_confirm_down.store(swap ? b_raw : a_raw, std::memory_order_relaxed);
+  st.pad_back_down.store(swap ? a_raw : b_raw, std::memory_order_relaxed);
+}
+
+bool IsGamepadBackDown() {
+  return State().pad_back_down.load(std::memory_order_relaxed);
+}
+
+bool IsGamepadConfirmDown() {
+  return State().pad_confirm_down.load(std::memory_order_relaxed);
+}
+
+void GetGamepadUiAxes(float& out_lx, float& out_ly, rex::u16& out_buttons) {
+  auto& st = State();
+  out_lx = st.pad_lx.load(std::memory_order_relaxed);
+  out_ly = st.pad_ly.load(std::memory_order_relaxed);
+  out_buttons = st.pad_buttons.load(std::memory_order_relaxed);
 }
 
 void SetHudPointerCaptured(bool captured) {
   State().hud_pointer_captured.store(captured, std::memory_order_relaxed);
+}
+
+void SetPreviewCaptureEnabled(bool enabled) {
+  State().preview_capture_enabled.store(enabled, std::memory_order_release);
 }
 
 void TriggerVirtualWaveNow() {
@@ -2126,6 +2197,13 @@ void TriggerVirtualWaveNow() {
 
 void TriggerGuidePauseNow() {
   auto& st = State();
+  if (IsOverlayOpen(st)) {
+    return;
+  }
+  if (applehead::shape360::IsOptionsCarouselActive()) {
+    applehead::shape360::RequestNativeBackNavigation();
+    return;
+  }
   const rex::i64 init_ms = st.init_epoch_ms.load(std::memory_order_acquire);
   const rex::i64 now_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2133,13 +2211,13 @@ void TriggerGuidePauseNow() {
           .count();
   const rex::i64 elapsed_ms = (init_ms > 0) ? (now_ms - init_ms) : now_ms;
   const rex::i64 last_guide = st.last_guide_trigger_ms.load(std::memory_order_relaxed);
-  if (elapsed_ms - last_guide < 400) {
+  if (elapsed_ms - last_guide < 2000) {
     return;
   }
   st.last_guide_trigger_ms.store(elapsed_ms, std::memory_order_relaxed);
   if (auto* rt = REX_RUNTIME()) {
     rt->GetNotificationBroadcaster().BroadcastNotification(0x0006001Au, 0u);
-    REXLOG_INFO("HUD button: triggered Guide/Pause gesture (XN_SYS_NUIPAUSE 0x0006001a)");
+    REXLOG_INFO("Triggered Guide/Pause gesture (XN_SYS_NUIPAUSE 0x0006001a)");
   }
 }
 

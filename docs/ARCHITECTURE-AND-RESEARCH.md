@@ -33,7 +33,7 @@ Además, al confirmar en `Default.xex` que el título enlaza estáticamente **`N
 - **`NativeXRenderer` es un renderer rápido en Vulkan sin emulación completa de `memexport`/EDRAM**, y requiere hooks D3D específicos para `D3D9 2.0.20353.1`.
 - Por lo tanto usaremos un enfoque en dos etapas:
   1. **Etapa 1 (Validación inicial sobre Xenos):** Llevar `Default.xex` hasta menú / pantalla de título en ReXGlue (con bandera de diagnóstico estilo "no-Kinect" o `PsCamDeviceRequest` simulado) y probar la captura en Xenos.
-  2. **Etapa 2 (HLE de alto nivel sobre `Nui*` para desbloquear `NativeXRenderer`):** Siguiendo el patrón probado en `YuutaTsubasa/Free-Riders-Recompiled` (`src/nui_hooks.cpp`), interceptar en C++ las funciones del SDK NUI compiladas dentro del `.xex` para entregar `NUI_SKELETON_FRAME` y máscara de jugador directamente desde **Kinect SDK 1.8 (`Kinect10.dll` x64)** —eliminando la dependencia de `memexport` en Xenos y permitiendo usar **NativeXRenderer (Vulkan)** con altos FPS, pantallas panorámicas y texturas custom.
+  2. **Etapa 2 (HLE de alto nivel sobre `Nui*` para desbloquear `NativeXRenderer`):** Siguiendo el patrón probado en `YuutaTsubasa/Free-Riders-Recompiled` (`src/nui_hooks.cpp`), interceptar en C++ las funciones del SDK NUI compiladas dentro del `.xex` para entregar `NUI_SKELETON_FRAME` y máscara de jugador directamente desde **Kinect SDK 1.8 (`Kinect10.dll` x64)**  -- eliminando la dependencia de `memexport` en Xenos y permitiendo usar **NativeXRenderer (Vulkan)** con altos FPS, pantallas panorámicas y texturas custom.
 
 ---
 
@@ -44,12 +44,12 @@ La copia local (paquete `55530851\00007000\` en la ruta de descarga del autor) e
 - **Cabecera LIVE:** `Magic=LIVE`, `ContentType=0x00007000`, `TitleID=55530851`, `MediaID=7E956E6D`, `DisplayName='Michael Jackson'`, `TitleName='Michael Jackson'`.
 - **SVOD:** `features=0x34`, `data_block_count=12718848`, `data_block_offset=1835008`. Firma `MICROSOFT*XBOX*MEDIA` encontrada en `Data0000` en offset físico `0x12000` (`root_sector=36`, `root_size=10240`).
 - **Contenido total XDVDFS:** **`1,076` archivos** organizados en:
-  - `.bik` (`431` archivos, `3683.53 MB`) — videos pregrabados, intros y rutinas (`Bink/`, `Bink_Intro/`, ej. `Bink/APOM_Clip_B1.bik`).
-  - `.spk` (`57` archivos, `708.70 MB`), `.pk` (`60` archivos, `138.54 MB`), `.lpk` (`59` archivos, `0.01 MB`) — bancos de audio **Ubisoft Dare** en `Audio/xenon/Dare/Packages/` (ej. `bad`, `beat_it`, `billie_jean`, `thriller`, `CommonInit`, `CommonSong`, `MJSchool_*`).
-  - `.lin` (`199` archivos, `384.37 MB`) + `AllFats.BIN` (`4,333,238` bytes) — paquetes linearizados e índice maestro de **Ubisoft Yeti**.
-  - `.dat` (`184` archivos, `88.31 MB`) en `Data/PostureRecording/` — datos de postura/coreografía (ej. `AOPOM_M_B1.dat`, `BAD_H_B1.dat`).
+  - `.bik` (`431` archivos, `3683.53 MB`)  --  videos pregrabados, intros y rutinas (`Bink/`, `Bink_Intro/`, ej. `Bink/APOM_Clip_B1.bik`).
+  - `.spk` (`57` archivos, `708.70 MB`), `.pk` (`60` archivos, `138.54 MB`), `.lpk` (`59` archivos, `0.01 MB`)  --  bancos de audio **Ubisoft Dare** en `Audio/xenon/Dare/Packages/` (ej. `bad`, `beat_it`, `billie_jean`, `thriller`, `CommonInit`, `CommonSong`, `MJSchool_*`).
+  - `.lin` (`199` archivos, `384.37 MB`) + `AllFats.BIN` (`4,333,238` bytes)  --  paquetes linearizados e índice maestro de **Ubisoft Yeti**.
+  - `.dat` (`184` archivos, `88.31 MB`) en `Data/PostureRecording/`  --  datos de postura/coreografía (ej. `AOPOM_M_B1.dat`, `BAD_H_B1.dat`).
   - `.cache` (`75` archivos, `2.51 MB`) en `Common/Shaders/HLSL/Binary/`.
-  - `.script` (`2` archivos) — `Scripts/Default/Init.script` (`440` B) y `Scripts/Default/MainXbox360.script` (`2,049` B).
+  - `.script` (`2` archivos)  --  `Scripts/Default/Init.script` (`440` B) y `Scripts/Default/MainXbox360.script` (`2,049` B).
   - Archivos raíz notables: `Default.xex` (`7,090,176` B), `Database.xmplr` (`12,771,328` B), `NuiIdentity.bin.be` (`3,272,704` B), `AvatarAssetPack` (`13,799,424` B), `nxeart` (`1,118,208` B), `ww.sku` (`9,779` B).
 
 ### B. Hallazgo clave del motor real (corrección frente a fuentes externas)
@@ -70,7 +70,7 @@ Aunque diversas fichas en línea atribuyen esta entrega a *Anvil*, los archivos 
 Del análisis directo de `docs/nui.md` y la estructura `src/xenia/nui/` de `ryantimjohn/xenia-canary` (licencia BSD 3-Clause), el runtime estático NUI de Xbox 360 se comunica con `xam` y `xboxkrnl` mediante cuatro capas:
 
 1. **Exports `XamNui*` y Tilt:** `XamNuiGetDeviceStatus` (`status = 3`), `XamNuiCameraElevationGetAngle` (con `status_flags` sin bits de error), `XamNuiCameraTiltGetStatus` (bloque `'XtSs'` de `0x50` bytes con acelerómetro y plano del suelo de `XamNuiCameraRememberFloor`), `XamShowNui*UI` y `XamNuiGetDeviceSerialNumber`.
-2. **Mensajes `xam` a la app `0xFE`:** `0x2B001` (keep-alive), `0x2B002` (HUD skeleton frame de `2784` bytes/`0xAE0`), `0x2B003`/`0x2B004` (init/shutdown) y `0x2C009`/`0x2C00C`/`0x2A005–0x2A008` (identidad biométrica; `0x2C009` debe devolver `S_OK`).
+2. **Mensajes `xam` a la app `0xFE`:** `0x2B001` (keep-alive), `0x2B002` (HUD skeleton frame de `2784` bytes/`0xAE0`), `0x2B003`/`0x2B004` (init/shutdown) y `0x2C009`/`0x2C00C`/`0x2A005-0x2A008` (identidad biométrica; `0x2C009` debe devolver `S_OK`).
 3. **Transporte `PsCamDeviceRequest` (`xboxkrnl` ordinal `0x30D`):** `code 0` transiciona de estado `4` (requiere configuración) a `2` (transmitiendo) tras `code 27, 24, 33, 13, 14/11, 25, 15, 35/36`; `code 24` llena una LUT de `8192` enteros `u16`; `code 5` encola 4 buffers de profundidad (`640×480×16-bit`, `0x96000` B) y 4 de color UYVY (`0x96000` B) devueltos vía `STATUS_PENDING` (`0x103`) y `XHostThread`.
 4. **Subsistemas auxiliares:** `LDI*` + `XamContentOpenFile` para descomprimir `Database.xmplr` y `NuiIdentity.bin.be`; micrófonos del Kinect vía `XamVoiceGetMicArrayStatus`/`XamVoiceGetMicArrayAudioEx` (256 muestras a 16 kHz) y micrófonos USB vía `ElGuslml/rexglue-sdk` (`apu.usb_microphone_in_turn`).
 
@@ -118,7 +118,7 @@ En la corrida en ventana (`1280x720`, `out/boot_visual_test.log`, `171,986` lín
 
 **Llamadores `DEFINE_REX_FUNC` mapeados en `generated/default/` (`28` imports NUI/Voz/Cámara/LDI):**
 - **Wrappers `Xam` en `0x82747xxx`:** `sub_82747790` (`XamNuiGetDeviceStatus`), `sub_82747430` (`XamShowNuiHardwareRequiredUI`), `sub_82747448` (`XamShowNuiDeviceSelectorUI`), `sub_82747418` (`XamShowNuiGuideUI`), `sub_82747420` (`XamShowNuiSigninUI`), `sub_82747438` (`XamShowNuiMarketplaceUI`), `sub_82747450` (`XamShowNuiMessageBoxUI`).
-- **NUI Camera / Tilt / Skeleton (`0x826Cxxxx`–`0x826E9xxx`):** `sub_826D0FE8` (`PsCamDeviceRequest`), `sub_826CEAF0` / `sub_826CED98` / `sub_826CEDF8` / `sub_826CEEA0` / `sub_826CF228` / `sub_826CF2B8` / `sub_826CF490` / `sub_826CF920` / `sub_826CFCE0` / `sub_826D0680` (elevación/tilt/floor), `sub_826CCF88` (`XamShowNuiTroubleshooterUI`), `sub_826DCCD8`..`sub_826E9498` (`XamNuiIdentityGetSessionId`, `XamUserNui*`).
+- **NUI Camera / Tilt / Skeleton (`0x826Cxxxx`-`0x826E9xxx`):** `sub_826D0FE8` (`PsCamDeviceRequest`), `sub_826CEAF0` / `sub_826CED98` / `sub_826CEDF8` / `sub_826CEEA0` / `sub_826CF228` / `sub_826CF2B8` / `sub_826CF490` / `sub_826CF920` / `sub_826CFCE0` / `sub_826D0680` (elevación/tilt/floor), `sub_826CCF88` (`XamShowNuiTroubleshooterUI`), `sub_826DCCD8`..`sub_826E9498` (`XamNuiIdentityGetSessionId`, `XamUserNui*`).
 - **Descompresión LDI (`0x8271xxxx`, `0x82979xxx`):** `sub_82715798` / `sub_82979110` (`LDICreateDecompression`), `sub_82714E88` / `sub_82979278` (`LDIDecompress`), `sub_82715798` / `sub_82978FD0` (`LDIDestroyDecompression`).
 - **Voz (`0x828Axxxx`):** `sub_828A6208` / `sub_828A7448` / `sub_828A9F78` (`XamVoiceIsActiveProcess`), `sub_828A8268` (`XamVoiceCreate` / `XamVoiceClose`), `sub_828A7A88` / `sub_828A8178` (`XamVoiceClose`), `sub_828A7448` (`XamVoiceHeadsetPresent`), `sub_828A7E18` / `sub_828AC3C8` (`XamVoiceSubmitPacket`).
 
@@ -136,9 +136,9 @@ Se implementó la primera capa puente HLE en [`src/kinect_nui_bridge.h`](../src/
 Con la ingeniería inversa de la máquina de botones radiales de Ubisoft Yeti y la resolución de fallos críticos de runtime, **`Applehead Re-Experience.exe` (`v0.1.0-alpha.1`)** alcanza estabilidad completa hasta la selección de canciones y menú de opciones sin sensor Kinect conectado (`out/alpha1_final.log`):
 
 1. **Arquitectura verificada de menús radiales (`sub_82E01E40` -> `sub_82DFFEC8` -> `sub_82DFFC00` -> `sub_82DFE168`):**
-   - Cada botón valida un sector anular 3D centrado en el pecho del jugador (`cy = 0.17f` en metros Kinect Y-up, `r ∈ [500, 950] mm`, `maxPlaneDist = 350 mm`) usando las muñecas en la tabla interna de Yeti (`j=6` `WRIST_LEFT` y `j=9` `WRIST_RIGHT`).
-   - El motor aplica una inclinación fija del sensor de ~22.6° (`tan(22.6°) ≈ 0.416`). Compensando la coordenada Z en `ExtendVirtualArm` (`wz = sz + (wy - cy) * 0.416f`), la distancia fuera del plano (`pDist`) cae a `10.3..12.5 mm`.
-   - Toda selección usa un patrón en **2 pasos**: hover en `(★)` (~1 s) genera el **Guante Blanco** ~18° más abajo, y bajar levemente al guante (~1.5 s) confirma.
+   - Cada botón valida un sector anular 3D centrado en el pecho del jugador (`cy = 0.17f` en metros Kinect Y-up, `r in [500, 950] mm`, `maxPlaneDist = 350 mm`) usando las muñecas en la tabla interna de Yeti (`j=6` `WRIST_LEFT` y `j=9` `WRIST_RIGHT`).
+   - El motor aplica una inclinación fija del sensor de ~22.6° (`tan(22.6°) ~ 0.416`). Compensando la coordenada Z en `ExtendVirtualArm` (`wz = sz + (wy - cy) * 0.416f`), la distancia fuera del plano (`pDist`) cae a `10.3..12.5 mm`.
+   - Toda selección usa un patrón en **2 pasos**: hover en `(*)` (~1 s) genera el **Guante Blanco** ~18° más abajo, y bajar levemente al guante (~1.5 s) confirma.
 2. **Correcciones definitivas de estabilidad (`src/AppleheadReExperience_hooks.cpp`):**
    - `Hook_NuiIdentityGetEnrollmentInfo` (`sub_826CD280`) enrolla el slot `0` como Xbox User `0` (`{0u, 1u}`), desbloqueando la transición desde *Press/Sign-In*.
    - `sub_82F8FA10` y `Hook_CamToolsDepthRefine` (`sub_82F622F0`) eliminan lecturas nulas al buffer depth en modo solo-esqueleto.
@@ -158,7 +158,7 @@ Con la ingeniería inversa de la máquina de botones radiales de Ubisoft Yeti y 
 1. **Resolución de apuntado en menús multi-botón y zona inferior (`src/kinect_nui_bridge.cpp`):** al ordenar los botones deduplicados por ángulo (`DedupeAndSortButtons`) y limitar la asistencia de Guante Blanco exclusivamente a pares reales de 2 pasos (`size <= 2`), los menús de 3+ elementos (`ELEGIR CANCIÓN` / `REPETIR CANCIÓN` / `MENÚ PRINCIPAL` y `GRUPO`) responden limpiamente desde `[-60°, +55°]`.
 2. **Optimización GPU (`RTV` + `FXAA` + lectura pre-`kInitOnly` en `src/main.cpp`):** el perfil `performance` lee `applehead.perf_profile` desde `OnConfigure()` antes de congelar `gpu.d3d12.render_target_path = "rtv"`, desactiva `readback_memexport` y `native_2x_msaa`, habilita `render_target_draw_clears` y aplica `fxaa`, junto con **9 resoluciones de ventana** (`960x540` a `3840x2160`) para lograr nitidez 1080p sin saturar GPUs integradas con escalado 2x de EDRAM.
 3. **Acceso en 1 clic (`FindDefaultGameRoot` + `Hook_XamShowNuiTroubleshooterUI` + Barra HUD):** autodetección de `assets/Default.xex` sin argumentos CLI, acceso directo `Jugar Applehead Re-Experience.lnk` y barra ImGui inferior izquierda con `Configuración`, `Pausa / Guía` y `Saludar` (`SetHudPointerCaptured` evita clics al juego subyacente).
-4. **Verificación directa (`out/alpha3_verify.log` — 65 s sin flags CLI):** `STILL_ALIVE_AFTER_65S=True`, autodetección de `assets/` confirmada, pantalla de título a `59 FPS`, apuntado inferior a `GRUPO` (`MANO DER *`) y apertura de `Configuración` haciendo clic directo en pantalla.
+4. **Verificación directa (`out/alpha3_verify.log`  --  65 s sin flags CLI):** `STILL_ALIVE_AFTER_65S=True`, autodetección de `assets/` confirmada, pantalla de título a `59 FPS`, apuntado inferior a `GRUPO` (`MANO DER *`) y apertura de `Configuración` haciendo clic directo en pantalla.
 
 ### H. Hito `v0.1.0-alpha.4`: Corrección de listas radiales anchos (3 barras) y Configuración PC de 6 secciones
 1. **Fix de widgets radiales anchos (`0.0 ± 47.0` en `PRÁCTICA / BAILAR / ACTUAR`):** al inspeccionar `--applehead.log_menu_buttons=true` en *Blood On The Dance Floor* y *Workin' Day And Night*, se confirmó que Yeti evalúa las listas de barras mediante un único sector radial ancho (`half_span = 47°`). Se corrigió el signo invertido en `YetiRangeToElevDeg` (`mid - 180°` izquierda, `-mid` derecha), se dejó el barrido vertical libre para sectores `half_span > 16°` calibrado con `center_ny = 0.28f` y se conservaron botones en estado `5` / wrap `0°/360°` desde `sub_82DFFC00`.

@@ -19,7 +19,11 @@ struct ModEntry {
   bool enabled = true;
 };
 
-void EnsureModsFolderAndGuide(const std::filesystem::path& exe_dir);
+void EnsureModsFolderAndGuide(const std::filesystem::path& docs_root,
+                              const std::filesystem::path& data_root);
+inline void EnsureModsFolderAndGuide(const std::filesystem::path& exe_dir) {
+  EnsureModsFolderAndGuide(exe_dir, exe_dir);
+}
 
 std::vector<ModEntry> ScanMods(const std::filesystem::path& exe_dir);
 

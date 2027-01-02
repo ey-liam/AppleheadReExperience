@@ -1,4 +1,4 @@
-# Motor Ubisoft Shape360 / Gear + FIRE — Ingeniería Inversa Completa y Guía de Modding Nativo
+# Motor Ubisoft Shape360 / Gear + FIRE  --  Ingeniería Inversa Completa y Guía de Modding Nativo
 
 > Referencia técnica oficial de **Applehead Re-Experience** (`TitleID 55530851`, `MediaID 7E956E6D`, XDK `2.0.20353.0`).  
 > Todas las clases, vtables, direcciones PPC, offsets en memoria, animaciones Flash y formatos de paquetes descritos aquí están **verificados tanto por desensamblado estático sobre `Default.xex` como en ejecución real en `v0.1.0-alpha.16`**.
@@ -9,9 +9,9 @@
 
 Aunque tradicionalmente se llamaba «Yeti» al motor de *Michael Jackson: The Experience* (Xbox 360), el desensamblado completo de RTTI, vtables y cadenas del binario reveló la pila real de **Ubisoft Montreal**:
 
-1. **Shape360 / Gear** — motor de escena 3D, entidades, transformaciones, streaming de activos y gestión de archivos (`AllFats.BIN` + `*_L.LIN`).
-2. **Ubisoft FIRE** — runtime **Flash/AS2 embebido en 3D** con hilo dedicado (`FireUpdateThread`), encargado de renderizar todos los menús, fuentes, brillos, estrellas, subtítulos cian y animaciones de botones (`FireEntity`, `FireMovieClip`, `FireTextField`, `FireManager`).
-3. **Natal / CamTools + CircularTriggerEntity2** — capa radial de Kinect que proyecta las manos del jugador (`jidx=6` muñeca izquierda, `jidx=9` muñeca derecha) sobre zonas angulares 3D y dispara las animaciones Flash `'Idle'` → `'Hover'` → `'Validation'`.
+1. **Shape360 / Gear**  --  motor de escena 3D, entidades, transformaciones, streaming de activos y gestión de archivos (`AllFats.BIN` + `*_L.LIN`).
+2. **Ubisoft FIRE**  --  runtime **Flash/AS2 embebido en 3D** con hilo dedicado (`FireUpdateThread`), encargado de renderizar todos los menús, fuentes, brillos, estrellas, subtítulos cian y animaciones de botones (`FireEntity`, `FireMovieClip`, `FireTextField`, `FireManager`).
+3. **Natal / CamTools + CircularTriggerEntity2**  --  capa radial de Kinect que proyecta las manos del jugador (`jidx=6` muñeca izquierda, `jidx=9` muñeca derecha) sobre zonas angulares 3D y dispara las animaciones Flash `'Idle'` -> `'Hover'` -> `'Validation'`.
 
 ---
 
@@ -25,7 +25,7 @@ Aunque tradicionalmente se llamaba «Yeti» al motor de *Michael Jackson: The Ex
 | `sub_82DFAFF0` (`vt[16]`) | `CircularTriggerEntity2::Activate` | Activa las zonas hijas y sus `FireEntity` al entrar a un menú. |
 | `sub_82E02558` (`vt[17]`) | `CircularTriggerEntity2::Deactivate` | Desactiva las zonas y sus `FireEntity` al salir del menú (interceptado en `OnCircularTriggerDeactivatePre` para limpiar botones clonados sin fugas ni fantasmas). |
 | `sub_82E02250` (`vt[18]`) | `CircularTriggerEntity2::Update` | Actualiza todas las zonas y su máquina de estados radial cada fotograma (interceptado en `OnCircularTriggerUpdatePre/Post`). |
-| `sub_82DF9110` (`vt[55]`) | `CircularTriggerEntity2::Render` | Itera `mZones` llamando `zone->vt[14]` (`sub_82E0E218`) → `Entity::Render` (`sub_82EF2C40`). Interceptado en `OnCircularTriggerRenderPost` para dibujar botones clonados dentro del **mismo pase 3D, perspectiva de cámara, bloom y reflejo planar del escenario**. |
+| `sub_82DF9110` (`vt[55]`) | `CircularTriggerEntity2::Render` | Itera `mZones` llamando `zone->vt[14]` (`sub_82E0E218`) -> `Entity::Render` (`sub_82EF2C40`). Interceptado en `OnCircularTriggerRenderPost` para dibujar botones clonados dentro del **mismo pase 3D, perspectiva de cámara, bloom y reflejo planar del escenario**. |
 | `vt=0x82213F70` (1632 B) | `CircularTriggerEntity2::Zone` | `+336/+344`: sub-zonas recursivas (`Link[24]`); `+364`: `mParams` (`+92` = `mEntityAngle`); **`+388`: `mEntity` (`FireEntity*`)**; `+436`: `mStateMachine`; `+828`: callbacks; `+888`: condición; `+896/+900`: ángulos `[start, end]`; `+904/+908`: radios `[min_r, max_r]` en mm. |
 | `sub_82DFFC00` | Evaluación radial por `Zone` (`btn`, `jidx`) | Evalúa si la mano izquierda (`6`) o derecha (`9`) está dentro del sector angular/radial; retorna `1` en hover o bit `0x40` en estado latente (`state == 5`). |
 | `sub_82E0E510` | Dispatcher de confirmación | Ejecuta la lista de callbacks `*(btn + 828)` al completar el gesto del Guante Blanco. |
@@ -52,8 +52,8 @@ Aunque tradicionalmente se llamaba «Yeti» al motor de *Michael Jackson: The Ex
 
 Verificadas en tiempo real mediante `sub_82898350` (`FlashMovieClip::GotoAndPlay`):
 
-- **`"Idle"`** (en `mDefaultMovieClip` y `anim_mc`): estado de reposo — texto principal visible con brillo cálido, subtítulo cian oculto, rombo con estrella blanca.
-- **`"Hover"`** (en `mDefaultMovieClip`): animación nativa de enfoque — atenúa/anima el título, despliega el **subtítulo cian en la fuente Flash original** y muestra el **Guante Blanco de confirmación de Michael Jackson** junto al subtítulo.
+- **`"Idle"`** (en `mDefaultMovieClip` y `anim_mc`): estado de reposo  --  texto principal visible con brillo cálido, subtítulo cian oculto, rombo con estrella blanca.
+- **`"Hover"`** (en `mDefaultMovieClip`): animación nativa de enfoque  --  atenúa/anima el título, despliega el **subtítulo cian en la fuente Flash original** y muestra el **Guante Blanco de confirmación de Michael Jackson** junto al subtítulo.
 - **`"Validation"`** (en `anim_mc`): animación de destello al confirmar un botón.
 
 ### D. Coordenadas 3D verificadas del Menú Principal (espacio Shape360)
@@ -62,10 +62,10 @@ Verificadas en tiempo real mediante `sub_82898350` (`FlashMovieClip::GotoAndPlay
 
 | Botón nativo | Clave de localización | Plantilla (`side`) | Posición 3D típica `(X, Y, Z)` | Escala |
 |---|---|---|---|---|
-| **ESCUELA MJ ◆** | `@MAIN_CTRL_MJSCHOOL` | `"left"` (rombo a la derecha) | `(-760, -1874, Z)` | `4.0` |
-| **◆ UN JUGADOR** | `@MAIN_CTRL_TOUR` | `"right"` (rombo a la izquierda) | `(+741, -1864, Z)` | `4.0` |
-| **◆ GRUPO** | `@MAIN_CTRL_COOP` | `"right"` (rombo a la izquierda) | `(+500, -1276, Z)` *(reposo `WorldMat` `X≈+77, Y≈-1458`)* | `4.0` |
-| **OPCIONES ◆** *(nativo clonado en `alpha.16`)* | `@CTRL_OPTIONS` | `"left"` (clon de `ESCUELA MJ`) | `(-coop.x - 220, coop.y, school.z)` → `(-297, -1458, Z)` | `4.0` |
+| **ESCUELA MJ *** | `@MAIN_CTRL_MJSCHOOL` | `"left"` (rombo a la derecha) | `(-760, -1874, Z)` | `4.0` |
+| *** UN JUGADOR** | `@MAIN_CTRL_TOUR` | `"right"` (rombo a la izquierda) | `(+741, -1864, Z)` | `4.0` |
+| *** GRUPO** | `@MAIN_CTRL_COOP` | `"right"` (rombo a la izquierda) | `(+500, -1276, Z)` *(reposo `WorldMat` `X~+77, Y~-1458`)* | `4.0` |
+| **OPCIONES *** *(nativo clonado en `alpha.16`)* | `@CTRL_OPTIONS` | `"left"` (clon de `ESCUELA MJ`) | `(-coop.x - 220, coop.y, school.z)` -> `(-297, -1458, Z)` | `4.0` |
 
 ### E. Otros hooks clave de Kinect y Audio en `Default.xex`
 
@@ -83,18 +83,18 @@ Verificadas en tiempo real mediante `sub_82898350` (`FlashMovieClip::GotoAndPlay
 
 El juego almacena sus niveles, escenarios, SWF de FIRE y recursos en **199 paquetes `*_L.LIN`** más el índice maestro **`AllFats.BIN`** y el paquete **`Database.xmplr`**:
 
-1. **Capa de compresión `0x0FF512ED` (Xbox 360 `XFileCompress` / LZX Native)** — decodificada desde `sub_827556E8`, `sub_82757D40` y `sub_827551B8`:
+1. **Capa de compresión `0x0FF512ED` (Xbox 360 `XFileCompress` / LZX Native)**  --  decodificada desde `sub_827556E8`, `sub_82757D40` y `sub_827551B8`:
    - `+0x00` (`u32 BE`): magic `0x0FF512ED`.
    - `+0x04` (`u32 BE`): versión/flags (`0x01000000`).
    - `+0x08` (`u32 BE`): checksum / metadato de archivo.
    - `+0x0C` (`u32 BE`): palabra de control empaquetada por bits:
      - `bits [3..0]`: tipo de compresión (`2` = LZX).
-     - `bits [5..4]`: `window_shift` → `window_size = 32768 << window_shift` (`2` = `128 KB`).
+     - `bits [5..4]`: `window_shift` -> `window_size = 32768 << window_shift` (`2` = `128 KB`).
      - `bits [21..6]`: `num_blocks` (cantidad de bloques LZX independientes).
-     - `bits [23..22]`: `bits_idx` (`0` → `20 bits/entrada`, `!= 0` → `32 bits/entrada`).
+     - `bits [23..22]`: `bits_idx` (`0` -> `20 bits/entrada`, `!= 0` -> `32 bits/entrada`).
    - `+0x10`: tabla *seek* MSB-first con `num_blocks` tamaños descomprimidos (`sub_827551B8` los suma para obtener el tamaño exacto descomprimido), seguida del flujo de bloques LZX.
    - En conjunto, los 199 `*_L.LIN` ocupan **384.37 MB** en disco y descomprimen a **1,608.04 MB** (ratio promedio `23.9%`); `AllFats.BIN` ocupa **4.13 MB** en disco y descomprime a **11.02 MB** (`34` bloques).
-2. **Capa de índice Shape360 FAT (`AllFats.BIN` descomprimido)** — decodificada desde `sub_82FF8800` y `sub_82FF8410`:
+2. **Capa de índice Shape360 FAT (`AllFats.BIN` descomprimido)**  --  decodificada desde `sub_82FF8800` y `sub_82FF8410`:
    - Cabecera maestra (`sub_82FF8800`): magic `0x11111415` (LE en disco, byte-swapped en RAM) + 16 B de cabecera.
    - Bloques por `.LIN` (`sub_82FF8410`): magic `0x12121313` (`+0x00`), `body_size` (`+0x04`), nombre del archivo `.LIN` null-terminated de 28 B (`+0x08..+0x23`), seguido de una **tabla de texto ASCII delimitada por `\n` (`0x0A`)** con las entradas del paquete (304 B por descriptor en memoria).
 3. **`Database.xmplr`**: contenedor Xbox 360 STFS (`PIRS`, `TitleID=0xFFFE07DF`, `12.18 MB`) que aloja `database.gmsodf`.
@@ -154,11 +154,11 @@ scale = 3.8
 
 Applehead Re-Experience mantiene **tres capas complementarias de modding**, 100 % no destructivas (nunca alteran `assets/` ni tus partidas en `user/`):
 
-1. **Parches nativos de Menús y Textos (`menu_patches.toml`)** — dentro de `config/` o de cualquier carpeta de mod en `mods/<TuMod>/`.
-2. **Overlays VFS de archivos del motor (`mods/<TuMod>/assets/...`)** — montados sobre `assets/` vía `title.game_overlays` al pulsar **Jugar** en el Hub:
+1. **Parches nativos de Menús y Textos (`menu_patches.toml`)**  --  dentro de `config/` o de cualquier carpeta de mod en `mods/<TuMod>/`.
+2. **Overlays VFS de archivos del motor (`mods/<TuMod>/assets/...`)**  --  montados sobre `assets/` vía `title.game_overlays` al pulsar **Jugar** en el Hub:
    - `Scripts/Default/MainXbox360.script`
    - `Data/PostureRecording/*.dat` (coreografías / pasos)
    - `Bink/*.bik` (videos de fondo / intro)
    - `Audio/xenon/Dare/Packages/*.pk` (audio / canciones custom)
    - `*_L.LIN` (paquetes de niveles / escenarios modificados)
-3. **Packs de Texturas HD (`textures/`)** — activa **Volcar texturas del juego a DDS** en `Configuración (F2) → Texturas (Mods)`, edita los `.dds` generados en `texture_dump/` conservando su hash de 16 dígitos al inicio del nombre, guárdalos en `textures/` (`.png`, `.dds`, `.jpg`, `.tga`) y activa **Recarga en vivo al editar** para ver los cambios al instante.
+3. **Packs de Texturas HD (`textures/`)**  --  activa **Volcar texturas del juego a DDS** en `Configuración (F2) -> Texturas (Mods)`, edita los `.dds` generados en `texture_dump/` conservando su hash de 16 dígitos al inicio del nombre, guárdalos en `textures/` (`.png`, `.dds`, `.jpg`, `.tga`) y activa **Recarga en vivo al editar** para ver los cambios al instante.

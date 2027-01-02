@@ -16,6 +16,14 @@
         "xdvdfs": "Default.xex",
         "ids": ["55530851"]
       }
+    },
+    {
+      "id": "dlss",
+      "label": "NVIDIA DLSS",
+      "role": "runtime",
+      "shared": "nvidia.dlss",
+      "optional": true,
+      "destination": "nvngx_dlss.dll"
     }
   ],
   "prepare": {
@@ -38,6 +46,9 @@
         { "path": "{data}/AppleheadReExperience.toml" }
       ],
       "game_path": "title/game_root",
+      "always": {
+        "ui/resolution": "\"\""
+      },
       "new": {
         "native_x_renderer/enabled": "true",
         "native_x_renderer/present_mode": "\"vsync\"",
@@ -45,18 +56,30 @@
         "native_x_renderer/antialiasing": "\"smaa\"",
         "native_x_renderer/scaling": "\"nis\"",
         "native_x_renderer/sharpness": "0.5",
-        "gpu/anisotropic_override": "2"
+        "gpu/anisotropic_override": "3"
       }
     }
   ],
+  "looks": {
+    "graphics": "vulkan"
+  },
+  "mods": {
+    "loader": "folder"
+  },
   "saves": [
     "{data}/user"
   ],
   "folders": {
     "saves": [{ "path": "{data}/user" }],
     "logs": [{ "path": "{data}/logs" }],
-    "mods": [{ "path": "{install}/mods" }],
-    "textures": [{ "path": "{install}/textures" }]
+    "mods": [
+      { "path": "{install}/mods", "if": "{install}/portable.txt" },
+      { "path": "{data}/mods" }
+    ],
+    "textures": [
+      { "path": "{install}/textures", "if": "{install}/portable.txt" },
+      { "path": "{data}/textures" }
+    ]
   },
   "exit_codes": {
     "2": "It couldn't find your copy of Michael Jackson: The Experience (TitleID 55530851). Pick it again on the game's page."
@@ -85,13 +108,13 @@
       "group": "Display",
       "help": "The size of the game's window in Windowed mode.",
       "choices": [
-        { "label": "1280 x 720", "set": { "ui/window_width": "1280", "ui/window_height": "720", "ui/resolution": "\"1280x720\"" } },
-        { "label": "1600 x 900", "set": { "ui/window_width": "1600", "ui/window_height": "900", "ui/resolution": "\"1600x900\"" } },
-        { "label": "1920 x 1080", "set": { "ui/window_width": "1920", "ui/window_height": "1080", "ui/resolution": "\"1920x1080\"" } },
-        { "label": "2560 x 1440", "set": { "ui/window_width": "2560", "ui/window_height": "1440", "ui/resolution": "\"2560x1440\"" } },
-        { "label": "3840 x 2160", "set": { "ui/window_width": "3840", "ui/window_height": "2160", "ui/resolution": "\"3840x2160\"" } }
+        { "label": "1280 x 720", "set": { "ui/window_width": "1280", "ui/window_height": "720" } },
+        { "label": "1600 x 900", "set": { "ui/window_width": "1600", "ui/window_height": "900" } },
+        { "label": "1920 x 1080", "set": { "ui/window_width": "1920", "ui/window_height": "1080" } },
+        { "label": "2560 x 1440", "set": { "ui/window_width": "2560", "ui/window_height": "1440" } },
+        { "label": "3840 x 2160", "set": { "ui/window_width": "3840", "ui/window_height": "2160" } }
       ],
-      "defaults": { "ui/window_width": "1280", "ui/window_height": "720", "ui/resolution": "\"1280x720\"", "ui/fullscreen": "false" },
+      "defaults": { "ui/window_width": "1280", "ui/window_height": "720", "ui/fullscreen": "false" },
       "when": { "ui/fullscreen": "false" }
     },
     {
@@ -180,23 +203,76 @@
       "help": "Keeps reflective stage floors sharp at shallow angles.",
       "choices": [
         { "label": "Game's own", "set": { "gpu/anisotropic_override": "-1" } },
-        { "label": "2x", "set": { "gpu/anisotropic_override": "1" } },
-        { "label": "4x", "set": { "gpu/anisotropic_override": "2" } },
-        { "label": "8x", "set": { "gpu/anisotropic_override": "3" } },
-        { "label": "16x", "set": { "gpu/anisotropic_override": "4" } }
+        { "label": "2x", "set": { "gpu/anisotropic_override": "2" } },
+        { "label": "4x", "set": { "gpu/anisotropic_override": "3" } },
+        { "label": "8x", "set": { "gpu/anisotropic_override": "4" } },
+        { "label": "16x", "set": { "gpu/anisotropic_override": "5" } }
       ],
-      "defaults": { "gpu/anisotropic_override": "2" }
+      "defaults": { "gpu/anisotropic_override": "3" }
+    },
+    {
+      "id": "scene_scale",
+      "label": "3D scene scale",
+      "group": "Graphics",
+      "help": "Draws the 3D stage at a fraction of the render resolution while keeping HUD and menus crisp.",
+      "choices": [
+        { "label": "Full (100%)", "set": { "native_x_renderer/scene_scale": "0" } },
+        { "label": "85%", "set": { "native_x_renderer/scene_scale": "0.85" } },
+        { "label": "75%", "set": { "native_x_renderer/scene_scale": "0.75" } },
+        { "label": "67%", "set": { "native_x_renderer/scene_scale": "0.67" } },
+        { "label": "50%", "set": { "native_x_renderer/scene_scale": "0.5" } }
+      ],
+      "defaults": { "native_x_renderer/scene_scale": "0" }
+    },
+    {
+      "id": "scaling",
+      "label": "Spatial upscaler",
+      "group": "Graphics",
+      "help": "Filter used when fitting a lower internal or 3D scene resolution to the screen.",
+      "choices": [
+        { "label": "NVIDIA Image Scaling (NIS)", "set": { "native_x_renderer/scaling": "\"nis\"" } },
+        { "label": "AMD FidelityFX FSR 1", "set": { "native_x_renderer/scaling": "\"fsr\"" } },
+        { "label": "Bilinear", "set": { "native_x_renderer/scaling": "\"bilinear\"" } }
+      ],
+      "defaults": { "native_x_renderer/scaling": "\"nis\"" }
+    },
+    {
+      "id": "sharpness",
+      "label": "Upscaler sharpness",
+      "group": "Graphics",
+      "help": "Sharpening applied by NIS, FSR 1 RCAS, or CAS.",
+      "choices": [
+        { "label": "Auto", "set": { "native_x_renderer/sharpness": "-1" } },
+        { "label": "Off (0.0)", "set": { "native_x_renderer/sharpness": "0" } },
+        { "label": "Low (0.25)", "set": { "native_x_renderer/sharpness": "0.25" } },
+        { "label": "Medium (0.5)", "set": { "native_x_renderer/sharpness": "0.5" } },
+        { "label": "High (0.75)", "set": { "native_x_renderer/sharpness": "0.75" } },
+        { "label": "Max (1.0)", "set": { "native_x_renderer/sharpness": "1" } }
+      ],
+      "defaults": { "native_x_renderer/sharpness": "-1" }
+    },
+    {
+      "id": "shadow_scale",
+      "label": "Shadow resolution scale",
+      "group": "Graphics",
+      "help": "Multiplier for off-screen depth and shadow buffers relative to the console resolution.",
+      "choices": [
+        { "label": "Match render", "set": { "native_x_renderer/shadow_scale": "0" } },
+        { "label": "1x (Console)", "set": { "native_x_renderer/shadow_scale": "1" } },
+        { "label": "2x", "set": { "native_x_renderer/shadow_scale": "2" } },
+        { "label": "4x", "set": { "native_x_renderer/shadow_scale": "4" } }
+      ],
+      "defaults": { "native_x_renderer/shadow_scale": "0" }
     },
     {
       "id": "post_processing",
       "label": "Post-processing & Blur",
       "group": "Graphics",
-      "help": "Controls Yeti engine blur, bloom, and secondary post-processing for a sharper picture or extra FPS.",
+      "help": "Controls Yeti engine blur and bloom for a sharper picture or extra FPS without breaking scene composition.",
       "choices": [
         { "label": "Original", "set": { "applehead/yeti_blur_mode": "\"original\"" } },
         { "label": "Reduced (Sharper)", "set": { "applehead/yeti_blur_mode": "\"reduced\"" } },
-        { "label": "No Blur", "set": { "applehead/yeti_blur_mode": "\"off\"" } },
-        { "label": "All Post-FX Off (+FPS)", "set": { "applehead/yeti_blur_mode": "\"no_postfx\"" } }
+        { "label": "Blur Off (+FPS)", "set": { "applehead/yeti_blur_mode": "\"off\"" } }
       ],
       "defaults": { "applehead/yeti_blur_mode": "\"original\"" }
     },
@@ -248,6 +324,17 @@
         { "label": "Off", "set": { "applehead/mic_device": "\"\"", "apu/usb_microphone_1": "\"\"" } }
       ],
       "defaults": { "applehead/mic_device": "\"default\"", "apu/usb_microphone_1": "\"default\"" }
+    },
+    {
+      "id": "nintendo_swap_ab",
+      "label": "Nintendo controller A/B",
+      "group": "Controls & Audio",
+      "help": "Swaps confirm and back on Nintendo Switch Pro / Joy-Con controllers so the right button confirms like Switch menus.",
+      "choices": [
+        { "label": "Nintendo layout (Right A confirms)", "set": { "applehead/nintendo_swap_ab": "true" } },
+        { "label": "Xbox layout (Bottom confirms)", "set": { "applehead/nintendo_swap_ab": "false" } }
+      ],
+      "defaults": { "applehead/nintendo_swap_ab": "true" }
     },
     {
       "id": "language",
