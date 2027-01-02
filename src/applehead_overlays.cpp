@@ -345,11 +345,59 @@ void AppleheadModalOverlays::DrawKinectTuner(ImGuiIO& io, bool es) {
     std::string status_line;
     std::string dist_line;
     if (cur_mode == "webcam") {
-      badge_col = kWarn;
-      status_line = es ? "Modo Webcam seleccionado (En desarrollo)"
-                       : "Webcam Mode selected (In development)";
-      dist_line = es ? "Usando Kinect Virtual de respaldo en esta versión Beta."
-                     : "Running Virtual Kinect fallback in this Public Beta.";
+      if (snap.legacy_sensor_active) {
+        badge_col = kGreen;
+        status_line = es ? "Webcam activa via Legacy Sensor" : "Webcam active via Legacy Sensor";
+        dist_line =
+            (snap.tracked_count > 0)
+                ? (es ? "Puente compartido activo - 20 articulaciones y silueta listas."
+                      : "Shared bridge active - 20 joints & silhouette ready.")
+                : (es ? "Esperando silueta desde Legacy Sensor..."
+                      : "Waiting for skeleton from Legacy Sensor...");
+      } else if (snap.webcam_ai_ready && snap.webcam_present) {
+        badge_col = (snap.tracked_count > 0) ? kGreen : kWarn;
+        status_line = (snap.tracked_count > 0)
+                          ? (es ? "Webcam IA activa (MoveNet 20 art.)"
+                                : "Webcam AI active (MoveNet 20 joints)")
+                          : (es ? "Webcam IA activa - Colocate frente a la camara"
+                                : "Webcam AI active - Step in front of camera");
+        dist_line = es ? "Rastreo corporal neuronal + silueta 320x240 en vivo."
+                       : "Neural full-body pose + live 320x240 silhouette feed.";
+      } else if (snap.webcam_present) {
+        badge_col = kWarn;
+        status_line = es ? "Webcam activa (Movimiento basico)" : "Webcam active (Basic motion)";
+        dist_line =
+            es ? "Instala 'Motor IA Webcam' en Ajustes -> Requisitos para 20 art."
+               : "Install 'Webcam AI Engine' in Settings -> Prerequisites for 20 joints.";
+      } else {
+        badge_col = kWarn;
+        status_line = es ? "Modo Webcam - Camara no detectada" : "Webcam mode - No camera found";
+        dist_line = es ? "Conecta una camara USB o usa Kinect Virtual."
+                       : "Plug in a USB webcam or switch to Virtual Kinect.";
+      }
+    } else if (cur_mode == "kinect_v2") {
+      if (snap.active_kind == applehead::nui::ActiveSensorKind::kKinectV2) {
+        if (snap.tracked_count > 0) {
+          badge_col = kGreen;
+          status_line = es ? "Kinect v2 (Xbox One) rastreando 20 articulaciones"
+                           : "Kinect v2 (Xbox One) tracking 20 joints";
+        } else {
+          badge_col = kWarn;
+          status_line = es ? "Kinect v2 activo - Ningun jugador frente al sensor"
+                           : "Kinect v2 active - No player in front of sensor";
+        }
+        dist_line = (snap.player_distance_m > 0.2f)
+                        ? std::format("{}: {:.2f} m (Kinect v2 SDK 2.0)",
+                                      es ? "Distancia" : "Distance", snap.player_distance_m)
+                        : (es ? "Sensor Xbox One conectado - 1.8 m a 2.8 m recomendados."
+                              : "Xbox One sensor connected - stand 1.8 m to 2.8 m away.");
+      } else {
+        badge_col = kWarn;
+        status_line = es ? "Kinect v2 no conectado (Virtual de respaldo)"
+                         : "Kinect v2 unplugged (Virtual fallback)";
+        dist_line = es ? "Requiere Kinect for Windows SDK v2.0 y sensor Xbox One."
+                       : "Requires Kinect for Windows SDK v2.0 and Xbox One sensor.";
+      }
     } else if (snap.real_sensor_active) {
       if (snap.tracked_count > 0) {
         badge_col = kGreen;
@@ -361,7 +409,7 @@ void AppleheadModalOverlays::DrawKinectTuner(ImGuiIO& io, bool es) {
                          : "Player detected - Step toward the center";
       } else {
         badge_col = kWarn;
-        status_line = es ? "Kinect v1 activo - Ningún jugador frente al sensor"
+        status_line = es ? "Kinect v1 activo - Ningun jugador frente al sensor"
                          : "Kinect v1 active - No player in front of sensor";
       }
       if (snap.player_distance_m > 0.2f) {
@@ -369,23 +417,23 @@ void AppleheadModalOverlays::DrawKinectTuner(ImGuiIO& io, bool es) {
             (snap.player_distance_m < 1.75f)
                 ? (es ? "(Muy cerca: retrocede a 1.8 - 2.5 m)" : "(Too close: step back to 1.8 - 2.5 m)")
                 : ((snap.player_distance_m > 2.85f)
-                       ? (es ? "(Lejos: acércate a 1.8 - 2.5 m)" : "(Far: step closer to 1.8 - 2.5 m)")
-                       : (es ? "(Distancia óptima)" : "(Optimal distance)"));
+                       ? (es ? "(Lejos: acercate a 1.8 - 2.5 m)" : "(Far: step closer to 1.8 - 2.5 m)")
+                       : (es ? "(Distancia optima)" : "(Optimal distance)"));
         dist_line = std::format("{}: {:.2f} m {}  |  Tilt: {} deg",
                                 es ? "Distancia" : "Distance", snap.player_distance_m, hint,
                                 snap.elevation_deg);
       } else {
-        dist_line = es ? "Colócate entre 1.8 m y 2.5 m frente al sensor Kinect."
+        dist_line = es ? "Colocate entre 1.8 m y 2.5 m frente al sensor Kinect."
                        : "Stand 1.8 m to 2.5 m (6 to 8 ft) in front of the Kinect sensor.";
       }
     } else {
       badge_col = kIce;
       status_line = es ? "Kinect Virtual activo (Mouse, Teclado y Control)"
                        : "Virtual Kinect active (Mouse, Keyboard & Controller)";
-      dist_line = snap.physical_sensor_present
-                      ? (es ? "Kinect v1 detectado por USB (pausado por modo Virtual)."
-                            : "Physical Kinect v1 detected via USB (paused in Virtual mode).")
-                      : (es ? "Esqueleto simulado a 2.55 m - Listo para jugar sin cámara."
+      dist_line = snap.kinect_v1_present || snap.kinect_v2_present
+                      ? (es ? "Sensor Kinect detectado por USB (pausado por modo Virtual)."
+                            : "Physical Kinect detected via USB (paused in Virtual mode).")
+                      : (es ? "Esqueleto simulado a 2.55 m - Listo para jugar sin camara."
                             : "Simulated skeleton at 2.55 m - Ready to play sensor-free.");
     }
 
@@ -427,78 +475,91 @@ void AppleheadModalOverlays::DrawKinectTuner(ImGuiIO& io, bool es) {
       dl->AddRect(ImVec2(right_x, y_top), ImVec2(right_x + right_w, y_top + card_h),
                   sel ? kBorderAccent : kBorderSoft, 10.0f * scale, 0, sel ? 1.8f : 1.0f);
 
-      dl->AddCircle(ImVec2(right_x + 18.0f * scale, y_top + 22.0f * scale), 6.0f * scale,
+      dl->AddCircle(ImVec2(right_x + 18.0f * scale, y_top + 18.0f * scale), 5.8f * scale,
                     sel ? kAccent : kTextDim, 14, 1.6f);
       if (sel) {
-        dl->AddCircleFilled(ImVec2(right_x + 18.0f * scale, y_top + 22.0f * scale), 3.2f * scale,
+        dl->AddCircleFilled(ImVec2(right_x + 18.0f * scale, y_top + 18.0f * scale), 3.0f * scale,
                             kAccent, 10);
       }
       if (bold) {
-        dl->AddText(bold, 14.5f * scale, ImVec2(right_x + 32.0f * scale, y_top + 13.0f * scale),
+        dl->AddText(bold, 14.0f * scale, ImVec2(right_x + 32.0f * scale, y_top + 9.0f * scale),
                     kTextPrimary, title);
       }
       if (badge_txt && *badge_txt && mono) {
-        const ImVec2 bsz = mono->CalcTextSizeA(10.5f * scale, FLT_MAX, 0.0f, badge_txt);
+        const ImVec2 bsz = mono->CalcTextSizeA(10.0f * scale, FLT_MAX, 0.0f, badge_txt);
         const float bx = right_x + right_w - 14.0f * scale - bsz.x - 12.0f * scale;
-        dl->AddRectFilled(ImVec2(bx, y_top + 11.0f * scale),
-                          ImVec2(bx + bsz.x + 12.0f * scale, y_top + 29.0f * scale),
+        dl->AddRectFilled(ImVec2(bx, y_top + 8.0f * scale),
+                          ImVec2(bx + bsz.x + 12.0f * scale, y_top + 25.0f * scale),
                           IM_COL32(10, 16, 26, 230), 6.0f * scale);
-        dl->AddText(mono, 10.5f * scale, ImVec2(bx + 6.0f * scale, y_top + 14.0f * scale), badge_c,
+        dl->AddText(mono, 10.0f * scale, ImVec2(bx + 6.0f * scale, y_top + 11.0f * scale), badge_c,
                     badge_txt);
       }
       if (regular) {
-        ImGui::SetCursorScreenPos(ImVec2(right_x + 32.0f * scale, y_top + 34.0f * scale));
-        ImGui::PushFont(regular);
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.80f, 0.90f, 0.95f));
-        ImGui::PushTextWrapPos(right_x + right_w - 14.0f * scale);
-        ImGui::TextUnformatted(sub);
-        ImGui::PopTextWrapPos();
-        ImGui::PopStyleColor();
-        ImGui::PopFont();
+        dl->AddText(regular, 12.5f * scale, ImVec2(right_x + 32.0f * scale, y_top + 29.0f * scale),
+                    IM_COL32(178, 204, 230, 242), sub, nullptr, right_w - 42.0f * scale);
       }
       if (clicked && cb_.set_sensor_mode) {
         cb_.set_sensor_mode(mode_id);
       }
     };
 
-    float cy_right = body_y + 22.0f * scale;
+    float cy_right = body_y + 20.0f * scale;
     draw_mode_card(
         0, "kinect_v1",
-        es ? "Kinect Real (Xbox 360 v1 / Kinect for Windows)"
-           : "Physical Kinect (Xbox 360 v1 / Kinect for Windows)",
-        es ? "Cámara RGB + profundidad IR y seguimiento corporal completo de 20 articulaciones."
-           : "Full RGB + IR depth silhouette and native 20-joint full-body tracking.",
-        snap.physical_sensor_present ? (es ? "DETECTADO" : "DETECTED")
-                                     : (es ? "NO CONECTADO" : "UNPLUGGED"),
-        snap.physical_sensor_present ? kGreen : kWarn, cy_right, 64.0f * scale);
-    cy_right += 70.0f * scale;
+        es ? "Kinect v1 (Xbox 360 / Kinect for Windows)"
+           : "Kinect v1 (Xbox 360 / Kinect for Windows)",
+        es ? "RGB + profundidad IR y esqueleto nativo (SDK v1.8)."
+           : "RGB + IR depth silhouette & 20-joint skeleton (SDK v1.8).",
+        snap.kinect_v1_present ? (es ? "DETECTADO" : "DETECTED")
+                               : (es ? "NO CONECTADO" : "UNPLUGGED"),
+        snap.kinect_v1_present ? kGreen : kWarn, cy_right, 52.0f * scale);
+    cy_right += 57.0f * scale;
 
     draw_mode_card(
-        1, "virtual",
-        es ? "Kinect Virtual (Mouse, Teclado o Control)"
-           : "Virtual Kinect (Mouse, Keyboard or Gamepad)",
-        es ? "Emulación ligera sin cámara para navegar menús, cantar y probar canciones."
-           : "Zero-camera lightweight emulation for menus, singing and song gameplay.",
-        es ? "BAJO CONSUMO" : "LOW OVERHEAD", kIce, cy_right, 64.0f * scale);
-    cy_right += 70.0f * scale;
+        1, "kinect_v2",
+        es ? "Kinect v2 (Xbox One / Windows SDK v2.0)"
+           : "Kinect v2 (Xbox One / Windows SDK v2.0)",
+        es ? "Remapeo nativo 25->20 art. + BodyIndex (SDK v2.0)."
+           : "Native 25->20 joint COM bridge + BodyIndex mask (SDK v2.0).",
+        snap.kinect_v2_present ? (es ? "DETECTADO" : "DETECTED")
+                               : (es ? "NO CONECTADO" : "UNPLUGGED"),
+        snap.kinect_v2_present ? kGreen : kWarn, cy_right, 52.0f * scale);
+    cy_right += 57.0f * scale;
 
+    const char* wc_badge =
+        snap.legacy_sensor_active
+            ? "LEGACY SENSOR"
+            : (snap.webcam_ai_ready
+                   ? (snap.webcam_present ? (es ? "IA LISTA" : "AI READY")
+                                          : (es ? "SIN CAMARA" : "NO CAMERA"))
+                   : (snap.webcam_present ? (es ? "BASICO" : "BASIC")
+                                          : (es ? "SIN CAMARA" : "NO CAMERA")));
+    const ImU32 wc_col =
+        (snap.legacy_sensor_active || (snap.webcam_ai_ready && snap.webcam_present)) ? kGreen : kWarn;
     draw_mode_card(
         2, "webcam",
-        es ? "Webcam (Emulación Corporal por Cámara Web)"
-           : "Webcam (Standard Webcam Body Emulation)",
-        es ? "Seguimiento por cámara web estándar (próximamente). Nota: esta opción consumirá "
-             "más recursos de CPU y GPU que Kinect Real o Kinect Virtual."
-           : "Standard webcam pose estimation (coming soon). Note: this mode will consume "
-             "more CPU and GPU resources than Physical Kinect or Virtual Kinect.",
-        es ? "EN DESARROLLO" : "IN DEVELOPMENT", kWarn, cy_right, 78.0f * scale);
-    cy_right += 88.0f * scale;
+        es ? "Webcam / Legacy Sensor (Cuerpo Completo)"
+           : "Webcam / Legacy Sensor (Full-Body)",
+        es ? "MoveNet IA 20 art., puente Legacy Sensor o movimiento basico."
+           : "MoveNet 20-joint AI, Legacy Sensor bridge, or motion fallback.",
+        wc_badge, wc_col, cy_right, 52.0f * scale);
+    cy_right += 57.0f * scale;
+
+    draw_mode_card(
+        3, "virtual",
+        es ? "Kinect Virtual (Mouse, Teclado o Control)"
+           : "Virtual Kinect (Mouse, Keyboard or Gamepad)",
+        es ? "Emulacion ligera sin camara para menus, canto y partidas."
+           : "Zero-camera lightweight emulation for menus, singing & play.",
+        es ? "BAJO CONSUMO" : "LOW OVERHEAD", kIce, cy_right, 52.0f * scale);
+    cy_right += 60.0f * scale;
 
     if (mono) {
       dl->AddText(mono, 11.5f * scale, ImVec2(right_x, cy_right), kAccent,
                   es ? "RECOMENDACIONES OFICIALES DE ESPACIO E ILUMINACION"
                      : "OFFICIAL PLAY-SPACE & LIGHTING GUIDELINES");
     }
-    cy_right += 20.0f * scale;
+    cy_right += 18.0f * scale;
 
     const float guide_h = (py + ph - 66.0f * scale) - cy_right;
     dl->AddRectFilled(ImVec2(right_x, cy_right), ImVec2(right_x + right_w, cy_right + guide_h),
@@ -688,8 +749,14 @@ void AppleheadModalOverlays::DrawRecompCredits(ImGuiIO& io, bool es) {
                  "QuiverLauncher - Community catalog, Easy Setup host & release tracking API.");
     credit_entry("RecompAchievements (elripalda/RecompAchievements)",
                  "elripalda - Native Xbox 360 achievement unlock & quiet-toast bridge over RecompLauncher.");
-    credit_entry("Microsoft Kinect for Windows SDK / Runtime v1.8",
-                 "Microsoft Corporation - Host Kinect10.dll sensor & skeleton runtime.");
+    credit_entry("Microsoft Kinect for Windows SDK v1.8 & v2.0 (1409)",
+                 "Microsoft Corporation - Host Kinect10.dll & Kinect20.dll sensor and skeleton runtime.");
+    credit_entry("Legacy Sensor Open Source (VexorstudioitsVexorOpenSource/LegacySensorOpenSource)",
+                 "ItsVexor / VexorStudio - MIT shared-memory webcam Kinect bridge & MoveNet Apache-2.0 inspiration.");
+    credit_entry("ONNX Runtime (microsoft/onnxruntime) & MoveNet MultiPose",
+                 "Microsoft (MIT) & Google TensorFlow (Apache-2.0) - Optional neural 20-joint webcam tracking.");
+    credit_entry("LegacyDownloader (VenB304/LegacyDownloader) & Ghidra (NSA)",
+                 "VenB304 (prerequisite/SDK detection UX) & National Security Agency (static reverse engineering).");
 
     section_heading(es ? "REPOSITORIOS CONSULTADOS E INSPIRACION COMUNITARIA"
                        : "REFERENCED REPOSITORIES & COMMUNITY INSPIRATION");

@@ -2,6 +2,22 @@
 
 Todos los cambios relevantes de **Applehead Re-Experience** se registran en este archivo.
 
+## [0.2.0] - Beta Publica 3 (Desarrollo local: `0.2.0-alpha.1`)
+- **Soporte nativo para Kinect v2 (Xbox One / Windows `Kinect20.dll`)**:
+  - Puente COM dinamico sin librerias estaticas del SDK (`src/kinect_v2_backend.cpp`) con deteccion en vivo, remapeo anatomico de 25 a 20 articulaciones del formato Xbox 360 (`SpineShoulder -> SHOULDER_CENTER`), video a color `1080p -> 640x480` y mapa combinado de profundidad + mascara corporal `512x424 -> 320x240` para proyectar tu silueta dentro del escenario.
+- **Rastreo por Webcam multiplataforma en 3 niveles (`src/webcam_tracker.cpp`)**:
+  - **Nivel 1 - Legacy Sensor Open Source (`ItsVexor`)**: lectura directa de memoria compartida V2/V1 (`Local\LegacyWebcamKinectPoseV2`, `Local\LegacyWebcamKinectPose`, imagenes RGB y silueta corporal).
+  - **Nivel 2 - Motor nativo ONNX Runtime `v1.20.1` + `MoveNet MultiPose Lightning`**: captura de webcam por SO (Windows Media Foundation sin libs externas / Linux V4L2 `<linux/videodev2.h>`) con inferencia de hasta 2 jugadores simultaneos y generacion de silueta `320x240`.
+  - **Nivel 3 - Respaldo por flujo de movimiento**: deteccion basica de postura/saludo sin descargas previas cuando aun no esta instalado el pack de IA.
+  - Cambio en caliente entre `Kinect v1`, `Kinect v2`, `Webcam` y `Kinect Virtual` desde el Launcher (`Controles`), Configurador (`Y` / `Triangulo`) y menu avanzado (`F2`).
+- **Gestor integrado de requisitos y SDKs oficiales (estilo *LegacyDownloader*)**:
+  - Verificacion automatica de **Kinect SDK v1.8**, **Kinect SDK v2.0 (1409)**, **Visual C++ Redistributable 2015-2022 (x64)**, **Vulkan Runtime**, **Pack Webcam IA (ONNX Runtime + MoveNet)** y **Legacy Sensor Open Source** en `Ajustes -> Requisitos`, tarjetas de `Controles` y banner de aviso en `Inicio`, con descarga e instalacion guiada en 1 clic.
+- **Portabilidad host para Linux y macOS + CI automatizado**:
+  - Reemplazo de utilidades Win32 en capas host (captura de entrada ImGui en plataformas POSIX, `GetExecutableDir` via `/proc/self/exe` y `_NSGetExecutablePath`, apertura de carpetas con `xdg-open`/`open`, y `auto_updater` multiplataforma via `curl` y paquetes `win64`/`linux`/`macos`).
+  - Nueva guia [docs/BUILD-LINUX-MACOS.md](docs/BUILD-LINUX-MACOS.md) y flujo de GitHub Actions `.github/workflows/verify-crossplatform.yml` verificando compilacion C++23 en `ubuntu-24.04` y `macos-15`.
+- **Presentacion y documentacion**:
+  - Nuevo logotipo vectorial `docs/images/logo.svg`, rediseño completo del `README.md` inspirado en *GHWoR: Ultimate Edition* y creditos actualizados con **Legacy Sensor Open Source**, **LegacyDownloader**, **ONNX Runtime**, **MoveNet** y **Ghidra**.
+
 ## [0.1.1] - Beta Pública 2 (Desarrollo local: `0.1.1-alpha.1`)
 - **Integración completa con Quiver Launcher y CI de lanzamientos**:
   - Soporte en runtime para variables de entorno `QUIVERLAUNCHER` / `QUIVER_DATA` junto a `RECOMPLAUNCHER` / `RECOMPLAUNCHER_DATA`, permitiendo arrancar directamente con `--play`/`--from_launcher` o abrir el Hub propio sin perder el almacenamiento gestionado (`saves`, `mods`, `textures`, logs y auto-updater).

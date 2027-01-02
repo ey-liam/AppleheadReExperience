@@ -71,9 +71,26 @@ struct XboxNuiSkeletonFrame {
 };
 static_assert(sizeof(XboxNuiSkeletonFrame) == 2736);
 
+enum class SensorModePreference : rex::u8 {
+  kKinectV1 = 0,
+  kKinectV2 = 1,
+  kWebcam = 2,
+  kVirtual = 3,
+};
+
+enum class ActiveSensorKind : rex::u8 {
+  kVirtual = 0,
+  kKinectV1 = 1,
+  kKinectV2 = 2,
+  kWebcamAi = 3,
+  kWebcamLegacyBridge = 4,
+  kWebcamBasic = 5,
+};
+
 struct VirtualHudState {
   bool active_virtual = false;
   bool real_kinect_connected = false;
+  ActiveSensorKind active_kind = ActiveSensorKind::kVirtual;
   int real_detected_count = 0;
   int real_tracked_count = 0;
   bool has_menu_buttons = false;
@@ -105,6 +122,12 @@ constexpr int kPreviewCellCount = kPreviewWidth * kPreviewHeight;
 struct KinectPreviewSnapshot {
   bool real_sensor_active = false;
   bool physical_sensor_present = false;
+  ActiveSensorKind active_kind = ActiveSensorKind::kVirtual;
+  bool kinect_v1_present = false;
+  bool kinect_v2_present = false;
+  bool webcam_present = false;
+  bool webcam_ai_ready = false;
+  bool legacy_sensor_active = false;
   bool has_color_feed = false;
   bool has_depth_feed = false;
   bool has_skeleton = false;
@@ -156,6 +179,40 @@ rex::u32 CurrentDepthStridePixels();
 bool HasRealDepthFrame();
 
 int ProbePhysicalKinectCount();
+int ProbePhysicalKinectV2Count();
+int ProbeWebcamCount();
+
+void SetSensorModePreference(SensorModePreference pref);
+SensorModePreference GetSensorModePreference();
+ActiveSensorKind GetActiveSensorKind();
+
+struct HostInputSnapshot {
+  bool focused = false;
+  bool f2_down = false;
+  bool y_down = false;
+  bool p_down = false;
+  bool space_down = false;
+  bool enter_down = false;
+  bool w_down = false;
+  bool left_mouse_down = false;
+  bool left_down = false;
+  bool right_down = false;
+  bool up_down = false;
+  bool down_down = false;
+  bool a_down = false;
+  bool d_down = false;
+  bool k1_down = false;
+  bool k2_down = false;
+  bool k3_down = false;
+  bool k4_down = false;
+  bool q_down = false;
+  bool e_down = false;
+  bool has_cursor = false;
+  float cursor_nx = 0.5f;
+  float cursor_ny = 0.5f;
+};
+void UpdateHostInputSnapshot(const HostInputSnapshot& snap);
+
 rex::u32 EnableSkeletonTracking(rex::u32 flags);
 rex::u32 SetTrackedSkeletons(const rex::be_u32* tracking_ids);
 rex::u32 GetNextSkeletonFrame(rex::u32 wait_ms, XboxNuiSkeletonFrame* out_frame);

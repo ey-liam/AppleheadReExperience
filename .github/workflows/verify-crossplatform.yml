@@ -1,0 +1,86 @@
+name: Verify Cross-Platform (Linux & macOS)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'src/**'
+      - 'thirdparty/onnxruntime/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/verify-crossplatform.yml'
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  compile-portable-host:
+    name: Build host modules (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, macos-15 ]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux clang toolchain
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang linux-libc-dev
+
+      - name: Create minimal ReXGlue header stubs for standalone host check
+        run: |
+          mkdir -p /tmp/rex_stubs/rex/logging /tmp/rex_stubs/rex/string
+          cat << 'EOF' > /tmp/rex_stubs/rex/types.h
+          #pragma once
+          #include <cstdint>
+          namespace rex {
+          using u8 = std::uint8_t;
+          using i8 = std::int8_t;
+          using u16 = std::uint16_t;
+          using i16 = std::int16_t;
+          using u32 = std::uint32_t;
+          using i32 = std::int32_t;
+          using u64 = std::uint64_t;
+          using i64 = std::int64_t;
+          struct be_u32 { std::uint32_t raw; operator std::uint32_t() const { return raw; } be_u32& operator=(std::uint32_t v) { raw = v; return *this; } };
+          struct be_i32 { std::int32_t raw; operator std::int32_t() const { return raw; } be_i32& operator=(std::int32_t v) { raw = v; return *this; } };
+          struct be_i64 { std::int64_t raw; operator std::int64_t() const { return raw; } be_i64& operator=(std::int64_t v) { raw = v; return *this; } };
+          struct be_f32 { float raw; operator float() const { return raw; } be_f32& operator=(float v) { raw = v; return *this; } };
+          }
+          EOF
+          cat << 'EOF' > /tmp/rex_stubs/rex/logging/log_category.h
+          #pragma once
+          #define REXLOG_INFO(...) ((void)0)
+          #define REXLOG_WARN(...) ((void)0)
+          #define REXLOG_ERROR(...) ((void)0)
+          #define REXLOG_DEBUG(...) ((void)0)
+          EOF
+          cat << 'EOF' > /tmp/rex_stubs/rex/string/util.h
+          #pragma once
+          #include <filesystem>
+          #include <string>
+          namespace rex::string {
+          inline std::string PathToUTF8(const std::filesystem::path& p) { return p.string(); }
+          }
+          EOF
+          cp /tmp/rex_stubs/rex/string/util.h /tmp/rex_stubs/rex/string/text.h
+
+      - name: Compile portable C++23 host modules
+        run: |
+          mkdir -p /tmp/host_objs
+          for src in \
+            src/game_copy_validator.cpp \
+            src/kinect_v2_backend.cpp \
+            src/webcam_tracker.cpp \
+            src/runtime_prereqs.cpp \
+            src/mod_manager.cpp \
+            src/auto_updater.cpp
+          do
+            echo "Compiling $src ..."
+            clang++ -std=c++23 -Wall -Wextra -c "$src" \
+              -Isrc -Ithirdparty/onnxruntime -I/tmp/rex_stubs \
+              -o "/tmp/host_objs/$(basename "$src").o"
+          done

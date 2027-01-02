@@ -32,16 +32,20 @@ set(APPLEHEADREEXPERIENCE_HOST_SOURCES
   src/auto_updater.cpp
   src/game_copy_validator.cpp
   src/kinect_nui_bridge.cpp
+  src/kinect_v2_backend.cpp
   src/launcher_hub.cpp
   src/mod_manager.cpp
   src/native_x_renderer_applehead.cpp
   src/native_x_renderer_profile.cpp
   src/recomp_achievements_bridge.cpp
+  src/runtime_prereqs.cpp
   src/shape360_menu_mod.cpp
+  src/webcam_tracker.cpp
 )
 
 add_library(AppleheadReExperience_common OBJECT ${APPLEHEADREEXPERIENCE_HOST_SOURCES})
 rexglue_setup_host_library(AppleheadReExperience_common)
+target_include_directories(AppleheadReExperience_common PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/onnxruntime")
 target_link_libraries(AppleheadReExperience_common PRIVATE native_x_renderer::native_x_renderer rl_achievements)
 if (APPLEHEAD_PUBLIC_RELEASE)
   target_compile_definitions(AppleheadReExperience_common PRIVATE APPLEHEAD_PUBLIC_RELEASE=1)
@@ -62,9 +66,11 @@ set_target_properties(AppleheadReExperience PROPERTIES OUTPUT_NAME "Applehead Re
 rexglue_setup_target(AppleheadReExperience)
 native_x_renderer_copy_runtime(AppleheadReExperience)
 if (WIN32)
-  target_link_libraries(AppleheadReExperience PRIVATE AppleheadReExperience_common native_x_renderer::native_x_renderer rl_achievements ole32 shell32 winhttp)
+  target_link_libraries(AppleheadReExperience PRIVATE AppleheadReExperience_common native_x_renderer::native_x_renderer rl_achievements ole32 shell32 winhttp advapi32)
+elseif (APPLE)
+  target_link_libraries(AppleheadReExperience PRIVATE AppleheadReExperience_common native_x_renderer::native_x_renderer rl_achievements "-framework CoreFoundation")
 else ()
-  target_link_libraries(AppleheadReExperience PRIVATE AppleheadReExperience_common native_x_renderer::native_x_renderer rl_achievements)
+  target_link_libraries(AppleheadReExperience PRIVATE AppleheadReExperience_common native_x_renderer::native_x_renderer rl_achievements dl pthread)
 endif ()
 
 add_custom_command(TARGET AppleheadReExperience POST_BUILD

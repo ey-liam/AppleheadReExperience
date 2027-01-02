@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 230" width="680" height="230" role="img" aria-label="Applehead Re-Experience Logo">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070d18" />
+      <stop offset="52%" stop-color="#0f1b2e" />
+      <stop offset="100%" stop-color="#080e1a" />
+    </linearGradient>
+    <linearGradient id="chromeGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="38%" stop-color="#d7ebff" />
+      <stop offset="52%" stop-color="#7eb8f0" />
+      <stop offset="72%" stop-color="#ebf6ff" />
+      <stop offset="100%" stop-color="#96b7d6" />
+    </linearGradient>
+    <linearGradient id="iceGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#60a5fa" />
+      <stop offset="50%" stop-color="#bae6fd" />
+      <stop offset="100%" stop-color="#60a5fa" />
+    </linearGradient>
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#9fd3ff" />
+      <stop offset="50%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#dbeafe" />
+    </linearGradient>
+    <radialGradient id="spotGlow" cx="50%" cy="46%" r="55%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28" />
+      <stop offset="65%" stop-color="#1d4ed8" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <rect x="6" y="6" width="668" height="218" rx="22" fill="url(#bgGrad)" stroke="url(#rimGrad)" stroke-width="2.5" />
+  <rect x="14" y="14" width="652" height="202" rx="16" fill="none" stroke="#60a5fa" stroke-opacity="0.30" stroke-width="1.2" />
+
+  <ellipse cx="340" cy="108" rx="290" ry="88" fill="url(#spotGlow)" />
+
+  <polygon points="340,28 598,115 340,202 82,115" fill="none" stroke="#93c5fd" stroke-opacity="0.20" stroke-width="1.2" />
+  <line x1="60" y1="36" x2="210" y2="196" stroke="#7dd3fc" stroke-opacity="0.12" stroke-width="14" />
+  <line x1="620" y1="36" x2="470" y2="196" stroke="#7dd3fc" stroke-opacity="0.12" stroke-width="14" />
+
+  <g fill="#e0f2fe" fill-opacity="0.88">
+    <circle cx="54" cy="40" r="2.6" />
+    <circle cx="88" cy="40" r="2.6" />
+    <circle cx="122" cy="40" r="2.6" />
+    <circle cx="558" cy="40" r="2.6" />
+    <circle cx="592" cy="40" r="2.6" />
+    <circle cx="626" cy="40" r="2.6" />
+    <circle cx="54" cy="190" r="2.6" />
+    <circle cx="88" cy="190" r="2.6" />
+    <circle cx="592" cy="190" r="2.6" />
+    <circle cx="626" cy="190" r="2.6" />
+  </g>
+
+  <polygon points="44,115 56,103 68,115 56,127" fill="#7dd3fc" fill-opacity="0.85" stroke="#ffffff" stroke-width="1" />
+  <polygon points="612,115 624,103 636,115 624,127" fill="#7dd3fc" fill-opacity="0.85" stroke="#ffffff" stroke-width="1" />
+
+  <g transform="translate(340, 42)" fill="none" stroke="url(#chromeGrad)" stroke-width="2" stroke-linejoin="round">
+    <polygon points="0,-16 14,-2 0,12 -14,-2" fill="#0e1b30" />
+    <polygon points="0,-10 7,-2 0,6 -7,-2" fill="#bae6fd" stroke="none" />
+  </g>
+
+  <text x="340" y="114" text-anchor="middle"
+        font-family="'Segoe UI', 'Arial Black', Impact, sans-serif"
+        font-size="56" font-weight="900" letter-spacing="4"
+        fill="#040914" stroke="#040914" stroke-width="6">APPLEHEAD</text>
+  <text x="340" y="112" text-anchor="middle"
+        font-family="'Segoe UI', 'Arial Black', Impact, sans-serif"
+        font-size="56" font-weight="900" letter-spacing="4"
+        fill="url(#chromeGrad)">APPLEHEAD</text>
+
+  <rect x="116" y="128" width="448" height="2.2" rx="1.1" fill="url(#iceGrad)" />
+
+  <text x="340" y="162" text-anchor="middle"
+        font-family="'Segoe UI', Arial, Helvetica, sans-serif"
+        font-size="25" font-weight="800" letter-spacing="10"
+        fill="#e0f2fe">RE-EXPERIENCE</text>
+
+  <rect x="206" y="177" width="268" height="22" rx="11" fill="#0a1628" stroke="#60a5fa" stroke-opacity="0.65" stroke-width="1" />
+  <text x="340" y="192" text-anchor="middle"
+        font-family="'Segoe UI', Arial, sans-serif"
+        font-size="11" font-weight="700" letter-spacing="2.2"
+        fill="#bae6fd">NATIVE XBOX 360 RECOMPILATION</text>
+</svg>

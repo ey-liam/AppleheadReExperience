@@ -1,6 +1,8 @@
 #include "kinect_nui_bridge.h"
 #include "applehead_gfx_hooks.h"
+#include "kinect_v2_backend.h"
 #include "shape360_menu_mod.h"
+#include "webcam_tracker.h"
 
 #include <algorithm>
 #include <array>
@@ -107,8 +109,10 @@ constexpr DWORD kWinNuiInitFlags =
 
 enum class NuiMode {
   kUninitialized = 0,
-  kRealKinectV1,
-  kVirtualFallback,
+  kRealKinectV1 = 1,
+  kRealKinectV2 = 2,
+  kWebcam = 3,
+  kVirtualFallback = 4,
 };
 
 struct MenuButtonEntry {
@@ -183,6 +187,7 @@ struct BridgeState {
 
   std::atomic<bool> using_virtual{true};
   std::atomic<bool> force_virtual_kinect{false};
+  std::atomic<rex::u8> mode_pref{static_cast<rex::u8>(SensorModePreference::kKinectV1)};
   std::atomic<bool> auto_skip_intro{false};
   std::atomic<bool> auto_start_title{false};
   std::atomic<bool> mouse_cursor_control{true};
@@ -191,6 +196,8 @@ struct BridgeState {
   std::atomic<bool> has_real_depth_frame{false};
   std::atomic<rex::u8> controller_glyph{0};
   std::atomic<int> last_physical_count{0};
+  std::atomic<int> last_v2_count{0};
+  std::atomic<int> last_webcam_count{0};
   std::atomic<int> cached_elevation_deg{0};
   std::atomic<rex::i64> last_menu_log_ms{-5000};
   std::atomic<bool> auto_skip_fired{false};
@@ -218,6 +225,11 @@ struct BridgeState {
   std::atomic<rex::i64> last_overlay_open_ms{-5000};
   std::chrono::steady_clock::time_point opciones_dwell_start{};
   rex::i64 last_opciones_trigger_ms{-5000};
+
+  std::mutex host_in_mtx;
+  HostInputSnapshot host_in{};
+  std::vector<std::uint8_t> scratch_color_bgra;
+  std::vector<std::uint16_t> scratch_depth_packed;
 
   std::mutex ui_cb_mutex;
   std::function<void()> open_settings_cb;
@@ -597,35 +609,71 @@ HWND GetForegroundGameWindow() {
 }
 #endif
 
-bool IsUserWaveKeyHeld() {
+HostInputSnapshot ReadHostInputSnapshot(BridgeState& st) {
 #ifdef _WIN32
-  if (!GetForegroundGameWindow()) {
-    return false;
+  HostInputSnapshot s{};
+  HWND fg = GetForegroundGameWindow();
+  s.focused = (fg != nullptr);
+  if (!fg) {
+    return s;
   }
-  if (applehead::gfx::IsFreeCameraEnabled()) {
-    return false;
+  s.f2_down = (GetAsyncKeyState(VK_F2) & 0x8000) != 0;
+  s.y_down = (GetAsyncKeyState('Y') & 0x8000) != 0;
+  s.p_down = (GetAsyncKeyState('P') & 0x8000) != 0;
+  s.space_down = (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0;
+  s.enter_down = (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0;
+  s.w_down = (GetAsyncKeyState('W') & 0x8000) != 0;
+  s.left_mouse_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+  s.left_down = (GetAsyncKeyState(VK_LEFT) & 0x8000) != 0;
+  s.right_down = (GetAsyncKeyState(VK_RIGHT) & 0x8000) != 0;
+  s.up_down = (GetAsyncKeyState(VK_UP) & 0x8000) != 0;
+  s.down_down = (GetAsyncKeyState(VK_DOWN) & 0x8000) != 0;
+  s.a_down = (GetAsyncKeyState('A') & 0x8000) != 0;
+  s.d_down = (GetAsyncKeyState('D') & 0x8000) != 0;
+  s.k1_down = (GetAsyncKeyState('1') & 0x8000) != 0;
+  s.k2_down = (GetAsyncKeyState('2') & 0x8000) != 0;
+  s.k3_down = (GetAsyncKeyState('3') & 0x8000) != 0;
+  s.k4_down = (GetAsyncKeyState('4') & 0x8000) != 0;
+  s.q_down = (GetAsyncKeyState('Q') & 0x8000) != 0;
+  s.e_down = (GetAsyncKeyState('E') & 0x8000) != 0;
+  RECT rc{};
+  POINT pt{};
+  if (GetClientRect(fg, &rc) && GetCursorPos(&pt) && ScreenToClient(fg, &pt)) {
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    if (w > 0 && h > 0 && pt.x >= 0 && pt.x <= w && pt.y >= 0 && pt.y <= h) {
+      s.has_cursor = true;
+      s.cursor_nx = static_cast<float>(pt.x) / static_cast<float>(w);
+      s.cursor_ny = static_cast<float>(pt.y) / static_cast<float>(h);
+    }
   }
-  return (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0 ||
-         (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0 ||
-         (GetAsyncKeyState('W') & 0x8000) != 0;
+  return s;
 #else
-  return false;
+  std::lock_guard<std::mutex> lk(st.host_in_mtx);
+  return st.host_in;
 #endif
 }
 
-bool IsUserWavingInput(bool allow_left_click) {
-#ifdef _WIN32
-  if (!GetForegroundGameWindow() || applehead::gfx::IsFreeCameraEnabled()) {
+bool IsUserWaveKeyHeld() {
+  if (applehead::gfx::IsFreeCameraEnabled()) {
     return false;
   }
-  if (IsUserWaveKeyHeld()) {
+  const HostInputSnapshot s = ReadHostInputSnapshot(State());
+  return s.focused && (s.space_down || s.enter_down || s.w_down);
+}
+
+bool IsUserWavingInput(bool allow_left_click) {
+  if (applehead::gfx::IsFreeCameraEnabled()) {
+    return false;
+  }
+  const HostInputSnapshot s = ReadHostInputSnapshot(State());
+  if (!s.focused) {
+    return false;
+  }
+  if (s.space_down || s.enter_down || s.w_down) {
     return true;
   }
-  return allow_left_click && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
-#else
-  (void)allow_left_click;
-  return false;
-#endif
+  return allow_left_click && s.left_mouse_down;
 }
 
 void UpdatePreviewFromColor(BridgeState& st, const uint8_t* src, uint32_t src_pitch,
@@ -868,25 +916,24 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
   bool k_up = false;
   bool k_down = false;
 
-#ifdef _WIN32
-  HWND fg = GetForegroundGameWindow();
+  const HostInputSnapshot host = ReadHostInputSnapshot(st);
   const bool freecam_active = applehead::gfx::IsFreeCameraEnabled();
   if (overlay_open) {
     st.last_overlay_open_ms.store(elapsed_ms, std::memory_order_relaxed);
     st.f2_was_down.store(true, std::memory_order_relaxed);
     st.y_was_down.store(true, std::memory_order_relaxed);
     st.back_was_down.store(true, std::memory_order_relaxed);
-  } else if (fg) {
+  } else if (host.focused) {
     const bool post_overlay_cooldown =
         (elapsed_ms - st.last_overlay_open_ms.load(std::memory_order_relaxed) < 500);
 
-    const bool f2_down = (GetAsyncKeyState(VK_F2) & 0x8000) != 0;
+    const bool f2_down = host.f2_down;
     const bool f2_prev = st.f2_was_down.exchange(f2_down, std::memory_order_relaxed);
     if (!post_overlay_cooldown && f2_down && !f2_prev) {
       OpenSettingsMenu();
     }
 
-    const bool y_down = !freecam_active && ((GetAsyncKeyState('Y') & 0x8000) != 0);
+    const bool y_down = !freecam_active && host.y_down;
     const bool y_prev = st.y_was_down.exchange(y_down, std::memory_order_relaxed);
     if (!post_overlay_cooldown && y_down && !y_prev) {
       OpenKinectTuner(false);
@@ -895,7 +942,7 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
     const bool can_hotkey_pause =
         !freecam_active && !applehead::shape360::IsOptionsCarouselActive() &&
         !applehead::shape360::HasActiveDirectMenuBackZone();
-    const bool back_down = can_hotkey_pause && ((GetAsyncKeyState('P') & 0x8000) != 0);
+    const bool back_down = can_hotkey_pause && host.p_down;
     const bool back_prev = st.back_was_down.exchange(back_down, std::memory_order_relaxed);
 
     if (!post_overlay_cooldown) {
@@ -904,108 +951,100 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
       const bool direct_nav = applehead::shape360::IsDirectMenuNavActive() && has_menu_buttons;
 
       if (!direct_nav && !hud_captured &&
-          st.mouse_cursor_control.load(std::memory_order_relaxed)) {
-        RECT rc{};
-        POINT pt{};
-        if (GetClientRect(fg, &rc) && GetCursorPos(&pt) && ScreenToClient(fg, &pt)) {
-          const int w = rc.right - rc.left;
-          const int h = rc.bottom - rc.top;
-          if (w > 0 && h > 0 && pt.x >= 0 && pt.x <= w && pt.y >= 0 && pt.y <= h) {
-            cursor_nx = static_cast<float>(pt.x) / static_cast<float>(w);
-            cursor_ny = static_cast<float>(pt.y) / static_cast<float>(h);
+          st.mouse_cursor_control.load(std::memory_order_relaxed) && host.has_cursor) {
+        cursor_nx = host.cursor_nx;
+        cursor_ny = host.cursor_ny;
 
-            const bool over_native_opciones =
-                applehead::shape360::IsPointOverNativeOpciones(cursor_nx, cursor_ny);
-            const bool suppress_main_left_bottom =
-                IsMainMenuSnapshot(menu) && cursor_nx < 0.50f && cursor_ny > 0.45f;
+        const bool over_native_opciones =
+            applehead::shape360::IsPointOverNativeOpciones(cursor_nx, cursor_ny);
+        const bool suppress_main_left_bottom =
+            IsMainMenuSnapshot(menu) && cursor_nx < 0.50f && cursor_ny > 0.45f;
 
-            if (over_native_opciones || suppress_main_left_bottom) {
-              aim_mouse = false;
-            } else if (has_left && !has_right) {
-              mouse_is_right = false;
-              aim_mouse = true;
-            } else if (has_right && !has_left) {
-              mouse_is_right = true;
-              aim_mouse = true;
-            } else if (std::fabs(cursor_nx - 0.50f) >= 0.04f) {
-              mouse_is_right = (cursor_nx >= 0.50f);
-              aim_mouse = true;
-            }
+        if (over_native_opciones || suppress_main_left_bottom) {
+          aim_mouse = false;
+        } else if (has_left && !has_right) {
+          mouse_is_right = false;
+          aim_mouse = true;
+        } else if (has_right && !has_left) {
+          mouse_is_right = true;
+          aim_mouse = true;
+        } else if (std::fabs(cursor_nx - 0.50f) >= 0.04f) {
+          mouse_is_right = (cursor_nx >= 0.50f);
+          aim_mouse = true;
+        }
 
-            if (aim_mouse) {
-              const auto& side_btns = mouse_is_right ? menu.right_buttons : menu.left_buttons;
-              const MenuButtonEntry* closest = nullptr;
-              const MenuButtonEntry* lowest_btn = nullptr;
-              float best_diff = 1e9f;
-              size_t narrow_count = 0;
-              for (const auto& candidate : side_btns) {
-                if (candidate.half_span_deg <= 16.0f) {
-                  ++narrow_count;
-                  if (!lowest_btn || candidate.elev_deg < lowest_btn->elev_deg) {
-                    lowest_btn = &candidate;
-                  }
-                }
+        if (aim_mouse) {
+          const auto& side_btns = mouse_is_right ? menu.right_buttons : menu.left_buttons;
+          const MenuButtonEntry* closest = nullptr;
+          const MenuButtonEntry* lowest_btn = nullptr;
+          float best_diff = 1e9f;
+          size_t narrow_count = 0;
+          for (const auto& candidate : side_btns) {
+            if (candidate.half_span_deg <= 16.0f) {
+              ++narrow_count;
+              if (!lowest_btn || candidate.elev_deg < lowest_btn->elev_deg) {
+                lowest_btn = &candidate;
               }
-
-              const float center_ny =
-                  (narrow_count == 0u && !side_btns.empty()) ? 0.28f : 0.40f;
-              const float raw_elev =
-                  std::clamp((center_ny - cursor_ny) * 115.0f, -55.0f, 55.0f);
-              float target_elev = raw_elev;
-              float target_reach = 0.66f;
-
-              if (!side_btns.empty()) {
-                for (const auto& candidate : side_btns) {
-                  if (candidate.half_span_deg > 16.0f) {
-                    continue;
-                  }
-                  const float diff = std::fabs(candidate.elev_deg - raw_elev);
-                  if (diff < best_diff) {
-                    best_diff = diff;
-                    closest = &candidate;
-                  }
-                }
-
-                if (closest != nullptr) {
-                  float snap_tol =
-                      (narrow_count == 1u) ? 16.0f : std::min(closest->half_span_deg + 4.0f, 12.0f);
-                  if (closest == lowest_btn && raw_elev < closest->elev_deg) {
-                    snap_tol = std::max(snap_tol, 28.0f);
-                  }
-                  if (best_diff <= snap_tol) {
-                    target_elev = closest->elev_deg;
-                    target_reach = closest->reach_m;
-                  }
-                }
-              }
-
-              if (st.log_menu_buttons.load(std::memory_order_relaxed) && has_menu_buttons) {
-                const rex::i64 last_log = st.last_menu_log_ms.load(std::memory_order_relaxed);
-                if (elapsed_ms - last_log >= 500) {
-                  st.last_menu_log_ms.store(elapsed_ms, std::memory_order_relaxed);
-                  std::string desc;
-                  for (size_t idx = 0; idx < side_btns.size(); ++idx) {
-                    char buf[64];
-                    std::snprintf(buf, sizeof(buf), "%s(%.1f±%.1f,h=%d,s5=%d)",
-                                  idx == 0 ? "" : ",", side_btns[idx].elev_deg,
-                                  side_btns[idx].half_span_deg, side_btns[idx].hovered ? 1 : 0,
-                                  side_btns[idx].state5 ? 1 : 0);
-                    desc += buf;
-                  }
-                  REXLOG_INFO(
-                      "DiagMenuBtn side={} cursor=({:.2f},{:.2f}) raw={:.1f} target={:.1f} "
-                      "n={} [{}]",
-                      mouse_is_right ? "R" : "L", cursor_nx, cursor_ny, raw_elev, target_elev,
-                      side_btns.size(), desc);
-                }
-              }
-
-              const float rad = target_elev * (3.14159265f / 180.0f);
-              mouse_ux = (mouse_is_right ? 1.0f : -1.0f) * std::cos(rad);
-              mouse_uy = std::sin(rad);
-              mouse_reach = target_reach;
             }
           }
+
+          const float center_ny =
+              (narrow_count == 0u && !side_btns.empty()) ? 0.28f : 0.40f;
+          const float raw_elev =
+              std::clamp((center_ny - cursor_ny) * 115.0f, -55.0f, 55.0f);
+          float target_elev = raw_elev;
+          float target_reach = 0.66f;
+
+          if (!side_btns.empty()) {
+            for (const auto& candidate : side_btns) {
+              if (candidate.half_span_deg > 16.0f) {
+                continue;
+              }
+              const float diff = std::fabs(candidate.elev_deg - raw_elev);
+              if (diff < best_diff) {
+                best_diff = diff;
+                closest = &candidate;
+              }
+            }
+
+            if (closest != nullptr) {
+              float snap_tol =
+                  (narrow_count == 1u) ? 16.0f : std::min(closest->half_span_deg + 4.0f, 12.0f);
+              if (closest == lowest_btn && raw_elev < closest->elev_deg) {
+                snap_tol = std::max(snap_tol, 28.0f);
+              }
+              if (best_diff <= snap_tol) {
+                target_elev = closest->elev_deg;
+                target_reach = closest->reach_m;
+              }
+            }
+          }
+
+          if (st.log_menu_buttons.load(std::memory_order_relaxed) && has_menu_buttons) {
+            const rex::i64 last_log = st.last_menu_log_ms.load(std::memory_order_relaxed);
+            if (elapsed_ms - last_log >= 500) {
+              st.last_menu_log_ms.store(elapsed_ms, std::memory_order_relaxed);
+              std::string desc;
+              for (size_t idx = 0; idx < side_btns.size(); ++idx) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "%s(%.1f+-%.1f,h=%d,s5=%d)",
+                              idx == 0 ? "" : ",", side_btns[idx].elev_deg,
+                              side_btns[idx].half_span_deg, side_btns[idx].hovered ? 1 : 0,
+                              side_btns[idx].state5 ? 1 : 0);
+                desc += buf;
+              }
+              REXLOG_INFO(
+                  "DiagMenuBtn side={} cursor=({:.2f},{:.2f}) raw={:.1f} target={:.1f} "
+                  "n={} [{}]",
+                  mouse_is_right ? "R" : "L", cursor_nx, cursor_ny, raw_elev, target_elev,
+                  side_btns.size(), desc);
+            }
+          }
+
+          const float rad = target_elev * (3.14159265f / 180.0f);
+          mouse_ux = (mouse_is_right ? 1.0f : -1.0f) * std::cos(rad);
+          mouse_uy = std::sin(rad);
+          mouse_reach = target_reach;
         }
       }
 
@@ -1016,22 +1055,20 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
 
       if (!freecam_active) {
         if (!direct_nav) {
-          k_left =
-              (GetAsyncKeyState(VK_LEFT) & 0x8000) != 0 || (GetAsyncKeyState('A') & 0x8000) != 0;
-          k_right =
-              (GetAsyncKeyState(VK_RIGHT) & 0x8000) != 0 || (GetAsyncKeyState('D') & 0x8000) != 0;
-          k_up = (GetAsyncKeyState(VK_UP) & 0x8000) != 0;
-          k_down = (GetAsyncKeyState(VK_DOWN) & 0x8000) != 0;
+          k_left = host.left_down || host.a_down;
+          k_right = host.right_down || host.d_down;
+          k_up = host.up_down;
+          k_down = host.down_down;
         }
 
-        if ((GetAsyncKeyState('1') & 0x8000) != 0) {
+        if (host.k1_down) {
           SetVec4(skel.SkeletonPositions[5], -0.34f, 0.54f, 2.39f);
           SetVec4(skel.SkeletonPositions[6], -0.44f, 0.72f, 2.29f);
           SetVec4(skel.SkeletonPositions[7], -0.48f, 0.82f, 2.25f);
           SetVec4(skel.SkeletonPositions[9], 0.34f, 0.54f, 2.39f);
           SetVec4(skel.SkeletonPositions[10], 0.44f, 0.72f, 2.29f);
           SetVec4(skel.SkeletonPositions[11], 0.48f, 0.82f, 2.25f);
-        } else if ((GetAsyncKeyState('2') & 0x8000) != 0) {
+        } else if (host.k2_down) {
           SetVec4(skel.SkeletonPositions[1], -0.05f, 0.08f, 2.55f);
           SetVec4(skel.SkeletonPositions[2], -0.08f, 0.41f, 2.53f);
           SetVec4(skel.SkeletonPositions[3], -0.08f, 0.64f, 2.50f);
@@ -1041,14 +1078,14 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
           SetVec4(skel.SkeletonPositions[5], -0.40f, 0.32f, 2.47f);
           SetVec4(skel.SkeletonPositions[6], -0.56f, 0.24f, 2.41f);
           SetVec4(skel.SkeletonPositions[7], -0.64f, 0.20f, 2.37f);
-        } else if ((GetAsyncKeyState('3') & 0x8000) != 0) {
+        } else if (host.k3_down) {
           SetVec4(skel.SkeletonPositions[9], 0.30f, 0.58f, 2.40f);
           SetVec4(skel.SkeletonPositions[10], 0.42f, 0.84f, 2.31f);
           SetVec4(skel.SkeletonPositions[11], 0.46f, 0.94f, 2.27f);
           SetVec4(skel.SkeletonPositions[5], -0.32f, 0.14f, 2.51f);
           SetVec4(skel.SkeletonPositions[6], -0.18f, -0.06f, 2.49f);
           SetVec4(skel.SkeletonPositions[7], -0.14f, -0.10f, 2.51f);
-        } else if ((GetAsyncKeyState('4') & 0x8000) != 0) {
+        } else if (host.k4_down) {
           SetVec4(skel.SkeletonPositions[0], 0.00f, -0.18f, 2.55f);
           SetVec4(skel.SkeletonPositions[13], -0.22f, -0.56f, 2.51f);
           SetVec4(skel.SkeletonPositions[14], -0.28f, -0.90f, 2.59f);
@@ -1056,12 +1093,12 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
           SetVec4(skel.SkeletonPositions[17], 0.22f, -0.56f, 2.51f);
           SetVec4(skel.SkeletonPositions[18], 0.28f, -0.90f, 2.59f);
           SetVec4(skel.SkeletonPositions[19], 0.30f, -0.98f, 2.51f);
-        } else if ((GetAsyncKeyState('Q') & 0x8000) != 0) {
+        } else if (host.q_down) {
           SetVec4(skel.SkeletonPositions[0], -0.12f, -0.10f, 2.55f);
           SetVec4(skel.SkeletonPositions[5], -0.36f, 0.46f, 2.37f);
           SetVec4(skel.SkeletonPositions[6], -0.44f, 0.56f, 2.27f);
           SetVec4(skel.SkeletonPositions[7], -0.48f, 0.62f, 2.23f);
-        } else if ((GetAsyncKeyState('E') & 0x8000) != 0) {
+        } else if (host.e_down) {
           SetVec4(skel.SkeletonPositions[0], 0.12f, -0.10f, 2.55f);
           SetVec4(skel.SkeletonPositions[9], 0.36f, 0.46f, 2.37f);
           SetVec4(skel.SkeletonPositions[10], 0.44f, 0.56f, 2.27f);
@@ -1074,7 +1111,6 @@ void PopulateVirtualSkeletonFrame(BridgeState& st, XboxNuiSkeletonFrame& dst, re
     st.y_was_down.store(false, std::memory_order_relaxed);
     st.back_was_down.store(false, std::memory_order_relaxed);
   }
-#endif
 
   if (k_left || k_right || k_up || k_down) {
     key_dx = (k_right ? 1.0f : 0.0f) - (k_left ? 1.0f : 0.0f);
@@ -1362,6 +1398,135 @@ void ArmImageStreamLocked(ImageStreamState& stream) {
 #endif
 }
 
+ActiveSensorKind ResolveActiveSensorKind(const BridgeState& st) {
+  if (st.force_virtual_kinect.load(std::memory_order_relaxed)) {
+    return ActiveSensorKind::kVirtual;
+  }
+  switch (st.mode) {
+    case NuiMode::kRealKinectV1:
+      return ActiveSensorKind::kKinectV1;
+    case NuiMode::kRealKinectV2:
+      return ActiveSensorKind::kKinectV2;
+    case NuiMode::kWebcam:
+      switch (webcam::ActiveBackendKind()) {
+        case webcam::WebcamBackendKind::kLegacySensorBridge:
+          return ActiveSensorKind::kWebcamLegacyBridge;
+        case webcam::WebcamBackendKind::kNativeOnnxMoveNet:
+          return ActiveSensorKind::kWebcamAi;
+        case webcam::WebcamBackendKind::kNativeMotionFallback:
+          return ActiveSensorKind::kWebcamBasic;
+        default:
+          return ActiveSensorKind::kVirtual;
+      }
+    default:
+      return ActiveSensorKind::kVirtual;
+  }
+}
+
+void DeactivateNonSelectedBackendsLocked(BridgeState& st, NuiMode keep) {
+#ifdef _WIN32
+  if (keep != NuiMode::kRealKinectV1 && st.mode == NuiMode::kRealKinectV1) {
+    if (st.fn_shutdown) {
+      st.fn_shutdown();
+    }
+    st.sensor_initialized = false;
+    for (auto& entry : st.image_streams) {
+      entry.second.host_handle = nullptr;
+    }
+  }
+#endif
+  if (keep != NuiMode::kRealKinectV2 && v2::IsActive()) {
+    v2::Shutdown();
+  }
+  if (keep != NuiMode::kWebcam && webcam::IsRunning()) {
+    webcam::Stop();
+  }
+}
+
+bool TryActivateDesiredModeLocked(BridgeState& st, rex::u32 guest_flags, bool enable_skeleton) {
+  const auto pref =
+      static_cast<SensorModePreference>(st.mode_pref.load(std::memory_order_acquire));
+  if (pref == SensorModePreference::kVirtual ||
+      st.force_virtual_kinect.load(std::memory_order_relaxed)) {
+    DeactivateNonSelectedBackendsLocked(st, NuiMode::kVirtualFallback);
+    st.mode = NuiMode::kVirtualFallback;
+    st.using_virtual.store(true, std::memory_order_release);
+    return false;
+  }
+  if (pref == SensorModePreference::kKinectV2) {
+    DeactivateNonSelectedBackendsLocked(st, NuiMode::kRealKinectV2);
+    if (v2::IsActive() || v2::Initialize()) {
+      st.mode = NuiMode::kRealKinectV2;
+      st.using_virtual.store(false, std::memory_order_release);
+      return true;
+    }
+    return false;
+  }
+  if (pref == SensorModePreference::kWebcam) {
+    DeactivateNonSelectedBackendsLocked(st, NuiMode::kWebcam);
+    webcam::Start();
+    st.mode = NuiMode::kWebcam;
+    st.using_virtual.store(false, std::memory_order_release);
+    return true;
+  }
+  DeactivateNonSelectedBackendsLocked(st, NuiMode::kRealKinectV1);
+#ifdef _WIN32
+  if (TryActivateRealKinectLocked(st, guest_flags, enable_skeleton)) {
+    return true;
+  }
+#else
+  (void)guest_flags;
+  (void)enable_skeleton;
+#endif
+  return false;
+}
+
+bool PublishRealOrWebcamSkeletonLocked(BridgeState& st, const WinNuiSkeletonFrame& win_frame,
+                                       XboxNuiSkeletonFrame& out_frame, int detected, int tracked,
+                                       ActiveSensorKind kind, rex::i64 elapsed_ms,
+                                       std::chrono::steady_clock::time_point now) {
+  st.real_detected_count.store(detected, std::memory_order_release);
+  st.real_tracked_count.store(tracked, std::memory_order_release);
+  if (detected > 0 && !st.logged_real_detected) {
+    st.logged_real_detected = true;
+    REXLOG_INFO("Sensor ({}) sees a player: detected={}, tracked={}", static_cast<int>(kind),
+                detected, tracked);
+  }
+  if (tracked > 0 && !st.logged_real_tracked) {
+    st.logged_real_tracked = true;
+    REXLOG_INFO("Sensor ({}) tracking player skeleton(s): tracked={}, detected={}",
+                static_cast<int>(kind), tracked, detected);
+  }
+  ConvertWinFrameToXbox(win_frame, out_frame, elapsed_ms, ++st.frame_number);
+  UpdatePreviewFromSkeleton(st, out_frame.SkeletonData[0], true, detected, tracked);
+  const ActiveMenuSnapshot menu = QueryActiveButtons(st, now);
+  const bool on_main_menu = IsMainMenuSnapshot(menu);
+  const bool overlay_open = IsOverlayOpen(st);
+  bool opciones_hover = false;
+  float opciones_progress = 0.0f;
+  const bool trigger_opciones = EvaluateKinectOpcionesHover(
+      st, menu, out_frame.SkeletonData[0], on_main_menu, overlay_open, elapsed_ms, now,
+      opciones_hover, opciones_progress);
+  applehead::shape360::SetNativeOpcionesInteraction(opciones_hover, opciones_progress);
+  {
+    std::lock_guard<std::mutex> hud_lock(st.hud_mutex);
+    st.hud_state = {};
+    st.hud_state.active_virtual = false;
+    st.hud_state.real_kinect_connected = (kind != ActiveSensorKind::kVirtual);
+    st.hud_state.active_kind = kind;
+    st.hud_state.real_detected_count = detected;
+    st.hud_state.real_tracked_count = tracked;
+    st.hud_state.has_menu_buttons =
+        !menu.left_buttons.empty() || !menu.right_buttons.empty();
+    st.hud_state.on_main_menu = on_main_menu;
+    st.hud_state.opciones_hover = opciones_hover;
+    st.hud_state.opciones_progress = opciones_progress;
+    st.hud_state.active_left_count = static_cast<int>(menu.left_buttons.size());
+    st.hud_state.active_right_count = static_cast<int>(menu.right_buttons.size());
+  }
+  return trigger_opciones;
+}
+
 }
 
 rex::u32 Initialize(rex::u32 flags) {
@@ -1412,16 +1577,17 @@ rex::u32 Initialize(rex::u32 flags) {
     st.hud_state = {};
   }
 
-#ifdef _WIN32
-  if (TryActivateRealKinectLocked(st, flags,  false)) {
+  if (TryActivateDesiredModeLocked(st, flags, false)) {
+    if (st.mode == NuiMode::kWebcam) {
+      REXLOG_INFO("Kinect NUI bridge initialized in Webcam mode (guestFlags={:#x})", flags);
+    }
     return 0u;
   }
-#endif
 
   st.mode = NuiMode::kVirtualFallback;
   st.using_virtual.store(true, std::memory_order_release);
-  REXLOG_INFO("No physical Kinect v1 detected; running Virtual Kinect fallback (guestFlags={:#x})",
-              flags);
+  REXLOG_INFO("Running Virtual Kinect fallback (pref={}, guestFlags={:#x})",
+              static_cast<int>(st.mode_pref.load(std::memory_order_relaxed)), flags);
   return 0u;
 }
 
@@ -1457,6 +1623,8 @@ void Shutdown() {
   }
   st.sensor_initialized = false;
 #endif
+  v2::Shutdown();
+  webcam::Stop();
   st.skeleton_enabled = false;
   st.mode = NuiMode::kUninitialized;
   st.using_virtual.store(true, std::memory_order_release);
@@ -1604,12 +1772,15 @@ rex::u32 GetNextImageFrame(rex::u32 guest_handle, rex::u32  , rex::be_u32* out_f
       std::chrono::duration_cast<std::chrono::milliseconds>(now - st.init_time).count();
 
   const bool synthetic_test = st.test_camera_silhouette.load(std::memory_order_relaxed);
-  const bool use_real_stream =
-      !st.force_virtual_kinect.load(std::memory_order_relaxed) &&
-      st.mode == NuiMode::kRealKinectV1 && stream.host_handle != nullptr &&
-      st.fn_image_get_next != nullptr;
+  const bool force_virt = st.force_virtual_kinect.load(std::memory_order_relaxed);
+  const bool use_v1_stream = !force_virt && st.mode == NuiMode::kRealKinectV1 &&
+                             stream.host_handle != nullptr && st.fn_image_get_next != nullptr;
+  const bool use_v2_stream = !force_virt && st.mode == NuiMode::kRealKinectV2 && v2::IsActive();
+  const bool use_webcam_stream =
+      !force_virt && st.mode == NuiMode::kWebcam &&
+      webcam::ActiveBackendKind() != webcam::WebcamBackendKind::kNone;
 
-  if (!use_real_stream && !synthetic_test) {
+  if (!use_v1_stream && !use_v2_stream && !use_webcam_stream && !synthetic_test) {
     return kNuiErrFrameNoData;
   }
 
@@ -1620,8 +1791,8 @@ rex::u32 GetNextImageFrame(rex::u32 guest_handle, rex::u32  , rex::be_u32* out_f
   uint8_t* dst = rex::memory::GuestPtr<uint8_t*>(base, slot.pixels_addr);
   rex::u32 player_pixels = 0;
 
+  if (use_v1_stream) {
 #ifdef _WIN32
-  if (use_real_stream) {
     const WinNuiImageFrame* host_frame = nullptr;
     const HRESULT hr = st.fn_image_get_next(stream.host_handle, 0, &host_frame);
     if (FAILED(hr) || host_frame == nullptr || host_frame->p_frame_texture == nullptr) {
@@ -1653,10 +1824,41 @@ rex::u32 GetNextImageFrame(rex::u32 guest_handle, rex::u32  , rex::be_u32* out_f
     if (st.fn_image_release) {
       st.fn_image_release(stream.host_handle, host_frame);
     }
-  } else
 #endif
-  {
-
+  } else if (use_v2_stream) {
+    if (stream.guest_type == 4u) {
+      if (!v2::PollDepthAndPlayer320x240(st.scratch_depth_packed)) {
+        return kNuiErrFrameNoData;
+      }
+      ConvertDepthFrameToGuest(stream, st.scratch_depth_packed.data(), 320u, dst, player_pixels);
+      UpdatePreviewFromDepth(st, st.scratch_depth_packed.data(), 320u, 320u, 240u, player_pixels);
+    } else {
+      if (!v2::PollColorFrame640x480Bgra(st.scratch_color_bgra)) {
+        return kNuiErrFrameNoData;
+      }
+      ConvertColorFrameToGuest(stream, st.scratch_color_bgra.data(), 640u * 4u, dst);
+      UpdatePreviewFromColor(st, st.scratch_color_bgra.data(), 640u * 4u, 640u, 480u);
+    }
+  } else if (use_webcam_stream) {
+    if (elapsed_ms - stream.last_synthetic_ms < 30) {
+      return kNuiErrFrameNoData;
+    }
+    if (stream.guest_type == 4u) {
+      if (!webcam::CopyLatestDepth320x240Packed(st.scratch_depth_packed)) {
+        return kNuiErrFrameNoData;
+      }
+      stream.last_synthetic_ms = elapsed_ms;
+      ConvertDepthFrameToGuest(stream, st.scratch_depth_packed.data(), 320u, dst, player_pixels);
+      UpdatePreviewFromDepth(st, st.scratch_depth_packed.data(), 320u, 320u, 240u, player_pixels);
+    } else {
+      if (!webcam::CopyLatestColor640x480Bgra(st.scratch_color_bgra)) {
+        return kNuiErrFrameNoData;
+      }
+      stream.last_synthetic_ms = elapsed_ms;
+      ConvertColorFrameToGuest(stream, st.scratch_color_bgra.data(), 640u * 4u, dst);
+      UpdatePreviewFromColor(st, st.scratch_color_bgra.data(), 640u * 4u, 640u, 480u);
+    }
+  } else {
     if (elapsed_ms - stream.last_synthetic_ms < 33) {
       return kNuiErrFrameNoData;
     }
@@ -1694,7 +1896,9 @@ rex::u32 GetNextImageFrame(rex::u32 guest_handle, rex::u32  , rex::be_u32* out_f
     REXLOG_INFO(
         "First native D3D9 image frame delivered (type={}, {}x{}, frame={}, tex={:#x}, pix={:#x}{})",
         stream.guest_type, stream.width, stream.height, stream.frame_number, slot.texture_addr,
-        slot.pixels_addr, synthetic_test && !use_real_stream ? " [synthetic-test]" : "");
+        slot.pixels_addr, synthetic_test && !use_v1_stream && !use_v2_stream && !use_webcam_stream
+                              ? " [synthetic-test]"
+                              : "");
   }
   if (stream.guest_type == 4u && player_pixels > 0 &&
       elapsed_ms - stream.last_player_log_ms >= 5000) {
@@ -1747,6 +1951,40 @@ int ProbePhysicalKinectCount() {
   st.last_physical_count.store(0, std::memory_order_relaxed);
 #endif
   return 0;
+}
+
+int ProbePhysicalKinectV2Count() {
+  const int c = v2::ProbeSensorCount();
+  State().last_v2_count.store(c, std::memory_order_relaxed);
+  return c;
+}
+
+int ProbeWebcamCount() {
+  const int c = static_cast<int>(webcam::ListCameras().size());
+  State().last_webcam_count.store(c, std::memory_order_relaxed);
+  return c;
+}
+
+void SetSensorModePreference(SensorModePreference pref) {
+  auto& st = State();
+  st.mode_pref.store(static_cast<rex::u8>(pref), std::memory_order_release);
+  st.force_virtual_kinect.store(pref == SensorModePreference::kVirtual, std::memory_order_release);
+}
+
+SensorModePreference GetSensorModePreference() {
+  return static_cast<SensorModePreference>(State().mode_pref.load(std::memory_order_acquire));
+}
+
+ActiveSensorKind GetActiveSensorKind() {
+  auto& st = State();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  return ResolveActiveSensorKind(st);
+}
+
+void UpdateHostInputSnapshot(const HostInputSnapshot& snap) {
+  auto& st = State();
+  std::lock_guard<std::mutex> lock(st.host_in_mtx);
+  st.host_in = snap;
 }
 
 rex::u32 EnableSkeletonTracking(rex::u32 flags) {
@@ -1813,20 +2051,68 @@ rex::u32 GetNextSkeletonFrame([[maybe_unused]] rex::u32 wait_ms, XboxNuiSkeleton
     const auto elapsed_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(now - st.init_time).count();
 
-#ifdef _WIN32
-    if (st.mode == NuiMode::kVirtualFallback &&
-        !st.force_virtual_kinect.load(std::memory_order_relaxed) &&
-        elapsed_ms - st.last_hotplug_check_ms >= 2000) {
-      st.last_hotplug_check_ms = elapsed_ms;
-      TryActivateRealKinectLocked(st, 0u,  true);
+    const auto want_pref =
+        static_cast<SensorModePreference>(st.mode_pref.load(std::memory_order_acquire));
+    const bool want_virtual =
+        st.force_virtual_kinect.load(std::memory_order_relaxed) ||
+        (want_pref == SensorModePreference::kVirtual);
+
+    bool mode_mismatch = false;
+    if (want_virtual) {
+      mode_mismatch = (st.mode != NuiMode::kVirtualFallback);
+    } else if (want_pref == SensorModePreference::kKinectV2) {
+      mode_mismatch = (st.mode != NuiMode::kRealKinectV2);
+    } else if (want_pref == SensorModePreference::kWebcam) {
+      mode_mismatch = (st.mode != NuiMode::kWebcam);
+    } else {
+      mode_mismatch = (st.mode != NuiMode::kRealKinectV1);
     }
-#endif
 
-    const bool use_virtual = st.force_virtual_kinect.load(std::memory_order_relaxed) ||
-                             st.mode != NuiMode::kRealKinectV1;
+    if (mode_mismatch && (want_virtual || elapsed_ms - st.last_hotplug_check_ms >= 2000)) {
+      st.last_hotplug_check_ms = elapsed_ms;
+      (void)TryActivateDesiredModeLocked(st, 0u, true);
+    }
+
+    if (!want_virtual && st.mode == NuiMode::kRealKinectV2) {
+      WinNuiSkeletonFrame v2_frame{};
+      int detected = 0;
+      int tracked = 0;
+      if (!v2::IsActive()) {
+        REXLOG_WARN("Kinect v2 stream lost; falling back until reconnected");
+        st.mode = NuiMode::kVirtualFallback;
+        st.using_virtual.store(true, std::memory_order_release);
+        st.real_detected_count.store(0, std::memory_order_release);
+        st.real_tracked_count.store(0, std::memory_order_release);
+      } else if (!v2::PollSkeletonFrame(v2_frame, detected, tracked)) {
+        return kNuiErrFrameNoData;
+      } else {
+        trigger_opciones_after_unlock = PublishRealOrWebcamSkeletonLocked(
+            st, v2_frame, *out_frame, detected, tracked, ActiveSensorKind::kKinectV2, elapsed_ms,
+            now);
+        result = 0u;
+        goto done_unlock;
+      }
+    }
+
+    if (!want_virtual && st.mode == NuiMode::kWebcam) {
+      if (now - st.last_virtual_frame < std::chrono::milliseconds(25)) {
+        return kNuiErrFrameNoData;
+      }
+      st.last_virtual_frame = now;
+      WinNuiSkeletonFrame cam_frame{};
+      int detected = 0;
+      int tracked = 0;
+      if (webcam::PollSkeletonFrame(cam_frame, detected, tracked)) {
+        const auto kind = ResolveActiveSensorKind(st);
+        trigger_opciones_after_unlock = PublishRealOrWebcamSkeletonLocked(
+            st, cam_frame, *out_frame, detected, tracked, kind, elapsed_ms, now);
+        result = 0u;
+        goto done_unlock;
+      }
+    }
 
 #ifdef _WIN32
-    if (!use_virtual && st.fn_skeleton_get_next_frame) {
+    if (!want_virtual && st.mode == NuiMode::kRealKinectV1 && st.fn_skeleton_get_next_frame) {
       WinNuiSkeletonFrame win_frame{};
       const HRESULT hr = st.fn_skeleton_get_next_frame(0, &win_frame);
       if (FAILED(hr)) {
@@ -1876,43 +2162,9 @@ rex::u32 GetNextSkeletonFrame([[maybe_unused]] rex::u32 wait_ms, XboxNuiSkeleton
             ++tracked;
           }
         }
-        st.real_detected_count.store(detected, std::memory_order_release);
-        st.real_tracked_count.store(tracked, std::memory_order_release);
-        if (detected > 0 && !st.logged_real_detected) {
-          st.logged_real_detected = true;
-          REXLOG_INFO("Real Kinect v1 sees a player: detected={}, tracked={}", detected, tracked);
-        }
-        if (tracked > 0 && !st.logged_real_tracked) {
-          st.logged_real_tracked = true;
-          REXLOG_INFO("Real Kinect v1 tracking player skeleton(s): tracked={}, detected={}",
-                      tracked, detected);
-        }
-        ConvertWinFrameToXbox(win_frame, *out_frame, elapsed_ms, ++st.frame_number);
-        UpdatePreviewFromSkeleton(st, out_frame->SkeletonData[0], true, detected, tracked);
-        const ActiveMenuSnapshot menu = QueryActiveButtons(st, now);
-        const bool on_main_menu = IsMainMenuSnapshot(menu);
-        const bool overlay_open = IsOverlayOpen(st);
-        bool opciones_hover = false;
-        float opciones_progress = 0.0f;
-        trigger_opciones_after_unlock = EvaluateKinectOpcionesHover(
-            st, menu, out_frame->SkeletonData[0], on_main_menu, overlay_open, elapsed_ms, now,
-            opciones_hover, opciones_progress);
-        applehead::shape360::SetNativeOpcionesInteraction(opciones_hover, opciones_progress);
-        {
-          std::lock_guard<std::mutex> hud_lock(st.hud_mutex);
-          st.hud_state = {};
-          st.hud_state.active_virtual = false;
-          st.hud_state.real_kinect_connected = true;
-          st.hud_state.real_detected_count = detected;
-          st.hud_state.real_tracked_count = tracked;
-          st.hud_state.has_menu_buttons =
-              !menu.left_buttons.empty() || !menu.right_buttons.empty();
-          st.hud_state.on_main_menu = on_main_menu;
-          st.hud_state.opciones_hover = opciones_hover;
-          st.hud_state.opciones_progress = opciones_progress;
-          st.hud_state.active_left_count = static_cast<int>(menu.left_buttons.size());
-          st.hud_state.active_right_count = static_cast<int>(menu.right_buttons.size());
-        }
+        trigger_opciones_after_unlock = PublishRealOrWebcamSkeletonLocked(
+            st, win_frame, *out_frame, detected, tracked, ActiveSensorKind::kKinectV1, elapsed_ms,
+            now);
         static std::atomic_flag delivered_real;
         if (!delivered_real.test_and_set()) {
           REXLOG_INFO("First NuiSkeletonGetNextFrame delivered to guest (mode=RealKinectV1)");
@@ -1931,6 +2183,10 @@ rex::u32 GetNextSkeletonFrame([[maybe_unused]] rex::u32 wait_ms, XboxNuiSkeleton
     st.real_tracked_count.store(0, std::memory_order_release);
     *out_frame = {};
     PopulateVirtualSkeletonFrame(st, *out_frame, elapsed_ms, now);
+    {
+      std::lock_guard<std::mutex> hud_lock(st.hud_mutex);
+      st.hud_state.active_kind = ResolveActiveSensorKind(st);
+    }
     UpdatePreviewFromSkeleton(st, out_frame->SkeletonData[0], false, 1, 1);
     static std::atomic_flag delivered_virtual;
     if (!delivered_virtual.test_and_set()) {
@@ -2063,7 +2319,16 @@ bool ConsumeVirtualWaveTrigger() {
 }
 
 void SetForceVirtualKinect(bool enabled) {
-  State().force_virtual_kinect.store(enabled, std::memory_order_relaxed);
+  auto& st = State();
+  st.force_virtual_kinect.store(enabled, std::memory_order_relaxed);
+  if (enabled) {
+    st.mode_pref.store(static_cast<rex::u8>(SensorModePreference::kVirtual),
+                       std::memory_order_release);
+  } else if (static_cast<SensorModePreference>(st.mode_pref.load(std::memory_order_acquire)) ==
+             SensorModePreference::kVirtual) {
+    st.mode_pref.store(static_cast<rex::u8>(SensorModePreference::kKinectV1),
+                       std::memory_order_release);
+  }
 }
 
 void SetAutoSkipIntro(bool enabled) {
@@ -2272,11 +2537,22 @@ VirtualHudState GetVirtualHudState() {
 
 KinectPreviewSnapshot GetKinectPreviewSnapshot() {
   auto& st = State();
+  ActiveSensorKind active = ActiveSensorKind::kVirtual;
+  {
+    std::lock_guard<std::mutex> lock(st.mutex);
+    active = ResolveActiveSensorKind(st);
+  }
   std::lock_guard<std::mutex> lock(st.preview_mutex);
   KinectPreviewSnapshot out = st.preview_snap;
-  out.real_sensor_active = !IsUsingVirtualKinect();
+  out.active_kind = active;
+  out.real_sensor_active = (active != ActiveSensorKind::kVirtual);
+  out.kinect_v1_present = (st.last_physical_count.load(std::memory_order_relaxed) > 0);
+  out.kinect_v2_present = (st.last_v2_count.load(std::memory_order_relaxed) > 0);
+  out.webcam_present = (st.last_webcam_count.load(std::memory_order_relaxed) > 0);
+  out.webcam_ai_ready = webcam::IsAiModelReady();
+  out.legacy_sensor_active = webcam::IsLegacySensorBridgeActive();
   out.physical_sensor_present =
-      out.real_sensor_active || (st.last_physical_count.load(std::memory_order_relaxed) > 0);
+      out.kinect_v1_present || out.kinect_v2_present || out.legacy_sensor_active;
   out.elevation_deg = st.cached_elevation_deg.load(std::memory_order_relaxed);
   return out;
 }

@@ -1,155 +1,162 @@
-# Applehead Re-Experience
+<div align="center">
+  <img src="docs/images/logo.svg" alt="Applehead Re-Experience" width="520" />
+  <h1>Applehead Re-Experience</h1>
+  <p>
+    <a href="https://github.com/ey-liam/AppleheadReExperience/releases"><img alt="Download for Windows" src="https://img.shields.io/badge/DOWNLOAD_FOR_WINDOWS-v0.2.0--BETA.3-1d6fb8?style=for-the-badge&logo=windows&logoColor=white" /></a>
+    <a href="docs/BUILD-LINUX-MACOS.md"><img alt="Linux Support" src="https://img.shields.io/badge/LINUX-BETA_SOURCE-3b7a57?style=for-the-badge&logo=linux&logoColor=white" /></a>
+    <a href="docs/BUILD-LINUX-MACOS.md"><img alt="macOS Support" src="https://img.shields.io/badge/MACOS-BETA_SOURCE-4b5563?style=for-the-badge&logo=apple&logoColor=white" /></a>
+  </p>
+  <p>
+    <img alt="Downloads" src="https://img.shields.io/github/downloads/ey-liam/AppleheadReExperience/total?label=DOWNLOADS&style=for-the-badge&color=0f172a" />
+    <a href="https://github.com/ElGuslml/NativeXRenderer"><img alt="Powered by NativeXRenderer" src="https://img.shields.io/badge/POWERED_BY-NATIVEXRENDERER-9a3412?style=for-the-badge" /></a>
+    <a href="https://github.com/ElGuslml/rexglue-sdk"><img alt="ReXGlue SDK" src="https://img.shields.io/badge/RECOMP_WITH-REXGLUE_SDK-1e3a8a?style=for-the-badge" /></a>
+    <a href="https://github.com/ey-liam/AppleheadReExperience/issues"><img alt="Issues" src="https://img.shields.io/github/issues/ey-liam/AppleheadReExperience?label=ISSUES&style=for-the-badge&color=334155" /></a>
+  </p>
+  <p>
+    <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="44"></picture></a>
+    &nbsp;&nbsp;
+    <a href="https://quiverlauncher.com"><img alt="Get it on Quiver Launcher" src="https://img.shields.io/badge/GET_IT_ON-QUIVER_LAUNCHER-2563eb?style=for-the-badge" /></a>
+  </p>
+  <p>
+    <strong>Juega <em>Michael Jackson: The Experience</em> (Xbox 360, TitleID 55530851) de forma nativa en PC.</strong><br/>
+    Vulkan nativo con 60 FPS+, Kinect v1, Kinect v2, Webcam con IA, microfono USB y soporte de mods.
+  </p>
+  <br/>
+  <img src="docs/screenshots/menu-principal.png" alt="Menu Principal Nativo en Yeti" width="840" />
+</div>
 
-<p>
-  <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
-</p>
+<br/>
 
-**Applehead Re-Experience** es una capa de compatibilidad y recompilación estática para ejecutar **Michael Jackson: The Experience** de Xbox 360 (`TitleID 55530851`) de forma nativa en Windows (x86-64), con renderizador Vulkan nativo, soporte para sensor **Kinect v1** y **Kinect Virtual**, micrófono de canto en PC, opciones gráficas avanzadas y carga de mods sin modificar los archivos originales del juego.
+> [!IMPORTANT]
+> **Sin archivos del juego incluidos:** Este repositorio y sus lanzamientos **no incluyen ni redistribuyen** ejecutables originales (`Default.xex`), imagenes de disco (`.iso`), musica, videos ni texturas protegidas. Necesitas tu propia copia legitima de *Michael Jackson: The Experience* para Xbox 360 (`TitleID 55530851`) en carpeta extraida, paquete GOD/SVOD (`55530851/00007000`) o imagen `.iso`. Todas las mejoras corren como una capa externa en memoria sin alterar tus archivos originales.
+
+---
+
+## Inicio rapido por plataforma
+
+| Plataforma / Metodo | Estado | Como empezar |
+| --- | --- | --- |
+| **RecompLauncher / Quiver Launcher** | Recomendado (Win64) | Instala el juego desde el catalogo o importa `recomplauncher.json`, selecciona tu copia de Xbox 360 y pulsa **Play**. |
+| **Windows Portable (x64)** | Listo para jugar (`v0.2.0`) | Descarga el `.zip` desde [Releases](https://github.com/ey-liam/AppleheadReExperience/releases), extrae en una carpeta y abre `Applehead Re-Experience.exe`. |
+| **Linux (x86-64 / ARM64)** | Beta (Codigo fuente) | Compila desde codigo fuente con Clang, Vulkan, SDL3 y V4L2. Consulta [docs/BUILD-LINUX-MACOS.md](docs/BUILD-LINUX-MACOS.md). |
+| **macOS (Apple Silicon / Intel)** | Beta (Codigo fuente) | Compila con Xcode Clang, MoltenVK y Homebrew SDL3 siguiendo [docs/BUILD-LINUX-MACOS.md](docs/BUILD-LINUX-MACOS.md). |
+
+---
+
+## Requisitos y SDKs oficiales (Gestor integrado en el Launcher)
+
+El Launcher Hub incluye un gestor de requisitos en **`Ajustes -> Requisitos`** y tarjetas por sensor dentro de **`Controles`** (inspirado en *LegacyDownloader*): detecta automaticamente que falta en tu equipo y permite descargar e instalar los paquetes oficiales con un clic.
+
+| Requisito / SDK | Para que sirve | Disponibilidad | Descarga / Enlace oficial |
+| --- | --- | --- | --- |
+| **Microsoft Kinect Runtime / SDK v1.8** | Sensor fisico **Kinect de Xbox 360 / Windows v1** (`Kinect10.dll`) | Opcional (Windows) | Descargable desde el Launcher / [Microsoft Download](https://www.microsoft.com/en-us/download/details.aspx?id=40277) |
+| **Microsoft Kinect SDK v2.0 (1409)** | Sensor fisico **Kinect de Xbox One / Windows v2** (`Kinect20.dll`) | Opcional (Windows) | Descargable desde el Launcher / [Microsoft Download](https://www.microsoft.com/en-us/download/details.aspx?id=44561) |
+| **Visual C++ Redistributable 2015-2022 (x64)** | Bibliotecas de tiempo de ejecucion C++ | Requerido (Windows) | Descargable desde el Launcher / [aka.ms/vs/17/release](https://aka.ms/vs/17/release/vc_redist.x64.exe) |
+| **Vulkan Runtime 1.3+** | Renderizado nativo con `NativeXRenderer` | Recomendado (Win/Linux/macOS) | Drivers GPU / [LunarG Vulkan](https://vulkan.lunarg.com/sdk/home) |
+| **Pack Webcam IA (`ONNX Runtime` + `MoveNet`)** | Rastreo de cuerpo completo (2 jugadores + silueta) con cualquier webcam | Opcional (Win/Linux/macOS) | Descargable en 1 clic dentro de `Controles -> Webcam` o `Requisitos` |
+| **Legacy Sensor Open Source (`ItsVexor`)** | Puente externo de alta precision con webcam | Opcional (Windows) | [ItsVexor Legacy Sensor](https://itsvexor.github.io/LegacySensor/) |
+
+---
+
+> [!TIP]
+> **Motor grafico nativo `NativeXRenderer`:** Al dejar el renderizador en **`NativeXRenderer`**, la escena 3D del juego corre directamente sobre Vulkan moderno en lugar de interpretar shaders Xenos de consola, habilitando 60 FPS+, resoluciones hasta 4K, formato ultrawide Hor+, FSR 3.1, DLSS 3.10, Frame Generation, Intel XeGTAO y reemplazo de texturas HD.
+
+---
+
+## Novedades de la Beta Publica `v0.2.0`
+
+- **Soporte nativo para Kinect v2 (Xbox One):** puente COM dinamico sobre `Kinect20.dll` (SDK v2.0 1409) con remapeo de 25 a 20 articulaciones Xbox 360, video a color `1080p -> 640x480` y mapa de profundidad + indice corporal `512x424 -> 320x240` para proyectar tu silueta en el escenario.
+- **Rastreo con Webcam en 3 niveles:**
+  1. **Legacy Sensor Open Source (`VexorstudioitsVexorOpenSource`)**: conexion automatica por memoria compartida V2/V1 si tienes Legacy Sensor ejecutandose en Windows.
+  2. **Motor nativo ONNX Runtime `v1.20.1` + `MoveNet MultiPose Lightning`**: captura nativa (Media Foundation en Windows / V4L2 en Linux) con esqueletos simultaneos para hasta 2 jugadores y silueta corporal en tiempo real, instalable con un clic desde el Launcher.
+  3. **Respaldo de movimiento integrado**: funciona de inmediato sin descargas extra si aun no instalas el pack de IA.
+- **Gestor integrado de requisitos y SDKs oficiales:** deteccion automatica al iniciar y descarga guiada desde el Launcher para Kinect SDK v1.8, Kinect SDK v2.0, Visual C++ x64, Vulkan Runtime, Pack Webcam IA y Legacy Sensor.
+- **Portabilidad host hacia Linux y macOS + CI en la nube:** sustitucion de APIs exclusivas de Windows en entrada, actualizador y captura por alternativas POSIX/V4L2/curl, mas guia [BUILD-LINUX-MACOS.md](docs/BUILD-LINUX-MACOS.md) y verificacion automatica en GitHub Actions (`ubuntu-24.04` y `macos-15`).
+- **Todo lo de `v0.1.0` y `v0.1.1` incluido y pulido:**
+  - Navegacion directa en menus 3D con mando (Xbox, PlayStation, Nintendo con intercambio A/B y controles genericos USB), teclado y clic de raton sin simular gestos virtuales.
+  - Boton `OPCIONES` y carrusel 3D nativos integrados en Yeti / Shape360, Modo Foto (`F8` / `L3 + R3`), selector de microfono de PC con medidor en vivo, packs de texturas/mods en `mods/` y `textures/`, Auto-Actualizador y soporte completo de **RecompLauncher Enhanced + RecompAchievements** y **Quiver Launcher**.
+
+---
 
 ## Capturas de pantalla
 
-| Launcher Hub (Gráficos) | Menú Principal Nativo |
-| :---: | :---: |
-| ![Launcher Hub Gráficos](docs/screenshots/hub-ajustes.png) | ![Menú Principal Nativo](docs/screenshots/menu-principal.png) |
-| **Carrusel 3D de Opciones** | **Configurador y Vista Previa de Kinect** |
-| ![Carrusel de Opciones](docs/screenshots/carrusel-opciones.png) | ![Configurador de Kinect](docs/screenshots/configurador-kinect.png) |
-
-## Tecnología base y proyectos de referencia
-
-Este proyecto se construye y documenta sobre los siguientes cimientos técnicos de código abierto:
-
-- **[ReXGlue SDK](https://github.com/rexglue/rexglue-sdk)** ([fork extendido por ElGuslml](https://github.com/ElGuslml/rexglue-sdk)): motor de recompilación estática que traduce el código PowerPC de Xbox 360 a C++ nativo y provee la capa de kernel, audio USB/micrófono y entrada en PC.
-- **[NativeXRenderer](https://github.com/ElGuslml/NativeXRenderer)**: renderizador nativo moderno sobre Vulkan / DiligentCore que sustituye la emulación pesada de Xenos GPU para alcanzar 60 FPS estables, formato panorámico Hor+, super-resolución (FSR 3.1 / DLSS), Frame Generation, XeGTAO y paquetes de texturas HD.
-- **[RecompLauncher](https://github.com/elripalda/RecompLauncher)** y **[RecompAchievements](https://github.com/elripalda/RecompAchievements)**: integración completa de manifiesto v1 (`nvidia.dlss`, `looks`, carpetas aisladas `{data}/mods` y `{data}/textures`) y puente nativo de logros Xbox 360.
-- **[Quiver Launcher](https://quiverlauncher.com)**: compatibilidad nativa con el catálogo de Quiver Launcher (`QUIVERLAUNCHER`, `QUIVER_DATA` y manifiesto `recomplauncher.json`) y verificación automática de lanzamientos en CI.
-- **[Xenia](https://xenia.jp/) / [Xenia Canary](https://github.com/xenia-canary/xenia-canary)**: investigación y referencia fundamental de la arquitectura Xbox 360, llamadas XAM, audio XMA2 y subsistema Kinect NUI.
-- **[Free-Riders-Recompiled](https://github.com/YuutaTsubasa/Free-Riders-Recompiled)**: proyecto de referencia clave para la implementación del puente de alto nivel (HLE) de las APIs NUI de Kinect en recompilaciones estáticas de Xbox 360.
-- **[GHWoR: Ultimate Edition](https://github.com/ElGuslml/GHWoR-Ultimate-Edition)**: referencia directa de integración conjunta entre ReXGlue SDK y NativeXRenderer, diseño de interfaz del launcher, menús de configuración y experiencia de usuario en PC.
-
-> **Estado actual: Beta Pública `v0.1.1`**
->
-> Esta es la **Beta Pública `0.1.1`** (desarrollo local `0.1.1-alpha.1`). El proyecto ya es jugable de principio a fin, pero al tratarse de una versión Beta en desarrollo activo todavía presenta errores y áreas por pulir. Seguimos el esquema SemVer: correcciones menores incrementan el último dígito (`0.1.x`), actualizaciones grandes en Beta incrementan el segundo (`0.x.0`) y la primera versión estable pasará a `1.0.0`. Si encuentras algún fallo o tienes sugerencias, puedes abrir un reporte en la sección de [Issues](https://github.com/ey-liam/AppleheadReExperience/issues).
-
----
-
-## Arquitectura no destructiva y aviso legal
-
-- **Sin archivos del juego incluidos:** este repositorio y sus descargas **no incluyen ni redistribuyen** código original del juego, ejecutables (`Default.xex`), imágenes de disco (`.iso`), música, videos, texturas ni ningún otro recurso protegido por derechos de autor.
-- **Tu propia copia:** cada usuario debe contar con su propia copia legítima de *Michael Jackson: The Experience* para Xbox 360 (`TitleID 55530851`) en carpeta extraída con `Default.xex`, paquete GOD o imagen `.iso`.
-- **Capa externa tipo LayerFS:** todas las mejoras visuales, ajustes de interfaz, parches de menús, texturas personalizadas y opciones adicionales se aplican en memoria como una capa superior en tiempo de ejecución, dejando intactos los archivos originales del juego en el disco.
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <strong>Launcher Hub - Graficos (3 Columnas)</strong><br/><br/>
+      <img src="docs/screenshots/hub-ajustes.png" alt="Launcher Hub Graficos" />
+    </td>
+    <td align="center" width="50%">
+      <strong>Gestor de Requisitos y SDKs Oficiales</strong><br/><br/>
+      <img src="docs/screenshots/hub-requisitos.png" alt="Gestor de Requisitos y SDKs" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <strong>Carrusel 3D Nativo de Opciones (Yeti)</strong><br/><br/>
+      <img src="docs/screenshots/carrusel-opciones.png" alt="Carrusel de Opciones" />
+    </td>
+    <td align="center" width="50%">
+      <strong>Configurador Kinect v1 / v2 / Webcam / Virtual</strong><br/><br/>
+      <img src="docs/screenshots/configurador-kinect.png" alt="Configurador de Kinect" />
+    </td>
+  </tr>
+</table>
 
 ---
 
-## Características principales (Beta Pública `v0.1.0`)
+## Formatos admitidos de tu copia y atajos
 
-- **Renderizado nativo en Vulkan (`NativeXRenderer`):**
-  - Escalado interno desde `720p` hasta `4K`, formato panorámico y ultrawide **Hor+ real** (`16:10`, `21:9`, `32:9`) sin estirar el HUD ni los menús.
-  - Antialiasing y super-resolución: **SMAA**, **FXAA**, **AMD FSR 3.1** (cualquier GPU), **NVIDIA DLAA / DLSS 3.10** (tarjetas NVIDIA RTX) y escalado espacial **NIS / FSR 1.0**.
-  - **Frame Generation (AMD FSR 3.1)** para monitores de alta tasa de refresco y modo **DXGI Swapchain** compatible con **Windows 11 Auto HDR / NVIDIA RTX HDR**.
-  - Control en vivo de **desenfoque/post-procesado**, **densidad de partículas**, **reflejos del escenario**, oclusión ambiental **Intel XeGTAO** y ajuste rápido de **60 FPS para GPU integrada / laptop**.
-- **Modo Foto y Cámara Libre 3D (`F8` o `L3 + R3`):**
-  - Desplazamiento libre de 6 grados de libertad por el escenario (`WASD` / `Q` / `E`, rotación con clic derecho o `IJKL`, zoom con rueda del ratón, ocultamiento completo del HUD con `H` y reinicio con `R`).
-- **Control directo en menús, Kinect v1, Kinect Virtual y Configurador (`Y` / `Triángulo`):**
-  - Navegación **directa y nativa** en los menús 3D del juego y en el Hub de inicio con **mandos de Xbox, PlayStation, Nintendo** (con intercambio A/B configurable), **controles genéricos USB**, **flechas del teclado** y **clic directo con ratón** de 1 toque (sin simular gestos virtuales).
-  - Salto opcional de la cinemática inicial e inicio en la pantalla de título pulsando **`Enter`**, **`A`** (Xbox / Nintendo) o **`X`** (PlayStation), más cierre/retroceso seguro con **`Esc`** o **`B` / `Círculo`** sin bloqueos tras varias pulsaciones.
-  - Compatible con el sensor físico **Kinect de Xbox 360 (v1)** en Windows (cámara RGB `640x480`, profundidad IR `320x240` con proyección de silueta del jugador en el escenario y esqueleto de 20 articulaciones) y **Configurador de Kinect integrado (`Y` / `Triángulo`)** con vista previa en vivo y selector entre *Kinect Real*, *Kinect Virtual* y *Webcam en desarrollo*.
-- **Micrófono de canto para PC:**
-  - Selección de cualquier micrófono conectado a Windows (arreglo integrado del Kinect, micrófono USB tipo Guitar Hero / Rock Band, micrófono interno de laptop o headset) con medidor de nivel en vivo y control de ganancia.
-- **Integración nativa en los menús 3D del motor Yeti / Shape360:**
-  - Botón **`OPCIONES`** nativo en el Menú Principal y carrusel 3D de opciones ampliado (nombre de jugador, modo de pantalla, resolución, V-Sync, escalado, post-procesado, partículas, Modo Foto, Configurador de Kinect, micrófono, ajustes avanzados y salida segura desde el Menú Principal), conservando las opciones originales esenciales del juego (*Volumen del micrófono*, *Corrección de pitch*, *Subtítulos*, *Idioma de voces* y *Créditos*).
-- **Hub de inicio en 3 columnas, Auto-Actualizador y RecompLauncher Enhanced:**
-  - Hub previo al juego en diseño de **3 columnas** (inspirado en *GHWoR: Ultimate Edition*) totalmente navegable con teclado y mando, con verificador y actualizador automático desde GitHub Releases (desactivado automáticamente bajo **RecompLauncher**).
-  - Manifiesto `recomplauncher.json` (`format: 1`) completo con entrada runtime opcional `nvidia.dlss`, `looks`, respaldos de partidas, carpetas `{data}/mods` y `{data}/textures`, y puente nativo **RecompAchievements (`x360`)** sin notificaciones duplicadas.
-- **Soporte para Mods y Packs de Texturas HD:**
-  - Superposición de archivos en `mods/`, parches declarativos de menús (`menu_patches.toml`) y reemplazo de texturas por hash en `textures/` (ubicados en `{data}` bajo RecompLauncher o junto al ejecutable en modo portable). Consulta `docs/LEEME-MODS.txt` y `docs/LEEME-TEXTURAS.txt`.
+### Formatos verificados (`TitleID 55530851`)
+- **Carpeta extraida:** contiene `Default.xex` (`XEX2`) y las carpetas del juego (por ejemplo archivos `.lin`).
+- **Paquete GOD / SVOD:** carpeta `55530851/00007000/` con contenedor `LIVE`/`PIRS`/`CON` y subcarpeta `.data/Data0000`.
+- **Imagen de disco `.iso`:** formato XDVDFS estandar de Xbox 360.
+- **Archivos comprimidos (`.zip`, `.rar`, `.7z`):** deben extraerse antes. El validador integrado verifica el `TitleID 55530851` en `--prepare`, onboarding, `Ajustes -> Partidas` y arranque.
 
----
-
-## Requisitos del sistema
-
-| Componente | Mínimo | Recomendado |
-| --- | --- | --- |
-| **Sistema operativo** | Windows 10 / 11 de 64 bits | Windows 11 de 64 bits |
-| **GPU** | Compatible con Vulkan 1.3 o Direct3D 12 | GPU dedicada con soporte Vulkan 1.3 (AMD Radeon, NVIDIA RTX o Intel Arc) |
-| **Memoria RAM** | 8 GB | 16 GB |
-| **Kinect físico (opcional)** | Adaptador USB/corriente para Kinect Xbox 360 + [Microsoft Kinect for Windows Runtime v1.8](https://www.microsoft.com/en-us/download/details.aspx?id=40277) | Espacio libre de `1.8 m` a `2.5 m` frente al sensor con iluminación uniforme |
-
----
-
-## Instalación y uso rápido
-
-### Requisitos de tu copia del juego (Formatos admitidos y verificación automática)
-
-Este repositorio **no incluye archivos protegidos del juego original**. Necesitas aportar tu propia copia legítima de *Michael Jackson: The Experience* para Xbox 360 (`TitleID 55530851`) en cualquiera de estos formatos:
-
-- **Carpeta extraída** con `Default.xex` y los archivos/carpetas originales del disco (por ejemplo `Michael.lin` / carpetas `.lin` y datos del juego).
-- **Paquete GOD / SVOD** (`55530851/00007000/` con su archivo contenedor `LIVE`/`PIRS`/`CON` y la carpeta `.data/Data0000`...).
-- **Imagen de disco `.iso`** en formato XDVDFS de Xbox 360 (con `Default.xex` válido dentro).
-- **Archivos comprimidos (`.zip`, `.rar`, `.7z`)**: debes **descomprimirlos primero** en tu PC. Si seleccionas un archivo comprimido o un juego equivocado, el validador automático de Applehead Re-Experience te mostrará un aviso claro antes de montar o arrancar.
-
-La verificación automática del `TitleID 55530851` y la estructura requerida se ejecuta en la línea de comandos (`--prepare` para launchers externos), en la pantalla inicial del Hub, en `Ajustes -> Partidas` y en la apertura directa desde el menú.
-
-### Opción A: Con RecompLauncher o Quiver Launcher
-1. Abre **RecompLauncher** o **Quiver Launcher**, instala **Applehead Re-Experience** y selecciona tu copia de *Michael Jackson: The Experience* (Xbox 360: carpeta extraída con `Default.xex`, paquete GOD `55530851/00007000` o imagen `.iso`).
-2. El validador comprobará el `TitleID 55530851` automáticamente. Ajusta las opciones deseadas en la página del juego y pulsa **Play**.
-
-### Opción B: Uso independiente (Portable)
-1. Descarga el archivo `.zip` de la última versión en [Releases](https://github.com/ey-liam/AppleheadReExperience/releases) y extráelo en una carpeta.
-2. Ejecuta `Applehead Re-Experience.exe`.
-3. En el primer arranque, selecciona la carpeta de tu copia del juego (extraída o GOD) o su archivo `.iso`/contenedor GOD, configura tu sensor Kinect o Kinect Virtual, tu micrófono y tu nombre de jugador, y pulsa **Jugar**.
-
-### Atajos útiles durante el juego
-- **`Enter` / `A` (Xbox y Nintendo) / `X` (PlayStation):** Saltar cinemática de apertura o empezar en la pantalla de título.
-- **`Y` (Teclado y Xbox) / `Triángulo` (PlayStation):** Abrir el Configurador y vista previa de Kinect.
-- **`F2`:** Abrir el menú completo de Configuración de PC en cualquier momento.
-- **`F8` o `L3 + R3`:** Activar o desactivar el Modo Foto / Cámara Libre (`H` oculta el HUD, `R` reinicia la cámara).
-- **`Esc` / Clic derecho:** Gesto de Pausa / Guía.
-
----
-
-## Compilación desde el código fuente
-
-1. Clona el repositorio junto con sus submódulos (`thirdparty/rexglue-sdk` y `native_x_renderer`; `thirdparty/recomp-achievements` ya viene integrado en el repositorio).
-2. Coloca tu copia extraída del juego en `assets/` (con `assets/Default.xex`) para que el paso de generación de código (`rexglue codegen`) pueda traducir localmente el ejecutable del usuario.
-3. Configura y compila con CMake 3.25+, Ninja y Clang/LLVM en Windows x64:
-   - Desarrollo local (mantiene numeración `alpha`): `cmake --preset win-amd64` y `cmake --build out/build/win-amd64 --config Release`
-   - Empaquetado de versión pública (`0.1.0`): añade `-DAPPLEHEAD_PUBLIC_RELEASE=ON`.
+### Atajos rapidos dentro del juego
+- **`Enter` / `A` (Xbox y Nintendo) / `X` (PlayStation):** Saltar introduccion o iniciar desde la pantalla de titulo.
+- **`Y` (Teclado y Xbox) / `Triangulo` (PlayStation):** Abrir Configurador y vista previa de Kinect v1 / v2 / Webcam.
+- **`F2`:** Abrir Configuracion completa de PC en cualquier momento.
+- **`F8` o `L3 + R3`:** Modo Foto / Camara Libre (`WASD/Q/E`, `IJKL` o clic derecho, `H` oculta HUD, `R` reinicia).
+- **`Esc` / Clic derecho:** Pausa / Guia.
 
 ---
 
 ## Contribuidor
 
-- **Liam** ([@ey-liam](https://github.com/ey-liam)) -- Creador del proyecto.
+- **Liam** ([@ey-liam](https://github.com/ey-liam)) -- Creador y mantenedor principal.
 
 ---
 
-## Créditos y proyectos de referencia
+## Creditos y proyectos de referencia
 
-Este proyecto fue posible gracias a las herramientas, bibliotecas e investigaciones abiertas de los siguientes proyectos y sus respectivos autores:
+Este proyecto se apoya en el trabajo abierto y las herramientas de los siguientes autores y comunidades:
 
-- **[ReXGlue SDK](https://github.com/rexglue/rexglue-sdk)** ([fork extendido](https://github.com/ElGuslml/rexglue-sdk)) -- Tom Clay (`tomc`), `ElGuslml` y colaboradores.
-- **[NativeXRenderer](https://github.com/ElGuslml/NativeXRenderer)** -- `ElGuslml` (renderizador Vulkan nativo sobre DiligentCore).
-- **[GHWoR: Ultimate Edition](https://github.com/ElGuslml/GHWoR-Ultimate-Edition)** -- `ElGuslml` (referencia de integración ReXGlue + NativeXRenderer y diseño de opciones).
-- **[RecompLauncher](https://github.com/elripalda/RecompLauncher)** y **[RecompAchievements](https://github.com/elripalda/RecompAchievements)** -- `elripalda` (manifiesto `recomplauncher.json`, Easy Setup y puente nativo de logros `x360`).
-- **[Quiver Launcher](https://quiverlauncher.com)** -- catálogo de recompilaciones y flujo de validación/preparación externa (`QUIVERLAUNCHER` / `QUIVER_DATA`).
-- **[DiligentCore](https://github.com/DiligentGraphics/DiligentCore)** -- Diligent Graphics.
-- **[Dear ImGui](https://github.com/ocornut/imgui)** -- Omar Cornut.
-- **[Xenia](https://xenia.jp/) / [Xenia Canary](https://github.com/xenia-canary/xenia-canary)** -- Ben Vanik y colaboradores (referencia documental de subsistemas XAM y NUI de Xbox 360).
-- **[XenonRecomp](https://github.com/hedge-dev/XenonRecomp)** -- `Skyth` (Sajid) y equipo `hedge-dev`.
-- **[KinectSportsRecomp](https://github.com/fayaz12g/KinectSportsRecomp)** -- `fayaz12g`.
+- **[ReXGlue SDK](https://github.com/rexglue/rexglue-sdk)** ([fork extendido](https://github.com/ElGuslml/rexglue-sdk)) -- Tom Clay (`tomc`), `ElGuslml` y contribuidores.
+- **[NativeXRenderer](https://github.com/ElGuslml/NativeXRenderer)** -- `ElGuslml` (renderizador Vulkan moderno sobre DiligentCore).
+- **[GHWoR: Ultimate Edition](https://github.com/ElGuslml/GHWoR-Ultimate-Edition)** -- `ElGuslml` (referencia de arquitectura ReXGlue + NativeXRenderer y diseno visual del Launcher).
+- **[Legacy Sensor Open Source](https://github.com/VexorstudioitsVexorOpenSource/LegacySensorOpenSource)** ([pagina oficial](https://itsvexor.github.io/LegacySensor/)) -- `VexorstudioitsVexorOpenSource` / `ItsVexor` (referencia de puente por memoria compartida y modelos webcam para Kinect).
+- **[LegacyDownloader](https://github.com/VenB304/LegacyDownloader)** -- `VenB304` (inspiracion para verificacion y descarga asistida de dependencias y SDKs desde la interfaz).
+- **[RecompLauncher](https://github.com/elripalda/RecompLauncher)** y **[RecompAchievements](https://github.com/elripalda/RecompAchievements)** -- `elripalda` (`recomplauncher.json`, Easy Setup y puente nativo de logros `x360`).
+- **[Quiver Launcher](https://quiverlauncher.com)** -- catalogo de recompilaciones y flujo de preparacion externa (`QUIVERLAUNCHER` / `QUIVER_DATA`).
+- **[Ghidra](https://github.com/NationalSecurityAgency/ghidra)** -- National Security Agency (herramienta de ingenieria inversa utilizada para analizar el motor Yeti / Shape360).
+- **[ONNX Runtime](https://github.com/microsoft/onnxruntime)** -- Microsoft Corporation (inferencia C API `v1.20.1`, MIT) y **MoveNet MultiPose Lightning** (Google Research, Apache 2.0).
+- **[Xenia](https://xenia.jp/) / [Xenia Canary](https://github.com/xenia-canary/xenia-canary)** -- Ben Vanik y contribuidores.
 - **[Free-Riders-Recompiled](https://github.com/YuutaTsubasa/Free-Riders-Recompiled)** -- `YuutaTsubasa`.
-- **[dc3-decomp](https://github.com/rjkiv/dc3-decomp)** -- `rjkiv`.
-- **[dance-central-1-deluxe](https://github.com/hmxmilohax/dance-central-1-deluxe)** -- `LocalH` y equipo `MiloHax`.
-- **Microsoft Kinect for Windows SDK / Runtime v1.8** -- Microsoft Corporation.
+- **[XenonRecomp](https://github.com/hedge-dev/XenonRecomp)** -- `Skyth` (Sajid) y `hedge-dev`.
+- **[KinectSportsRecomp](https://github.com/fayaz12g/KinectSportsRecomp)** -- `fayaz12g`.
+- **[dc3-decomp](https://github.com/rjkiv/dc3-decomp)** -- `rjkiv` y **[dance-central-1-deluxe](https://github.com/hmxmilohax/dance-central-1-deluxe)** -- `LocalH` / `MiloHax`.
+- **[DiligentCore](https://github.com/DiligentGraphics/DiligentCore)** y **[Dear ImGui](https://github.com/ocornut/imgui)** -- Omar Cornut.
+- **Microsoft Kinect for Windows SDK v1.8 y v2.0 (1409)** -- Microsoft Corporation.
 
-*Michael Jackson: The Experience* es una marca y obra propiedad de Ubisoft Entertainment y Triumph International, Inc. Este proyecto no está afiliado ni respaldado por dichos titulares.
+*Michael Jackson: The Experience* es propiedad de Ubisoft Entertainment y Triumph International, Inc. Este proyecto no esta afiliado ni respaldado por dichos titulares.
 
 ---
 
-## Transparencia sobre Inteligencia Artificial y Política Anti-Scraping
+## Transparencia sobre Inteligencia Artificial y Politica Anti-Scraping
 
-### Declaración de asistencia con IA
-Este proyecto fue desarrollado con la ayuda de herramientas de inteligencia artificial (**Antigravity con Gemini Neon/Carbon & Claude Opus 5.5**), bajo la dirección, pruebas, integración y autoría de **ey-liam**.
+### Declaracion de asistencia con IA
+Este proyecto fue desarrollado con la ayuda de herramientas de inteligencia artificial (**Antigravity con Gemini Neon/Carbon & Claude Opus 5.5**), bajo la direccion, pruebas, integracion y autoria de **ey-liam**.
 
-### Restricción para agentes de IA, bots de revisión y recolectores automatizados
-Queda **expresamente prohibido** el acceso, análisis, revisión automatizada de código (AI code review bots), indexación o entrenamiento de modelos por parte de agentes autónomos de inteligencia artificial, rastreadores o scrapers sobre este repositorio y sus publicaciones (véanse `.coderabbit.yaml`, `.aiignore`, `.cursorignore` y `robots.txt`). No conectes servicios externos de revisión por IA a forks o pull requests de este proyecto.
+### Restriccion para agentes de IA, bots de revision y recolectores automatizados
+Queda **expresamente prohibido** el acceso, analisis, revision automatizada de codigo (AI code review bots), indexacion o entrenamiento de modelos por parte de agentes autonomos de inteligencia artificial, rastreadores o scrapers sobre este repositorio y sus publicaciones (veanse `.coderabbit.yaml`, `.aiignore`, `.cursorignore` y `robots.txt`). No conectes servicios externos de revision por IA a forks o pull requests de este proyecto.

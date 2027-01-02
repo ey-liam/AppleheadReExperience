@@ -5,7 +5,9 @@
 #include <charconv>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -30,6 +32,13 @@
 #include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <propvarutil.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#else
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 #include <imgui.h>
@@ -65,8 +74,10 @@
 #include "mod_manager.h"
 #include "native_x_renderer_profile.h"
 #include "recomp_achievements_bridge.h"
+#include "runtime_prereqs.h"
 #include "shape360_menu_mod.h"
 #include "version.h"
+#include "webcam_tracker.h"
 
 namespace {
 
@@ -75,9 +86,11 @@ class AppleheadSettings final : public rex::SettingOwner {
   AppleheadSettings() : SettingOwner("applehead") {}
 
   REX_SETTING(bool, force_virtual_kinect, false,
-              "Use Virtual Kinect (mouse/keyboard) even if a Kinect v1 sensor is connected");
+              "Use Virtual Kinect (mouse/keyboard) even if a physical sensor is connected");
   REX_SETTING(std::string, sensor_mode, "kinect_v1",
-              "Preferred motion sensor mode: kinect_v1, virtual, or webcam");
+              "Preferred motion sensor mode: kinect_v1, kinect_v2, webcam, or virtual");
+  REX_SETTING(rex::i32, webcam_index, 0,
+              "Preferred webcam device index (0 = first detected camera)");
   REX_SETTING(bool, auto_skip_intro, false,
               "Automatically perform a virtual hand wave during the opening attract video");
   REX_SETTING(bool, auto_start_title, false,
@@ -365,6 +378,24 @@ std::filesystem::path GetExecutableDir() {
   if (len > 0 && len < MAX_PATH) {
     return std::filesystem::path(exe_buf).parent_path().lexically_normal();
   }
+#elif defined(__APPLE__)
+  uint32_t sz = 0;
+  _NSGetExecutablePath(nullptr, &sz);
+  if (sz > 0) {
+    std::string buf(sz, '\0');
+    if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
+      std::error_code ec;
+      return std::filesystem::weakly_canonical(std::filesystem::path(buf.c_str()), ec)
+          .parent_path()
+          .lexically_normal();
+    }
+  }
+#elif defined(__linux__)
+  std::error_code ec;
+  const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+  if (!ec && !exe.empty()) {
+    return exe.parent_path().lexically_normal();
+  }
 #endif
   std::error_code ec;
   return std::filesystem::current_path(ec).lexically_normal();
@@ -512,9 +543,44 @@ std::vector<std::string> ListWindowsAudioPlaybackDevices() {
 }
 
 void OpenFolderInExplorer(const std::filesystem::path& path) {
-  (void)path;
+  std::error_code ec;
+  std::filesystem::create_directories(path, ec);
+  const std::string p = rex::string::PathToUTF8(path);
+  if (p.empty()) {
+    return;
+  }
+  std::thread([p]() {
+    const pid_t pid = fork();
+    if (pid == 0) {
+#ifdef __APPLE__
+      const char* exe = "open";
+#else
+      const char* exe = "xdg-open";
+#endif
+      char* const argv[] = {const_cast<char*>(exe), const_cast<char*>(p.c_str()), nullptr};
+      execvp(exe, argv);
+      _exit(127);
+    }
+    if (pid > 0) {
+      int st = 0;
+      waitpid(pid, &st, 0);
+    }
+  }).detach();
 }
 #endif
+
+applehead::nui::SensorModePreference ParseSensorModePreference(std::string_view mode) {
+  if (mode == "kinect_v2") {
+    return applehead::nui::SensorModePreference::kKinectV2;
+  }
+  if (mode == "webcam") {
+    return applehead::nui::SensorModePreference::kWebcam;
+  }
+  if (mode == "virtual") {
+    return applehead::nui::SensorModePreference::kVirtual;
+  }
+  return applehead::nui::SensorModePreference::kKinectV1;
+}
 
 bool HasDefaultXex(const std::filesystem::path& dir) {
   std::error_code ec;
@@ -523,13 +589,9 @@ bool HasDefaultXex(const std::filesystem::path& dir) {
 
 std::filesystem::path FindDefaultGameRoot() {
   std::vector<std::filesystem::path> bases;
-#ifdef _WIN32
-  wchar_t exe_buf[MAX_PATH] = {};
-  const DWORD len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
-  if (len > 0 && len < MAX_PATH) {
-    bases.push_back(std::filesystem::path(exe_buf).parent_path());
+  if (const auto exe_dir = GetExecutableDir(); !exe_dir.empty()) {
+    bases.push_back(exe_dir);
   }
-#endif
   std::error_code ec;
   const auto cwd = std::filesystem::current_path(ec);
   if (!cwd.empty()) {
@@ -756,6 +818,39 @@ class VirtualKinectHudDialog final : public rex::ui::DialogBase {
       applehead::nui::SetHudPointerCaptured(false);
       return true;
     }
+
+#ifndef _WIN32
+    {
+      applehead::nui::HostInputSnapshot snap{};
+      snap.focused = true;
+      snap.f2_down = ImGui::IsKeyDown(ImGuiKey_F2);
+      snap.y_down = ImGui::IsKeyDown(ImGuiKey_Y);
+      snap.p_down = ImGui::IsKeyDown(ImGuiKey_P);
+      snap.space_down = ImGui::IsKeyDown(ImGuiKey_Space);
+      snap.enter_down =
+          ImGui::IsKeyDown(ImGuiKey_Enter) || ImGui::IsKeyDown(ImGuiKey_KeypadEnter);
+      snap.w_down = ImGui::IsKeyDown(ImGuiKey_W);
+      snap.left_mouse_down = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+      snap.left_down = ImGui::IsKeyDown(ImGuiKey_LeftArrow);
+      snap.right_down = ImGui::IsKeyDown(ImGuiKey_RightArrow);
+      snap.up_down = ImGui::IsKeyDown(ImGuiKey_UpArrow);
+      snap.down_down = ImGui::IsKeyDown(ImGuiKey_DownArrow);
+      snap.a_down = ImGui::IsKeyDown(ImGuiKey_A);
+      snap.d_down = ImGui::IsKeyDown(ImGuiKey_D);
+      snap.k1_down = ImGui::IsKeyDown(ImGuiKey_1);
+      snap.k2_down = ImGui::IsKeyDown(ImGuiKey_2);
+      snap.k3_down = ImGui::IsKeyDown(ImGuiKey_3);
+      snap.k4_down = ImGui::IsKeyDown(ImGuiKey_4);
+      snap.q_down = ImGui::IsKeyDown(ImGuiKey_Q);
+      snap.e_down = ImGui::IsKeyDown(ImGuiKey_E);
+      if (io.MousePos.x >= 0.0f && io.MousePos.y >= 0.0f) {
+        snap.has_cursor = true;
+        snap.cursor_nx = std::clamp(io.MousePos.x / io.DisplaySize.x, 0.0f, 1.0f);
+        snap.cursor_ny = std::clamp(io.MousePos.y / io.DisplaySize.y, 0.0f, 1.0f);
+      }
+      applehead::nui::UpdateHostInputSnapshot(snap);
+    }
+#endif
 
     if (modal_overlays_ && modal_overlays_->IsAnyOpen()) {
       applehead::nui::SetHudPointerCaptured(true);
@@ -1257,6 +1352,12 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
 
     force_virtual_guard_ = applehead_settings_.force_virtual_kinect.Bind(
         [](const bool& value) { applehead::nui::SetForceVirtualKinect(value); });
+    sensor_mode_guard_ = applehead_settings_.sensor_mode.Bind([](const std::string& value) {
+      applehead::nui::SetSensorModePreference(ParseSensorModePreference(value));
+    });
+    webcam_index_guard_ = applehead_settings_.webcam_index.Bind([](const rex::i32& value) {
+      applehead::nui::webcam::SetPreferredCameraIndex(std::max<int>(0, value));
+    });
     auto_skip_guard_ = applehead_settings_.auto_skip_intro.Bind(
         [](const bool& value) { applehead::nui::SetAutoSkipIntro(value); });
     auto_start_guard_ = applehead_settings_.auto_start_title.Bind(
@@ -1343,6 +1444,8 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       ApplyRegistryText(rex::SettingLayer::kTitle, "title.game_overlays", initial_overlays);
     }
     applehead::shape360::LoadMenuPatches(exe_dir, data_root);
+    applehead::nui::webcam::SetDataRoot(data_root, exe_dir);
+    applehead::prereqs::ConfigurePaths(data_root, exe_dir);
 
     const std::string initial_custom_tex =
         ReadSavedAppleheadSetting(cfg_path, "custom_textures", "true");
@@ -1367,10 +1470,20 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
 
     const std::string initial_sensor =
         ReadSavedAppleheadSetting(cfg_path, "sensor_mode", "__UNSET__");
-    if (initial_sensor == "virtual" || initial_sensor == "webcam") {
+    if (initial_sensor == "virtual") {
       ApplyRegistryText(rex::SettingLayer::kTitle, "applehead.force_virtual_kinect", "true");
-    } else if (initial_sensor == "kinect_v1") {
+    } else if (initial_sensor == "kinect_v1" || initial_sensor == "kinect_v2" ||
+               initial_sensor == "webcam") {
       ApplyRegistryText(rex::SettingLayer::kTitle, "applehead.force_virtual_kinect", "false");
+    }
+    const std::string initial_webcam_idx =
+        ReadSavedAppleheadSetting(cfg_path, "webcam_index", "-1");
+    int parsed_widx = -1;
+    const auto wres = std::from_chars(initial_webcam_idx.data(),
+                                      initial_webcam_idx.data() + initial_webcam_idx.size(),
+                                      parsed_widx);
+    if (wres.ec == std::errc() && parsed_widx >= 0) {
+      applehead::nui::webcam::SetPreferredCameraIndex(parsed_widx);
     }
 
     const std::string initial_backend =
@@ -1489,6 +1602,10 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
         ParseYetiParticleMode(applehead_settings_.yeti_particles.Get()));
     applehead::gfx::SetYetiReflectionsEnabled(applehead_settings_.yeti_reflections.Get());
 
+    SyncEffectiveSensorModeToBridge();
+    applehead::nui::webcam::SetPreferredCameraIndex(
+        std::max<int>(0, applehead_settings_.webcam_index.Get()));
+
     const bool active_native = (applehead_settings_.gpu_backend.Get() == "native");
     if (active_native) {
       ApplyRegistryText(rex::SettingLayer::kRuntime, "ui.resolution", "");
@@ -1511,6 +1628,10 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
       GetUI().SetOverlayLanguage(static_cast<rex::u32>(saved_lang));
     }
     SyncShape360Language(saved_lang);
+    SyncEffectiveSensorModeToBridge();
+    applehead::nui::webcam::SetPreferredCameraIndex(
+        std::max<int>(0, applehead_settings_.webcam_index.Get()));
+    applehead::prereqs::RefreshAll(IsSpanishLocalePreferred());
 
     {
       applehead::overlays::OverlayCallbacks ocb{};
@@ -3380,8 +3501,8 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
 
       rex::ui::GameMenuSection kinect;
       kinect.title = es ? "Kinect y Controles" : "Kinect & Controls";
-      kinect.subtitle = es ? "Puente Kinect v1 (Kinect10.dll), Virtual Kinect y guía rápida."
-                           : "Kinect v1 bridge (Kinect10.dll), Virtual Kinect, and quick guide.";
+      kinect.subtitle = es ? "Kinect v1 (Xbox 360), Kinect v2 (Xbox One), Webcam (IA / Legacy) y Virtual."
+                           : "Kinect v1 (Xbox 360), Kinect v2 (Xbox One), Webcam (AI / Legacy), and Virtual.";
       kinect.rows.push_back({
           .kind = rex::ui::GameMenuRow::Kind::kGroup,
           .label = es ? "SENSOR Y MIRA VIRTUAL" : "SENSOR & VIRTUAL AIM",
@@ -3399,15 +3520,39 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
           .primary = true,
       });
       kinect.rows.push_back({
+          .kind = rex::ui::GameMenuRow::Kind::kChoice,
+          .label = es ? "Sensor de movimiento" : "Motion Sensor",
+          .hint = es ? "Cambia entre Kinect v1 (SDK 1.8), Kinect v2 (SDK 2.0), Webcam (MoveNet / Legacy) o Virtual"
+                     : "Switch between Kinect v1 (SDK 1.8), Kinect v2 (SDK 2.0), Webcam (MoveNet / Legacy), or Virtual",
+          .values = {es ? "Kinect v1 (Xbox 360)" : "Kinect v1 (Xbox 360)",
+                     es ? "Kinect v2 (Xbox One)" : "Kinect v2 (Xbox One)",
+                     es ? "Webcam (IA / Legacy)" : "Webcam (AI / Legacy)",
+                     es ? "Kinect Virtual (Mouse/Mando)" : "Virtual Kinect (Mouse/Pad)"},
+          .get = [this]() -> rex::i32 {
+            const std::string sm = GetEffectiveSensorMode();
+            if (sm == "kinect_v2") return 1;
+            if (sm == "webcam") return 2;
+            if (sm == "virtual") return 3;
+            return 0;
+          },
+          .set = [this](rex::i32 idx) {
+            static constexpr std::array<const char*, 4> kModes = {
+                "kinect_v1", "kinect_v2", "webcam", "virtual"};
+            const size_t i = static_cast<size_t>(std::clamp<rex::i32>(idx, 0, 3));
+            SetEffectiveSensorMode(kModes[i]);
+          },
+          .default_index = 0,
+      });
+      kinect.rows.push_back({
           .kind = rex::ui::GameMenuRow::Kind::kSwitch,
           .label = es ? "Forzar Virtual Kinect" : "Force Virtual Kinect",
-          .hint = es ? "Usa mouse/teclado incluso si hay un Kinect v1 conectado"
-                     : "Use mouse/keyboard even if Kinect v1 is connected",
+          .hint = es ? "Usa mouse/teclado incluso si hay un sensor fisico conectado"
+                     : "Use mouse/keyboard even if a physical sensor is connected",
           .get = [this]() -> rex::i32 {
-            return applehead_settings_.force_virtual_kinect.Get() ? 1 : 0;
+            return GetEffectiveSensorMode() == "virtual" ? 1 : 0;
           },
           .set = [this](rex::i32 v) {
-            ApplyRuntimeSetting(applehead_settings_.force_virtual_kinect, v != 0);
+            SetEffectiveSensorMode(v != 0 ? "virtual" : "kinect_v1");
           },
           .default_index = 0,
       });
@@ -3814,6 +3959,8 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     applehead::nui::SetOpenKinectTunerCallback({});
     applehead::nui::SetOverlayOpenQuery({});
     applehead::nui::StopTicker();
+    applehead::nui::Shutdown();
+    applehead::prereqs::Shutdown();
     applehead::achievements::Shutdown();
     TitleApp::OnStop();
   }
@@ -3879,6 +4026,10 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     applehead::gfx::SetYetiParticleMode(
         ParseYetiParticleMode(applehead_settings_.yeti_particles.Get()));
     applehead::gfx::SetYetiReflectionsEnabled(applehead_settings_.yeti_reflections.Get());
+
+    SyncEffectiveSensorModeToBridge();
+    applehead::nui::webcam::SetPreferredCameraIndex(
+        std::max<int>(0, applehead_settings_.webcam_index.Get()));
 
     const std::string overlays = applehead::mods::BuildGameOverlaysValue(mods);
     ApplyRegistryText(rex::SettingLayer::kRuntime, "title.game_overlays", overlays);
@@ -3992,6 +4143,13 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
     };
     cb.get_sensor_mode = [this]() { return GetEffectiveSensorMode(); };
     cb.set_sensor_mode = [this](const std::string& mode) { SetEffectiveSensorMode(mode); };
+    cb.get_webcam_index = [this]() { return applehead_settings_.webcam_index.Get(); };
+    cb.set_webcam_index = [this](int idx) {
+      const int clean = std::max(0, idx);
+      ApplyRuntimeSetting(applehead_settings_.webcam_index, clean);
+      applehead::nui::webcam::SetPreferredCameraIndex(clean);
+      SaveSettingsToDisk();
+    };
     cb.get_mouse_cursor_control = [this]() { return applehead_settings_.mouse_cursor_control.Get(); };
     cb.set_mouse_cursor_control = [this](bool v) {
       ApplyRuntimeSetting(applehead_settings_.mouse_cursor_control, v);
@@ -4492,16 +4650,24 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
 
   std::string GetEffectiveSensorMode() const {
     const std::string sm = applehead_settings_.sensor_mode.Get();
+    if (sm == "kinect_v2") return "kinect_v2";
     if (sm == "webcam") return "webcam";
     if (sm == "virtual" || applehead_settings_.force_virtual_kinect.Get()) return "virtual";
     return "kinect_v1";
   }
 
+  void SyncEffectiveSensorModeToBridge() {
+    applehead::nui::SetSensorModePreference(ParseSensorModePreference(GetEffectiveSensorMode()));
+  }
+
   void SetEffectiveSensorMode(const std::string& mode) {
     const std::string clean =
-        (mode == "webcam" || mode == "virtual") ? mode : std::string("kinect_v1");
+        (mode == "kinect_v2" || mode == "webcam" || mode == "virtual")
+            ? mode
+            : std::string("kinect_v1");
+    ApplyRuntimeSetting(applehead_settings_.force_virtual_kinect, clean == "virtual");
     ApplyRuntimeSetting(applehead_settings_.sensor_mode, clean);
-    ApplyRuntimeSetting(applehead_settings_.force_virtual_kinect, clean != "kinect_v1");
+    applehead::nui::SetSensorModePreference(ParseSensorModePreference(clean));
     SaveSettingsToDisk();
   }
 
@@ -4607,6 +4773,8 @@ class AppleheadreexperienceApp : public rex::app::TitleApp {
   bool pad_probe_stop_ = false;
   bool pad_probe_pending_ = false;
   rex::ScopeGuard force_virtual_guard_;
+  rex::ScopeGuard sensor_mode_guard_;
+  rex::ScopeGuard webcam_index_guard_;
   rex::ScopeGuard auto_skip_guard_;
   rex::ScopeGuard auto_start_guard_;
   rex::ScopeGuard mouse_cursor_guard_;

@@ -23,6 +23,10 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <winhttp.h>
+#else
+#include <cstdio>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 namespace applehead::updater {
@@ -296,6 +300,47 @@ std::wstring Utf8ToWide(const std::string& s) {
   MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
   return out;
 }
+#else
+bool PosixCurlFetchToBuffer(const char* url, std::string& out_body, std::string& out_err) {
+  int pipefd[2];
+  if (pipe(pipefd) != 0) {
+    out_err = "pipe failed";
+    return false;
+  }
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(pipefd[0]);
+    close(pipefd[1]);
+    out_err = "fork failed";
+    return false;
+  }
+  if (pid == 0) {
+    close(pipefd[0]);
+    dup2(pipefd[1], STDOUT_FILENO);
+    close(pipefd[1]);
+    char* const argv[] = {const_cast<char*>("curl"),   const_cast<char*>("-fsSL"),
+                          const_cast<char*>("--max-time"), const_cast<char*>("15"),
+                          const_cast<char*>(url),    nullptr};
+    execvp("curl", argv);
+    _exit(127);
+  }
+  close(pipefd[1]);
+  out_body.clear();
+  char buf[4096];
+  ssize_t n = 0;
+  while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
+    out_body.append(buf, static_cast<size_t>(n));
+    if (out_body.size() > 2 * 1024 * 1024) break;
+  }
+  close(pipefd[0]);
+  int status = 0;
+  waitpid(pid, &status, 0);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || out_body.empty()) {
+    out_err = "curl release fetch failed";
+    return false;
+  }
+  return true;
+}
 #endif
 
 }
@@ -348,12 +393,17 @@ void AutoUpdater::StartBackgroundCheck() {
   JoinWorker();
   cancel_.store(false, std::memory_order_relaxed);
   worker_ = std::thread([this]() {
-#ifdef _WIN32
     std::string body;
     std::string err;
+#ifdef _WIN32
     const std::wstring api_url =
         L"https://api.github.com/repos/ey-liam/AppleheadReExperience/releases/latest";
     if (!WinHttpFetchToBuffer(api_url, body, err)) {
+#else
+    const char* api_url =
+        "https://api.github.com/repos/ey-liam/AppleheadReExperience/releases/latest";
+    if (!PosixCurlFetchToBuffer(api_url, body, err)) {
+#endif
       std::lock_guard<std::mutex> lk(mtx_);
       if (err == "No published releases yet") {
         snap_.phase = UpdatePhase::kUpToDate;
@@ -368,6 +418,15 @@ void AutoUpdater::StartBackgroundCheck() {
     const std::string html_url = ExtractJsonStringField(body, "html_url");
     std::string zip_url;
     std::string zip_name;
+    std::string fallback_zip_url;
+    std::string fallback_zip_name;
+#ifdef _WIN32
+    const char* plat_token = "win64";
+#elif defined(__APPLE__)
+    const char* plat_token = "macos";
+#else
+    const char* plat_token = "linux";
+#endif
     size_t search_pos = 0;
     while (true) {
       const size_t dl_pos = body.find("\"browser_download_url\"", search_pos);
@@ -377,12 +436,23 @@ void AutoUpdater::StartBackgroundCheck() {
       std::string lower = cand_url;
       std::transform(lower.begin(), lower.end(), lower.begin(),
                      [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-      if (lower.ends_with(".zip")) {
-        zip_url = cand_url;
+      if (lower.ends_with(".zip") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz")) {
         const size_t slash = cand_url.find_last_of('/');
-        zip_name = (slash != std::string::npos) ? cand_url.substr(slash + 1) : "update.zip";
-        break;
+        const std::string cname = (slash != std::string::npos) ? cand_url.substr(slash + 1) : "update.zip";
+        if (lower.find(plat_token) != std::string::npos) {
+          zip_url = cand_url;
+          zip_name = cname;
+          break;
+        }
+        if (fallback_zip_url.empty()) {
+          fallback_zip_url = cand_url;
+          fallback_zip_name = cname;
+        }
       }
+    }
+    if (zip_url.empty()) {
+      zip_url = fallback_zip_url;
+      zip_name = fallback_zip_name;
     }
 
     std::lock_guard<std::mutex> lk(mtx_);
@@ -403,10 +473,6 @@ void AutoUpdater::StartBackgroundCheck() {
             : (std::make_tuple(std::get<0>(rel_rank), std::get<1>(rel_rank), std::get<2>(rel_rank)) >
                std::make_tuple(std::get<0>(cur_rank), std::get<1>(cur_rank), std::get<2>(cur_rank)));
     snap_.phase = newer ? UpdatePhase::kUpdateAvailable : UpdatePhase::kUpToDate;
-#else
-    std::lock_guard<std::mutex> lk(mtx_);
-    snap_.phase = UpdatePhase::kUpToDate;
-#endif
   });
 }
 
@@ -490,7 +556,28 @@ void AutoUpdater::StartDownloadAndStage(const std::filesystem::path& exe_dir) {
     snap_.phase = UpdatePhase::kReadyToRestart;
 #else
     (void)exe_dir;
-    (void)asset_url;
+    std::string rel_url;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      rel_url = snap_.release_url;
+    }
+    if (!rel_url.empty()) {
+#ifdef __APPLE__
+      const char* tool = "open";
+#else
+      const char* tool = "xdg-open";
+#endif
+      pid_t pid = fork();
+      if (pid == 0) {
+        char* const argv[] = {const_cast<char*>(tool), const_cast<char*>(rel_url.c_str()),
+                              nullptr};
+        execvp(tool, argv);
+        _exit(127);
+      }
+    }
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.phase = UpdatePhase::kUpdateAvailable;
+    snap_.progress_percent = 0;
 #endif
   });
 }

@@ -44,6 +44,8 @@ struct HubCallbacks {
   std::function<void(bool)> set_force_virtual_kinect;
   std::function<std::string()> get_sensor_mode;
   std::function<void(const std::string&)> set_sensor_mode;
+  std::function<int()> get_webcam_index;
+  std::function<void(int)> set_webcam_index;
   std::function<bool()> get_mouse_cursor_control;
   std::function<void(bool)> set_mouse_cursor_control;
   std::function<bool()> get_show_virtual_hud;
@@ -200,6 +202,9 @@ class LauncherHubDialog final : public rex::ui::DialogBase {
   bool scroll_focus_into_view_ = false;
 
   int kinect_count_ = 0;
+  int kinect_v2_count_ = 0;
+  int webcam_count_ = 0;
+  std::vector<std::string> webcam_devices_;
   std::vector<std::string> rec_devices_;
   std::vector<std::string> playback_devices_;
   std::vector<mods::ModEntry> mods_;

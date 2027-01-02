@@ -306,9 +306,11 @@
       "id": "sensor_mode",
       "label": "Motion sensor",
       "group": "Controls & Audio",
-      "help": "Play with an Xbox 360 Kinect v1 sensor (Kinect Runtime v1.8) or sensor-free with mouse, keyboard, and gamepad.",
+      "help": "Play with Kinect v1 (SDK 1.8), Kinect v2 (SDK 2.0), Webcam pose tracking (MoveNet / Legacy Sensor), or sensor-free with mouse, keyboard, and gamepad.",
       "choices": [
-        { "label": "Physical Kinect v1 (Auto fallback)", "set": { "applehead/sensor_mode": "\"kinect_v1\"", "applehead/force_virtual_kinect": "false" } },
+        { "label": "Physical Kinect v1 (Xbox 360 / SDK 1.8)", "set": { "applehead/sensor_mode": "\"kinect_v1\"", "applehead/force_virtual_kinect": "false" } },
+        { "label": "Physical Kinect v2 (Xbox One / SDK 2.0)", "set": { "applehead/sensor_mode": "\"kinect_v2\"", "applehead/force_virtual_kinect": "false" } },
+        { "label": "Webcam (MoveNet AI / Legacy Sensor)", "set": { "applehead/sensor_mode": "\"webcam\"", "applehead/force_virtual_kinect": "false" } },
         { "label": "Virtual Kinect (Mouse / Keyboard / Pad)", "set": { "applehead/sensor_mode": "\"virtual\"", "applehead/force_virtual_kinect": "true" } }
       ],
       "defaults": { "applehead/sensor_mode": "\"kinect_v1\"", "applehead/force_virtual_kinect": "false" }

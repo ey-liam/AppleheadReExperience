@@ -15,7 +15,9 @@
 #include <rex/ui/style.h>
 
 #include "kinect_nui_bridge.h"
+#include "runtime_prereqs.h"
 #include "version.h"
+#include "webcam_tracker.h"
 
 namespace applehead::hub {
 
@@ -184,7 +186,7 @@ void DrawSectionVectorIcon(ImDrawList* dl, int section_idx, ImVec2 center, float
       dl->AddPolyline(fld.data(), static_cast<int>(fld.size()), col, ImDrawFlags_Closed, lw);
       break;
     }
-    default: {
+    case 6: {
       dl->AddLine(ImVec2(center.x, center.y - r * 0.78f),
                   ImVec2(center.x, center.y + r * 0.36f), col, lw);
       dl->AddLine(ImVec2(center.x - r * 0.42f, center.y - r * 0.04f),
@@ -193,6 +195,21 @@ void DrawSectionVectorIcon(ImDrawList* dl, int section_idx, ImVec2 center, float
                   ImVec2(center.x, center.y + r * 0.38f), col, lw);
       dl->AddLine(ImVec2(center.x - r * 0.75f, center.y + r * 0.75f),
                   ImVec2(center.x + r * 0.75f, center.y + r * 0.75f), col, lw);
+      break;
+    }
+    default: {
+      const std::array<ImVec2, 5> sh = {
+          ImVec2(center.x, center.y - r * 0.85f),
+          ImVec2(center.x + r * 0.72f, center.y - r * 0.48f),
+          ImVec2(center.x + r * 0.56f, center.y + r * 0.35f),
+          ImVec2(center.x, center.y + r * 0.88f),
+          ImVec2(center.x - r * 0.72f, center.y - r * 0.48f),
+      };
+      dl->AddPolyline(sh.data(), static_cast<int>(sh.size()), col, ImDrawFlags_Closed, lw);
+      dl->AddLine(ImVec2(center.x - r * 0.28f, center.y + r * 0.04f),
+                  ImVec2(center.x - r * 0.06f, center.y + r * 0.28f), col, lw);
+      dl->AddLine(ImVec2(center.x - r * 0.06f, center.y + r * 0.28f),
+                  ImVec2(center.x + r * 0.34f, center.y - r * 0.22f), col, lw);
       break;
     }
   }
@@ -371,6 +388,9 @@ void LauncherHubDialog::Clear() {
 
 void LauncherHubDialog::RefreshDevices() {
   kinect_count_ = applehead::nui::ProbePhysicalKinectCount();
+  kinect_v2_count_ = applehead::nui::ProbePhysicalKinectV2Count();
+  webcam_devices_ = applehead::nui::webcam::ListCameras();
+  webcam_count_ = static_cast<int>(webcam_devices_.size());
   rec_devices_.clear();
   if (audio_) {
     rec_devices_ = audio_->ListRecordingDevices();
@@ -384,9 +404,13 @@ void LauncherHubDialog::RefreshDevices() {
   } else if (cb_.get_exe_dir) {
     data_dir = cb_.get_exe_dir();
   }
+  const std::filesystem::path exe_dir =
+      cb_.get_exe_dir ? cb_.get_exe_dir() : data_dir;
   if (!data_dir.empty()) {
     mods_ = mods::ScanMods(data_dir);
+    applehead::prereqs::ConfigurePaths(data_dir, exe_dir);
   }
+  applehead::prereqs::RefreshAll(true);
   last_hw_poll_ = std::chrono::steady_clock::now();
 }
 
@@ -591,23 +615,27 @@ bool LauncherHubDialog::Draw(ImGuiIO& io) {
     return true;
   }
 
+  const bool es = cb_.is_spanish ? cb_.is_spanish() : true;
   const auto now = std::chrono::steady_clock::now();
   if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_hw_poll_).count() >= 4000) {
     kinect_count_ = applehead::nui::ProbePhysicalKinectCount();
+    kinect_v2_count_ = applehead::nui::ProbePhysicalKinectV2Count();
+    webcam_devices_ = applehead::nui::webcam::ListCameras();
+    webcam_count_ = static_cast<int>(webcam_devices_.size());
     if (audio_) {
       rec_devices_ = audio_->ListRecordingDevices();
     }
     if (cb_.list_audio_output_devices) {
       playback_devices_ = cb_.list_audio_output_devices();
     }
+    applehead::prereqs::RefreshAll(es);
     last_hw_poll_ = now;
   }
 
-  const bool es = cb_.is_spanish ? cb_.is_spanish() : true;
   const bool has_game = cb_.has_valid_game_root ? cb_.has_valid_game_root() : true;
 
   const bool want_mic_preview = has_game && !ui_->IsSettingsMenuOpen() &&
-                                (active_tab_ == 0 || (active_tab_ == 1 && selected_device_ == 3));
+                                (active_tab_ == 0 || (active_tab_ == 1 && selected_device_ == 4));
   EnsureMicPreviewState(want_mic_preview);
   PollMicPreviewLevel();
 
@@ -809,10 +837,24 @@ void LauncherHubDialog::DrawTopBar(float w, float scale, bool es, ImFont* bold, 
   }
 
   const bool force_virt = cb_.get_force_virtual_kinect && cb_.get_force_virtual_kinect();
-  const bool real_active = !force_virt && kinect_count_ > 0;
+  const std::string sensor_mode =
+      cb_.get_sensor_mode ? cb_.get_sensor_mode() : (force_virt ? "virtual" : "kinect_v1");
+  const bool v1_active = (sensor_mode == "kinect_v1" && kinect_count_ > 0);
+  const bool v2_active = (sensor_mode == "kinect_v2" && kinect_v2_count_ > 0);
+  const bool legacy_active = applehead::nui::webcam::IsLegacySensorBridgeActive();
+  const bool wc_active =
+      (sensor_mode == "webcam" && (webcam_count_ > 0 || legacy_active));
+  const bool real_active = v1_active || v2_active || wc_active;
   std::string dev_txt;
-  if (real_active) {
+  if (v2_active) {
+    dev_txt = es ? "Kinect v2 conectado" : "Kinect v2 Connected";
+  } else if (v1_active) {
     dev_txt = es ? "Kinect v1 conectado" : "Kinect v1 Connected";
+  } else if (wc_active) {
+    dev_txt = legacy_active ? "Legacy Sensor activo"
+                            : (applehead::nui::webcam::IsAiModelReady()
+                                   ? (es ? "Webcam IA lista" : "Webcam AI Ready")
+                                   : (es ? "Webcam lista" : "Webcam Ready"));
   } else if (fam == applehead::nui::ControllerGlyphFamily::kXbox) {
     dev_txt = es ? "Mando Xbox" : "Xbox Controller";
   } else if (fam == applehead::nui::ControllerGlyphFamily::kPlayStation) {
@@ -847,7 +889,7 @@ void LauncherHubDialog::DrawTopBar(float w, float scale, bool es, ImFont* bold, 
   }
   if (dev_click) {
     active_tab_ = 1;
-    selected_device_ = real_active ? 0 : 1;
+    selected_device_ = v2_active ? 1 : (v1_active ? 0 : (wc_active ? 2 : 3));
   }
 }
 
@@ -913,6 +955,32 @@ void LauncherHubDialog::DrawOnboarding(float w, float h, float scale, bool es, I
                   IM_COL32(255, 200, 204, 255), copy_err.c_str());
     }
     y += eh + 16.0f * scale;
+  }
+
+  const std::string sensor_mode_home =
+      cb_.get_sensor_mode ? cb_.get_sensor_mode() : "kinect_v1";
+  std::string prereq_warn;
+  if (applehead::prereqs::HasMissingRequiredForMode(sensor_mode_home, es, prereq_warn)) {
+    const float bw = 540.0f * scale;
+    const float bh = 36.0f * scale;
+    ImGui::SetCursorScreenPos(ImVec2(lx, y));
+    if (ImGui::InvisibleButton("##prereq_home_banner", ImVec2(bw, bh))) {
+      active_tab_ = 3;
+      settings_section_ = 7;
+      settings_row_ = 0;
+    }
+    const bool phov = ImGui::IsItemHovered();
+    dl->AddRectFilled(ImVec2(lx, y), ImVec2(lx + bw, y + bh),
+                      phov ? IM_COL32(58, 46, 22, 240) : IM_COL32(45, 36, 18, 225),
+                      10.0f * scale);
+    dl->AddRect(ImVec2(lx, y), ImVec2(lx + bw, y + bh), kStatusWarn, 10.0f * scale);
+    if (semibold) {
+      const std::string ptxt =
+          prereq_warn + (es ? " - Clic para instalar SDKs" : " - Click to install SDKs");
+      dl->AddText(semibold, 13.0f * scale, ImVec2(lx + 14.0f * scale, y + 9.5f * scale),
+                  kStatusWarn, ptxt.c_str());
+    }
+    y += bh + 10.0f * scale;
   }
 
   ImGui::SetCursorScreenPos(ImVec2(lx, y));
@@ -1008,7 +1076,33 @@ void LauncherHubDialog::DrawHomeTab(float w, float h, float scale, bool es, ImFo
       up_snap.phase == applehead::updater::UpdatePhase::kReadyToRestart) {
     const float bw = 540.0f * scale;
     const float bh = 38.0f * scale;
+    const std::string sensor_mode_home =
+      cb_.get_sensor_mode ? cb_.get_sensor_mode() : "kinect_v1";
+  std::string prereq_warn;
+  if (applehead::prereqs::HasMissingRequiredForMode(sensor_mode_home, es, prereq_warn)) {
+    const float bw = 540.0f * scale;
+    const float bh = 36.0f * scale;
     ImGui::SetCursorScreenPos(ImVec2(lx, y));
+    if (ImGui::InvisibleButton("##prereq_home_banner", ImVec2(bw, bh))) {
+      active_tab_ = 3;
+      settings_section_ = 7;
+      settings_row_ = 0;
+    }
+    const bool phov = ImGui::IsItemHovered();
+    dl->AddRectFilled(ImVec2(lx, y), ImVec2(lx + bw, y + bh),
+                      phov ? IM_COL32(58, 46, 22, 240) : IM_COL32(45, 36, 18, 225),
+                      10.0f * scale);
+    dl->AddRect(ImVec2(lx, y), ImVec2(lx + bw, y + bh), kStatusWarn, 10.0f * scale);
+    if (semibold) {
+      const std::string ptxt =
+          prereq_warn + (es ? " - Clic para instalar SDKs" : " - Click to install SDKs");
+      dl->AddText(semibold, 13.0f * scale, ImVec2(lx + 14.0f * scale, y + 9.5f * scale),
+                  kStatusWarn, ptxt.c_str());
+    }
+    y += bh + 10.0f * scale;
+  }
+
+  ImGui::SetCursorScreenPos(ImVec2(lx, y));
     if (ImGui::InvisibleButton("##upd_home_banner", ImVec2(bw, bh))) {
       active_tab_ = 3;
       settings_section_ = 6;
@@ -1047,6 +1141,32 @@ void LauncherHubDialog::DrawHomeTab(float w, float h, float scale, bool es, ImFo
                      : "Startup engine setting changed: click 'Apply & Relaunch'.");
     }
     y += bh + 16.0f * scale;
+  }
+
+  const std::string sensor_mode_home =
+      cb_.get_sensor_mode ? cb_.get_sensor_mode() : "kinect_v1";
+  std::string prereq_warn;
+  if (applehead::prereqs::HasMissingRequiredForMode(sensor_mode_home, es, prereq_warn)) {
+    const float bw = 540.0f * scale;
+    const float bh = 36.0f * scale;
+    ImGui::SetCursorScreenPos(ImVec2(lx, y));
+    if (ImGui::InvisibleButton("##prereq_home_banner", ImVec2(bw, bh))) {
+      active_tab_ = 3;
+      settings_section_ = 7;
+      settings_row_ = 0;
+    }
+    const bool phov = ImGui::IsItemHovered();
+    dl->AddRectFilled(ImVec2(lx, y), ImVec2(lx + bw, y + bh),
+                      phov ? IM_COL32(58, 46, 22, 240) : IM_COL32(45, 36, 18, 225),
+                      10.0f * scale);
+    dl->AddRect(ImVec2(lx, y), ImVec2(lx + bw, y + bh), kStatusWarn, 10.0f * scale);
+    if (semibold) {
+      const std::string ptxt =
+          prereq_warn + (es ? " - Clic para instalar SDKs" : " - Click to install SDKs");
+      dl->AddText(semibold, 13.0f * scale, ImVec2(lx + 14.0f * scale, y + 9.5f * scale),
+                  kStatusWarn, ptxt.c_str());
+    }
+    y += bh + 10.0f * scale;
   }
 
   ImGui::SetCursorScreenPos(ImVec2(lx, y));
@@ -1127,7 +1247,12 @@ void LauncherHubDialog::DrawHomeTab(float w, float h, float scale, bool es, ImFo
   const float card_w = (total_w - gap * 2.0f) / 3.0f;
 
   const bool force_virt = cb_.get_force_virtual_kinect && cb_.get_force_virtual_kinect();
-  const bool real_active = !force_virt && kinect_count_ > 0;
+  const bool legacy_active = applehead::nui::webcam::IsLegacySensorBridgeActive();
+  const bool ai_ready = applehead::nui::webcam::IsAiModelReady();
+  const bool v1_active = (sensor_mode_home == "kinect_v1" && kinect_count_ > 0);
+  const bool v2_active = (sensor_mode_home == "kinect_v2" && kinect_v2_count_ > 0);
+  const bool wc_active = (sensor_mode_home == "webcam");
+  const bool real_active = v1_active || v2_active || (wc_active && (webcam_count_ > 0 || legacy_active));
   const std::string mic_val = audio_ ? audio_->GetSettings().usb_microphone_1.Get() : "";
   const bool mic_on = !mic_val.empty() && mic_val != "none";
   const std::string mic_disp =
@@ -1194,21 +1319,44 @@ void LauncherHubDialog::DrawHomeTab(float w, float h, float scale, bool es, ImFo
     }
   };
 
-  draw_summary_card(
-      0, es ? "SENSOR DE MOVIMIENTO" : "MOTION SENSOR",
-      real_active ? "Kinect v1 (Real)" : "Virtual Kinect",
-      real_active ? (es ? "Cámara + silueta 3D listas" : "Camera + 3D silhouette ready")
-                  : (kinect_count_ > 0
-                         ? (es ? "Forzado a Virtual - Clic para cambiar"
-                               : "Forced Virtual - Click to switch")
-                         : (es ? "Mouse / Mando / Teclado activos"
-                               : "Mouse / Pad / Keyboard active")),
-      real_active ? kStatusGreen : kStatusIce, 1, real_active ? 0 : 1, -1, false);
+  std::string sensor_main = "Virtual Kinect";
+  std::string sensor_sub = es ? "Mouse / Mando / Teclado activos" : "Mouse / Pad / Keyboard active";
+  int sensor_target_dev = 3;
+  if (v2_active) {
+    sensor_main = "Kinect v2 (Xbox One)";
+    sensor_sub = es ? "SDK v2.0 + 25->20 art. listas" : "SDK v2.0 + 25->20 joints ready";
+    sensor_target_dev = 1;
+  } else if (v1_active) {
+    sensor_main = "Kinect v1 (Real)";
+    sensor_sub = es ? "Camara + silueta 3D listas" : "Camera + 3D silhouette ready";
+    sensor_target_dev = 0;
+  } else if (wc_active) {
+    sensor_target_dev = 2;
+    if (legacy_active) {
+      sensor_main = "Legacy Sensor";
+      sensor_sub = es ? "Puente compartido activo" : "Shared webcam bridge active";
+    } else if (webcam_count_ > 0) {
+      sensor_main = ai_ready ? (es ? "Webcam IA (MoveNet)" : "Webcam AI (MoveNet)")
+                             : (es ? "Webcam (Basico)" : "Webcam (Basic)");
+      sensor_sub = ai_ready ? (es ? "Camara + 20 articulaciones IA" : "Camera + 20-joint AI pose")
+                            : (es ? "Clic para instalar Motor IA" : "Click to install AI engine");
+    } else {
+      sensor_main = es ? "Webcam (Sin camara)" : "Webcam (No camera)";
+      sensor_sub = es ? "Conecta webcam o usa Virtual" : "Plug webcam or switch Virtual";
+    }
+  } else if (!force_virt && (kinect_count_ > 0 || kinect_v2_count_ > 0)) {
+    sensor_main = (kinect_v2_count_ > 0) ? "Kinect v2 detectado" : "Kinect v1 detectado";
+    sensor_sub = es ? "Clic para cambiar sensor" : "Click to switch sensor mode";
+    sensor_target_dev = (kinect_v2_count_ > 0) ? 1 : 0;
+  }
+
+  draw_summary_card(0, es ? "SENSOR DE MOVIMIENTO" : "MOTION SENSOR", sensor_main, sensor_sub,
+                    real_active ? kStatusGreen : kStatusIce, 1, sensor_target_dev, -1, false);
 
   draw_summary_card(
       1, es ? "MICRÓFONO (CANTO)" : "MICROPHONE (SINGING)", mic_disp,
       es ? "Elige Kinect, USB GH/RB, laptop o headset" : "Pick Kinect, USB GH/RB, laptop or headset",
-      mic_on ? kStatusGreen : kTextDim, 1, 3, -1, true);
+      mic_on ? kStatusGreen : kTextDim, 1, 4, -1, true);
 
   const int active_mods = static_cast<int>(
       std::count_if(mods_.begin(), mods_.end(), [](const mods::ModEntry& m) { return m.enabled; }));
@@ -1224,15 +1372,17 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
                                         ImFont* bold, ImFont* semibold, ImFont* regular,
                                         ImFont* mono, const NavInput& nav) {
   if (nav.sec_prev) {
-    selected_device_ = (selected_device_ + 3) % 4;
+    selected_device_ = (selected_device_ + 4) % 5;
     controls_row_ = 0;
   } else if (nav.sec_next) {
-    selected_device_ = (selected_device_ + 1) % 4;
+    selected_device_ = (selected_device_ + 1) % 5;
     controls_row_ = 0;
   }
 
   const int max_rows = (selected_device_ == 0) ? 3
-                       : ((selected_device_ == 1) ? 2 : ((selected_device_ == 2) ? 1 : 4));
+                       : ((selected_device_ == 1) ? 1
+                       : ((selected_device_ == 2) ? 2
+                       : ((selected_device_ == 3) ? 2 : 4)));
 
   if (controls_pane_ == 0) {
     if (nav.back) {
@@ -1240,10 +1390,10 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
       return;
     }
     if (nav.up) {
-      selected_device_ = (selected_device_ + 3) % 4;
+      selected_device_ = (selected_device_ + 4) % 5;
       controls_row_ = 0;
     } else if (nav.down) {
-      selected_device_ = (selected_device_ + 1) % 4;
+      selected_device_ = (selected_device_ + 1) % 5;
       controls_row_ = 0;
     } else if (nav.right || nav.confirm) {
       controls_pane_ = 1;
@@ -1292,12 +1442,14 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
   const bool mic_active = !cur_mic.empty() && cur_mic != "none";
   const std::string sensor_mode =
       cb_.get_sensor_mode ? cb_.get_sensor_mode() : (force_virt ? "virtual" : "kinect_v1");
+  const bool legacy_active = applehead::nui::webcam::IsLegacySensorBridgeActive();
+  const bool ai_ready = applehead::nui::webcam::IsAiModelReady();
 
   auto draw_dev_tile = [&](int idx, const char* title, const std::string& sub, bool active_dot) {
-    const float ty = top_y + 42.0f * scale + static_cast<float>(idx) * 74.0f * scale;
+    const float ty = top_y + 42.0f * scale + static_cast<float>(idx) * 66.0f * scale;
     const float tx = left_x + 12.0f * scale;
     const float tw = left_w - 24.0f * scale;
-    const float th = 64.0f * scale;
+    const float th = 58.0f * scale;
     ImGui::SetCursorScreenPos(ImVec2(tx, ty));
     const std::string bid = std::format("##devtile_{}", idx);
     if (ImGui::InvisibleButton(bid.c_str(), ImVec2(tw, th))) {
@@ -1315,12 +1467,12 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
                 foc ? kBorderFocus : (sel ? kBorderAccent : kBorderSoft), 10.0f * scale, 0,
                 foc ? 2.0f : (sel ? 1.6f : 1.0f));
     if (bold) {
-      dl->AddText(bold, 15.0f * scale, ImVec2(tx + 14.0f * scale, ty + 12.0f * scale),
+      dl->AddText(bold, 14.5f * scale, ImVec2(tx + 14.0f * scale, ty + 10.0f * scale),
                   kTextPrimary, title);
     }
     if (regular) {
-      std::string trunc = TruncateLabel(sub, 24);
-      dl->AddText(regular, 12.5f * scale, ImVec2(tx + 14.0f * scale, ty + 35.0f * scale),
+      std::string trunc = TruncateLabel(sub, 25);
+      dl->AddText(regular, 12.0f * scale, ImVec2(tx + 14.0f * scale, ty + 31.0f * scale),
                   sel ? kAccentFill : kTextDim, trunc.c_str());
     }
     if (active_dot) {
@@ -1329,22 +1481,34 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
     }
   };
 
-  draw_dev_tile(0, "Kinect v1 (Real)",
+  draw_dev_tile(0, "Kinect v1 (Xbox 360)",
                 kinect_count_ > 0 ? (sensor_mode != "kinect_v1"
                                          ? (es ? "Conectado (en pausa)" : "Connected (paused)")
                                          : (es ? "Conectado y activo" : "Connected & active"))
                                   : (es ? "No detectado" : "Not detected"),
                 kinect_count_ > 0 && sensor_mode == "kinect_v1");
-  draw_dev_tile(1, es ? "Kinect Virtual" : "Virtual Kinect",
+  draw_dev_tile(1, "Kinect v2 (Xbox One)",
+                kinect_v2_count_ > 0 ? (sensor_mode != "kinect_v2"
+                                            ? (es ? "Conectado (en pausa)" : "Connected (paused)")
+                                            : (es ? "Conectado y activo" : "Connected & active"))
+                                     : (es ? "No detectado" : "Not detected"),
+                kinect_v2_count_ > 0 && sensor_mode == "kinect_v2");
+  draw_dev_tile(2, es ? "Webcam (Cuerpo)" : "Webcam (Full Body)",
+                legacy_active ? "Legacy Sensor activo"
+                              : (webcam_count_ > 0
+                                     ? (ai_ready ? (es ? "MoveNet IA lista" : "MoveNet AI ready")
+                                                 : (es ? "Camara lista (Basico)"
+                                                       : "Camera ready (Basic)"))
+                                     : (es ? "Sin camara detectada" : "No camera detected")),
+                sensor_mode == "webcam" && (webcam_count_ > 0 || legacy_active));
+  draw_dev_tile(3, es ? "Kinect Virtual" : "Virtual Kinect",
                 sensor_mode == "virtual"
                     ? (es ? "Activo (Mouse/Mando/Teclas)" : "Active (Mouse/Pad/Keys)")
-                    : (kinect_count_ > 0 ? (es ? "Respaldo automático" : "Auto fallback")
-                                         : (es ? "Activo (Mouse/Mando/Teclas)" : "Active (Mouse/Pad/Keys)")),
-                sensor_mode == "virtual" || (sensor_mode == "kinect_v1" && kinect_count_ == 0));
-  draw_dev_tile(2, "Webcam (IA)",
-                es ? "En desarrollo (Próximamente)" : "In development (Soon)",
-                sensor_mode == "webcam");
-  draw_dev_tile(3, es ? "Micrófono" : "Microphone",
+                    : (es ? "Respaldo automatico" : "Auto fallback"),
+                sensor_mode == "virtual" ||
+                    (sensor_mode == "kinect_v1" && kinect_count_ == 0) ||
+                    (sensor_mode == "kinect_v2" && kinect_v2_count_ == 0));
+  draw_dev_tile(4, es ? "Microfono" : "Microphone",
                 !mic_active ? (es ? "Desactivado" : "Disabled")
                             : (cur_mic == "default" ? (es ? "Predeterminado" : "Windows Default")
                                                     : cur_mic),
@@ -1388,25 +1552,80 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
   std::string help_body;
   std::vector<std::pair<std::string, bool>> right_options;
 
+  auto draw_prereq_box = [&](applehead::prereqs::PrereqId pid, const char* id_tag) {
+    const auto pr = applehead::prereqs::GetStatus(pid, es);
+    const ImVec2 pp = ImGui::GetCursorScreenPos();
+    const float ph = 94.0f * scale;
+    const bool is_ok = (pr.state == applehead::prereqs::PrereqState::kInstalled);
+    const bool is_busy = (pr.state == applehead::prereqs::PrereqState::kDownloading ||
+                          pr.state == applehead::prereqs::PrereqState::kInstalling);
+    const ImU32 sc = is_ok ? kStatusGreen : (is_busy ? kStatusIce : kStatusWarn);
+    mdl->AddRectFilled(pp, ImVec2(pp.x + mid_w, pp.y + ph), kGlassCard, 10.0f * scale);
+    mdl->AddRect(pp, ImVec2(pp.x + mid_w, pp.y + ph), is_ok ? kBorderSoft : kStatusWarn,
+                 10.0f * scale);
+    mdl->AddCircleFilled(ImVec2(pp.x + 18.0f * scale, pp.y + 20.0f * scale), 4.2f * scale, sc,
+                         12);
+    if (bold && regular) {
+      std::string st_lbl = is_ok ? (es ? "Instalado y detectado" : "Installed & detected")
+                                 : (es ? "No instalado en este equipo" : "Not installed yet");
+      if (pr.state == applehead::prereqs::PrereqState::kDownloading) {
+        st_lbl = std::format("{} {} % ({})", es ? "Descargando" : "Downloading", pr.progress_pct,
+                             pr.detail_msg);
+      } else if (pr.state == applehead::prereqs::PrereqState::kInstalling) {
+        st_lbl = es ? "Ejecutando instalador oficial..." : "Running official installer...";
+      } else if (pr.state == applehead::prereqs::PrereqState::kNotApplicable) {
+        st_lbl = es ? "Solo Windows" : "Windows only";
+      } else if (pr.state == applehead::prereqs::PrereqState::kError) {
+        st_lbl = "Error: " + pr.detail_msg;
+      }
+      mdl->AddText(bold, 14.0f * scale, ImVec2(pp.x + 30.0f * scale, pp.y + 12.0f * scale), sc,
+                   std::format("{} - {}", pr.name, st_lbl).c_str());
+      mdl->AddText(regular, 12.2f * scale, ImVec2(pp.x + 16.0f * scale, pp.y + 33.0f * scale),
+                   kTextMuted, pr.required_note.c_str());
+    }
+    ImGui::SetCursorScreenPos(ImVec2(pp.x + 16.0f * scale, pp.y + 54.0f * scale));
+    if (pr.can_auto_install && pr.state != applehead::prereqs::PrereqState::kNotApplicable) {
+      const std::string dl_id = std::format("##dl_{}", id_tag);
+      const char* dl_lbl = is_busy ? (es ? "Trabajando..." : "Working...")
+                                   : (is_ok ? (es ? "Reinstalar SDK / Motor" : "Reinstall SDK / Engine")
+                                            : (es ? "Descargar e instalar" : "Download & Install"));
+      if (DrawPillButton(dl_id.c_str(), dl_lbl, ImVec2(195.0f * scale, 30.0f * scale), !is_ok,
+                         false, semibold, 12.5f * scale, 8.0f * scale) &&
+          !is_busy) {
+        applehead::prereqs::StartInstallOrDownload(pid);
+      }
+      ImGui::SameLine(0.0f, 10.0f * scale);
+    }
+    const std::string web_id = std::format("##web_{}", id_tag);
+    if (DrawPillButton(web_id.c_str(), es ? "Abrir pagina oficial" : "Open Official Page",
+                       ImVec2(175.0f * scale, 30.0f * scale), false, false, semibold, 12.5f * scale,
+                       8.0f * scale)) {
+      applehead::prereqs::OpenOfficialPage(pid);
+    }
+    ImGui::SetCursorScreenPos(ImVec2(pp.x, pp.y + ph + 8.0f * scale));
+  };
+
   if (selected_device_ == 0) {
-    draw_mid_header(es ? "SENSOR FÍSICO - KINECT10.DLL" : "PHYSICAL SENSOR - KINECT10.DLL",
+    draw_mid_header(es ? "SENSOR FISICO - KINECT10.DLL (SDK 1.8)"
+                       : "PHYSICAL SENSOR - KINECT10.DLL (SDK 1.8)",
                     "Kinect v1 (Xbox 360)",
-                    es ? "Los cambios se aplican al instante al iniciar el juego"
-                       : "Changes apply immediately when you click Play");
+                    es ? "Requiere Microsoft Kinect for Windows SDK v1.8"
+                       : "Requires Microsoft Kinect for Windows SDK v1.8");
 
     int delta = 0;
-    const char* mode_val = force_virt ? (es ? "Forzar Virtual Kinect" : "Force Virtual Kinect")
-                                      : (es ? "Automático (Usar Kinect v1)" : "Auto (Use Kinect v1)");
+    const char* mode_val = (sensor_mode == "kinect_v1")
+                               ? (es ? "Activo (Usar Kinect v1)" : "Active (Use Kinect v1)")
+                               : (es ? "Desactivado / Otro sensor" : "Inactive / Other mode");
     check_scroll_row(0);
     const bool foc0 = (controls_pane_ == 1 && controls_row_ == 0);
     if (DrawStepperRow("kinect_mode", es ? "Modo de sensor al jugar" : "Preferred Sensor Mode",
                        mode_val,
-                       es ? "Elige si prefieres jugar con tu Kinect físico o con mouse y mando"
-                          : "Choose physical Kinect v1 or mouse/controller before launching",
+                       es ? "Activa Kinect v1 como sensor principal o alterna a Virtual"
+                          : "Enable Kinect v1 as primary sensor or switch to Virtual",
                        mid_w, scale, bold, regular, delta, foc0) ||
         (foc0 && key_delta != 0)) {
-      if (cb_.set_force_virtual_kinect) {
-        cb_.set_force_virtual_kinect(!force_virt);
+      if (cb_.set_sensor_mode) {
+        cb_.set_sensor_mode((sensor_mode == "kinect_v1") ? "virtual" : "kinect_v1");
         if (cb_.save_settings) cb_.save_settings();
       }
     }
@@ -1414,9 +1633,9 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
     const bool auto_skip = cb_.get_auto_skip_intro && cb_.get_auto_skip_intro();
     check_scroll_row(1);
     const bool foc1 = (controls_pane_ == 1 && controls_row_ == 1);
-    if (DrawSwitchRow("kinect_skip", es ? "Salto automático de intro" : "Auto-Skip Intro Video",
+    if (DrawSwitchRow("kinect_skip", es ? "Salto automatico de intro" : "Auto-Skip Intro Video",
                       auto_skip,
-                      es ? "Avanza automáticamente del video inicial a la pantalla de título"
+                      es ? "Avanza automaticamente del video inicial a la pantalla de titulo"
                          : "Automatically waves past the opening attract video",
                       mid_w, scale, bold, regular, es, foc1) ||
         (foc1 && key_delta != 0)) {
@@ -1429,9 +1648,9 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
     const bool show_hud = cb_.get_show_virtual_hud && cb_.get_show_virtual_hud();
     check_scroll_row(2);
     const bool foc2 = (controls_pane_ == 1 && controls_row_ == 2);
-    if (DrawSwitchRow("kinect_hud", es ? "Barra HUD y botón OPCIONES" : "HUD Bar & OPTIONS",
+    if (DrawSwitchRow("kinect_hud", es ? "Barra HUD y boton OPCIONES" : "HUD Bar & OPTIONS",
                       show_hud,
-                      es ? "Muestra accesos en pantalla y el botón OPCIONES manejable con mano o clic"
+                      es ? "Muestra accesos en pantalla y el boton OPCIONES manejable con mano o clic"
                          : "Shows on-screen bar and OPTIONS button on Main Menu",
                       mid_w, scale, bold, regular, es, foc2) ||
         (foc2 && key_delta != 0)) {
@@ -1441,125 +1660,86 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
       }
     }
 
-    const ImVec2 p = ImGui::GetCursorScreenPos();
-    const float dh = 96.0f * scale;
-    mdl->AddRectFilled(p, ImVec2(p.x + mid_w, p.y + dh), kGlassCard, 10.0f * scale);
-    mdl->AddRect(p, ImVec2(p.x + mid_w, p.y + dh), kBorderSoft, 10.0f * scale);
-    mdl->AddCircleFilled(ImVec2(p.x + 21.0f * scale, p.y + 22.0f * scale), 4.5f * scale,
-                         kinect_count_ > 0 ? kStatusGreen : kStatusWarn, 12);
-    if (bold && regular) {
-      mdl->AddText(bold, 14.5f * scale, ImVec2(p.x + 33.0f * scale, p.y + 14.0f * scale),
-                   kinect_count_ > 0 ? kStatusGreen : kStatusWarn,
-                   kinect_count_ > 0
-                       ? (es ? "Sensor Kinect v1 detectado y listo" : "Kinect v1 detected and ready")
-                       : (es ? "Sensor Kinect v1 no conectado ahora" : "Kinect v1 currently unplugged"));
-      mdl->AddText(
-          regular, 13.0f * scale, ImVec2(p.x + 16.0f * scale, p.y + 42.0f * scale), kTextMuted,
-          es ? "Cámara Color 640×480 + Profundidad 320×240 (Player Projection) con texturas\n"
-               "D3D9 nativas de Xbox 360 y auto-tracking de 20 articulaciones."
-             : "Color 640x480 + Depth 320x240 (Player Projection) via native Xbox 360 D3D9\n"
-               "textures and automatic 20-joint skeleton tracking.");
-    }
-    ImGui::Dummy(ImVec2(mid_w, dh + 6.0f * scale));
+    draw_prereq_box(applehead::prereqs::PrereqId::kKinectSdk18, "v1sdk");
 
     help_title = es ? "Kinect v1 en PC" : "Kinect v1 on PC";
-    help_body = es ? "Conecta tu Kinect de Xbox 360 con adaptador USB y Runtime v1.8.\n\n"
-                     "En los menús también puedes usar tu mando, teclado o clic directo con mouse."
-                   : "Plug in your Xbox 360 Kinect with USB power adapter and Runtime v1.8.\n\n"
-                     "In menus you can also use your controller, keyboard, or 1-click mouse.";
+    help_body = es ? "Conecta tu Kinect de Xbox 360 con adaptador USB e instala Microsoft Kinect SDK v1.8.\n\n"
+                     "En los menus tambien puedes usar mando, teclado o clic directo con mouse."
+                   : "Plug in Xbox 360 Kinect with USB adapter and install Microsoft Kinect SDK v1.8.";
     right_options = {
-        {es ? "Automático (Usar Kinect v1)" : "Auto (Use Kinect v1)", !force_virt},
-        {es ? "Forzar Virtual Kinect" : "Force Virtual Kinect", force_virt},
+        {es ? "Usar Kinect v1 (Auto)" : "Use Kinect v1 (Auto)", sensor_mode == "kinect_v1"},
+        {es ? "Usar Virtual Kinect" : "Use Virtual Kinect", sensor_mode == "virtual"},
     };
   } else if (selected_device_ == 1) {
-    draw_mid_header(es ? "CONTROL SIN SENSOR" : "SENSOR-FREE CONTROL",
-                    es ? "Virtual Kinect, Mando y Teclado" : "Virtual Kinect, Pad & Keyboard",
-                    es ? "Navega los menús nativamente sin simular gestos largos"
-                       : "Navigate menus natively without holding virtual dwell gestures");
+    draw_mid_header(es ? "SENSOR FISICO - KINECT20.DLL (SDK 2.0)"
+                       : "PHYSICAL SENSOR - KINECT20.DLL (SDK 2.0)",
+                    "Kinect v2 (Xbox One)",
+                    es ? "Remapeo nativo de 25 a 20 articulaciones + BodyIndex"
+                       : "Native 25->20 joint COM bridge + BodyIndex mask");
 
+    const bool v2_sel = (sensor_mode == "kinect_v2");
     check_scroll_row(0);
     const bool foc0 = (controls_pane_ == 1 && controls_row_ == 0);
-    if (DrawSwitchRow("virt_force", es ? "Usar siempre Virtual Kinect" : "Always Use Virtual Kinect",
-                      force_virt,
-                      es ? "Ignora el Kinect v1 aunque esté conectado por USB"
-                         : "Ignore physical Kinect v1 even when plugged in",
+    if (DrawSwitchRow("k2_mode", es ? "Activar modo Kinect v2" : "Enable Kinect v2 Mode", v2_sel,
+                      es ? "Usa tu Kinect de Xbox One con adaptador USB 3.0 en Windows"
+                         : "Use Xbox One Kinect via USB 3.0 adapter on Windows",
                       mid_w, scale, bold, regular, es, foc0) ||
         (foc0 && key_delta != 0)) {
-      if (cb_.set_force_virtual_kinect) {
-        cb_.set_force_virtual_kinect(!force_virt);
+      if (cb_.set_sensor_mode) {
+        cb_.set_sensor_mode(v2_sel ? "kinect_v1" : "kinect_v2");
         if (cb_.save_settings) cb_.save_settings();
       }
     }
 
-    const bool nswap = cb_.get_nintendo_swap_ab ? cb_.get_nintendo_swap_ab() : true;
-    check_scroll_row(1);
-    const bool foc1 = (controls_pane_ == 1 && controls_row_ == 1);
-    if (DrawSwitchRow("virt_nswap",
-                      es ? "Confirmar A / Volver B en Nintendo"
-                         : "Nintendo A Confirm / B Back",
-                      nswap,
-                      es ? "Respeta etiquetas físicas de Switch Pro y Joy-Con"
-                         : "Matches physical Switch Pro and Joy-Con A/B layout",
-                      mid_w, scale, bold, regular, es, foc1) ||
-        (foc1 && key_delta != 0)) {
-      if (cb_.set_nintendo_swap_ab) {
-        cb_.set_nintendo_swap_ab(!nswap);
-        if (cb_.save_settings) cb_.save_settings();
-      }
+    const ImVec2 dp = ImGui::GetCursorScreenPos();
+    const float dh = 76.0f * scale;
+    mdl->AddRectFilled(dp, ImVec2(dp.x + mid_w, dp.y + dh), kGlassCard, 10.0f * scale);
+    mdl->AddRect(dp, ImVec2(dp.x + mid_w, dp.y + dh), kBorderSoft, 10.0f * scale);
+    mdl->AddCircleFilled(ImVec2(dp.x + 18.0f * scale, dp.y + 20.0f * scale), 4.5f * scale,
+                         kinect_v2_count_ > 0 ? kStatusGreen : kStatusWarn, 12);
+    if (bold && regular) {
+      mdl->AddText(bold, 14.5f * scale, ImVec2(dp.x + 30.0f * scale, dp.y + 12.0f * scale),
+                   kinect_v2_count_ > 0 ? kStatusGreen : kStatusWarn,
+                   kinect_v2_count_ > 0
+                       ? (es ? "Kinect v2 detectado y disponible" : "Kinect v2 detected & available")
+                       : (es ? "Kinect v2 no detectado por USB 3.0" : "Kinect v2 not detected on USB 3.0"));
+      mdl->AddText(regular, 12.5f * scale, ImVec2(dp.x + 16.0f * scale, dp.y + 38.0f * scale),
+                   kTextMuted,
+                   es ? "Convierte Color 1080p -> 640x480 y Profundidad + BodyIndex 512x424 -> 320x240."
+                      : "Converts 1080p Color -> 640x480 & 512x424 Depth+BodyIndex -> 320x240.");
     }
+    ImGui::Dummy(ImVec2(mid_w, dh + 8.0f * scale));
 
-    const std::array<std::pair<const char*, const char*>, 5> binds = {{
-        {es ? "Mover foco en menús" : "Navigate menus",
-         es ? "Cruceta / Stick / Flechas" : "D-Pad / Stick / Arrows"},
-        {es ? "Confirmar / Saltar intro" : "Confirm / Skip intro",
-         es ? "Clic 1x / Enter / A (Xbox/NS) / X (PS)" : "1-Click / Enter / A / X (PS)"},
-        {es ? "Regresar / Pausar juego" : "Back / Pause song",
-         es ? "Esc / B (Xbox/NS) / Circulo (PS)" : "Esc / B / Circle (PS)"},
-        {es ? "Configurador Kinect / Ajustes" : "Kinect Tuner / Settings",
-         es ? "Y / Triángulo / F2" : "Y / Triangle / F2"},
-        {es ? "Poses de baile rápidas (en canción)" : "Quick dance poses (in song)",
-         "1 - 2 - 3 - 4 - Q - E"},
-    }};
-    for (const auto& [act, key] : binds) {
-      const ImVec2 p = ImGui::GetCursorScreenPos();
-      const float rh = 38.0f * scale;
-      mdl->AddRectFilled(p, ImVec2(p.x + mid_w, p.y + rh), IM_COL32(16, 24, 38, 195), 8.0f * scale);
-      if (regular && mono) {
-        mdl->AddText(regular, 14.0f * scale, ImVec2(p.x + 14.0f * scale, p.y + 10.0f * scale),
-                     kTextPrimary, act);
-        const ImVec2 ksz = mono->CalcTextSizeA(12.5f * scale, FLT_MAX, 0.0f, key);
-        const float kx = p.x + mid_w - 14.0f * scale - ksz.x - 16.0f * scale;
-        mdl->AddRectFilled(ImVec2(kx, p.y + 7.0f * scale),
-                           ImVec2(p.x + mid_w - 12.0f * scale, p.y + rh - 7.0f * scale),
-                           IM_COL32(30, 44, 68, 255), 6.0f * scale);
-        mdl->AddText(mono, 12.5f * scale, ImVec2(kx + 8.0f * scale, p.y + 11.0f * scale),
-                     kAccentFill, key);
-      }
-      ImGui::Dummy(ImVec2(mid_w, rh + 5.0f * scale));
-    }
+    draw_prereq_box(applehead::prereqs::PrereqId::kKinectSdk20, "v2sdk");
 
-    help_title = es ? "Mando, Teclado y Mouse" : "Gamepad, Keyboard & Mouse";
-    help_body = es ? "Compatible nativamente con controles Xbox, PlayStation, Nintendo Switch y "
-                     "mandos USB genéricos.\n\n"
-                     "En cualquier menú del juego puedes moverte con cruceta o flechas, aceptar "
-                     "con A / X / Enter, retroceder con B / Circulo / Esc o hacer un solo clic."
-                   : "Supports Xbox, PlayStation, Nintendo Switch, and generic USB controllers "
-                     "alongside direct 1-click mouse and arrow navigation.";
+    help_title = es ? "Kinect v2 en PC" : "Kinect v2 on PC";
+    help_body = es ? "Conecta tu Kinect de Xbox One mediante el adaptador USB 3.0 oficial e instala "
+                     "Microsoft Kinect for Windows SDK v2.0 (1409) desde el boton de abajo."
+                   : "Plug in Xbox One Kinect via USB 3.0 adapter and install Microsoft Kinect SDK v2.0.";
+    right_options = {
+        {es ? "Activar Kinect v2" : "Enable Kinect v2", v2_sel},
+        {es ? "Usar Kinect v1 / Virtual" : "Use Kinect v1 / Virtual", !v2_sel},
+    };
   } else if (selected_device_ == 2) {
-    draw_mid_header(
-        es ? "EMULACIÓN POR CÁMARA WEB - EN DESARROLLO" : "WEBCAM POSE EMULATION - IN DEVELOPMENT",
-        es ? "Webcam (Cuerpo Completo)" : "Webcam (Full-Body Tracking)",
-        es ? "Opción planificada para próximas actualizaciones de la Beta"
-           : "Planned feature for upcoming Public Beta updates");
+    draw_mid_header(es ? "RASTREO POR CAMARA WEB - MOVENET / LEGACY SENSOR"
+                       : "WEBCAM TRACKING - MOVENET / LEGACY SENSOR",
+                    es ? "Webcam (Cuerpo Completo)" : "Webcam (Full-Body Tracking)",
+                    legacy_active
+                        ? (es ? "Legacy Sensor conectado automaticamente por memoria compartida"
+                              : "Legacy Sensor connected automatically via shared memory")
+                        : (ai_ready ? (es ? "Motor IA MoveNet activo (20 articulaciones y silueta)"
+                                          : "MoveNet AI active (20 joints & live silhouette)")
+                                    : (es ? "Camara lista - Instala Motor IA para baile completo"
+                                          : "Camera ready - Install AI Engine for full dance tracking")));
 
     const bool webcam_sel = (sensor_mode == "webcam");
+    check_scroll_row(0);
     const bool foc0 = (controls_pane_ == 1 && controls_row_ == 0);
     if (DrawSwitchRow("webcam_sel_row",
-                      es ? "Preseleccionar modo Webcam (usa Virtual por ahora)"
-                         : "Pre-select Webcam Mode (uses Virtual fallback now)",
+                      es ? "Activar modo Webcam" : "Enable Webcam Mode",
                       webcam_sel,
-                      es ? "En desarrollo: mientras se completa, el juego usará Kinect Virtual"
-                         : "In development: falls back safely to Virtual Kinect in v0.1.0",
+                      es ? "Usa tu webcam nativa (MoveNet IA / basico) o Legacy Sensor abierto en paralelo"
+                         : "Use built-in webcam tracker (MoveNet AI / basic) or Legacy Sensor bridge",
                       mid_w, scale, bold, regular, es, foc0) ||
         (foc0 && key_delta != 0)) {
       if (cb_.set_sensor_mode) {
@@ -1568,28 +1748,43 @@ void LauncherHubDialog::DrawControlsTab(float w, float h, float scale, bool es, 
       }
     }
 
-    const ImVec2 wp = ImGui::GetCursorScreenPos();
-    const float wh = 128.0f * scale;
-    mdl->AddRectFilled(wp, ImVec2(wp.x + mid_w, wp.y + wh), kGlassCard, 10.0f * scale);
-    mdl->AddRect(wp, ImVec2(wp.x + mid_w, wp.y + wh), kStatusWarn, 10.0f * scale);
-    if (bold && regular) {
-      mdl->AddText(bold, 14.5f * scale, ImVec2(wp.x + 16.0f * scale, wp.y + 14.0f * scale),
-                   kStatusWarn,
-                   es ? "Estado: En desarrollo - Aviso de uso de recursos"
-                      : "Status: In development - Resource usage notice");
-      mdl->AddText(
-          regular, 13.0f * scale, ImVec2(wp.x + 16.0f * scale, wp.y + 42.0f * scale), kTextMuted,
-          es ? "La estimación de 20 articulaciones y silueta en vivo mediante webcam\n"
-               "consumirá más recursos de CPU y GPU que Kinect v1 o Virtual Kinect."
-             : "Real-time 20-joint webcam pose estimation will require more CPU/GPU\n"
-               "headroom than physical Kinect v1 or Virtual Kinect.");
+    int cam_idx = cb_.get_webcam_index ? cb_.get_webcam_index() : 0;
+    const int n_cams = static_cast<int>(webcam_devices_.size());
+    const std::string cam_lbl =
+        (n_cams > 0) ? webcam_devices_[static_cast<size_t>(std::clamp(cam_idx, 0, n_cams - 1))]
+                     : (es ? "Ninguna camara detectada" : "No webcam detected");
+    int cdelta = 0;
+    check_scroll_row(1);
+    const bool foc1 = (controls_pane_ == 1 && controls_row_ == 1);
+    const bool cam_chg = DrawStepperRow(
+        "webcam_dev", es ? "Camara web del sistema" : "System Webcam",
+        TruncateLabel(cam_lbl, 28).c_str(),
+        es ? "Camara USB o integrada usada cuando no esta Legacy Sensor activo"
+           : "USB or built-in webcam used when Legacy Sensor bridge is inactive",
+        mid_w, scale, bold, regular, cdelta, foc1);
+    if ((cam_chg || (foc1 && key_delta != 0)) && n_cams > 0) {
+      const int step = cam_chg ? cdelta : key_delta;
+      const int next_c = (cam_idx + step + n_cams) % n_cams;
+      if (cb_.set_webcam_index) {
+        cb_.set_webcam_index(next_c);
+        if (cb_.save_settings) cb_.save_settings();
+      }
     }
-    ImGui::Dummy(ImVec2(mid_w, wh + 6.0f * scale));
 
-    help_title = es ? "Emulación con Webcam" : "Webcam Emulation";
-    help_body = es ? "Permitirá bailar frente a una webcam estándar sin sensor Kinect."
-                   : "Upcoming webcam full-body pose inference mode.";
-  } else {
+    draw_prereq_box(applehead::prereqs::PrereqId::kWebcamAiPack, "wc_ai");
+    draw_prereq_box(applehead::prereqs::PrereqId::kLegacySensorBridge, "wc_leg");
+
+    help_title = es ? "Webcam y Legacy Sensor" : "Webcam & Legacy Sensor";
+    help_body = es ? "Dos formas de jugar solo con camara web:\n\n"
+                     "1) Motor IA integrado (ONNX Runtime + MoveNet): descargalo aqui con 1 clic.\n"
+                     "2) Legacy Sensor Open Source (ItsVexor): si lo ejecutas, Applehead lo detecta solo.\n\n"
+                     "Nota: la inferencia por webcam consume mas CPU/GPU que Kinect fisico o Virtual."
+                   : "Play with a standard webcam via built-in MoveNet ONNX AI or Legacy Sensor bridge.";
+    right_options = {
+        {es ? "Activar Webcam" : "Enable Webcam", webcam_sel},
+        {es ? "Usar Kinect Virtual" : "Use Virtual Kinect", !webcam_sel},
+    };
+  } else if (selected_device_ == 3) {
     draw_mid_header(
         es ? "ASIGNACIÓN - CANTO USB XBOX 360" : "ASSIGNMENT - XBOX 360 USB SINGING",
         es ? "Micrófono" : "Microphone",
@@ -1986,16 +2181,16 @@ void LauncherHubDialog::DrawSettingsTab(float w, float h, float scale, bool es, 
     return;
   }
   if (nav.sec_prev) {
-    settings_section_ = (settings_section_ + 6) % 7;
+    settings_section_ = (settings_section_ + 7) % 8;
     settings_row_ = 0;
     scroll_focus_into_view_ = true;
   } else if (nav.sec_next) {
-    settings_section_ = (settings_section_ + 1) % 7;
+    settings_section_ = (settings_section_ + 1) % 8;
     settings_row_ = 0;
     scroll_focus_into_view_ = true;
   }
 
-  const std::array<const char*, 7> sec_names = {
+  const std::array<const char*, 8> sec_names = {
       "General",
       es ? "Pantalla" : "Display",
       es ? "Gráficos" : "Graphics",
@@ -2003,8 +2198,9 @@ void LauncherHubDialog::DrawSettingsTab(float w, float h, float scale, bool es, 
       "Audio",
       es ? "Partidas" : "Saves",
       es ? "Actualizaciones" : "Updates",
+      es ? "Requisitos" : "Prerequisites",
   };
-  const std::array<const char*, 7> sec_subtitles = {
+  const std::array<const char*, 8> sec_subtitles = {
       es ? "Perfil de jugador, idioma, comportamiento del launcher e interfaz."
          : "Player gamertag, language, launcher behavior, and UI options.",
       es ? "Ventana, resolución, formato panorámico Hor+, sincronía y HDR."
@@ -2019,6 +2215,8 @@ void LauncherHubDialog::DrawSettingsTab(float w, float h, float scale, bool es, 
          : "Quick access to save files, Yeti mods, HD textures, and shader cache.",
       es ? "Comprueba e instala nuevas versiones de Applehead Re-Experience."
          : "Check and install new versions of Applehead Re-Experience.",
+      es ? "Verifica e instala Kinect SDK 1.8 / 2.0, VC++ x64, Vulkan y Motor IA."
+         : "Check & install Kinect SDK 1.8 / 2.0, VC++ x64, Vulkan, and Webcam AI.",
   };
 
   std::vector<SettingsRowModel> rows;
@@ -2653,7 +2851,7 @@ void LauncherHubDialog::DrawSettingsTab(float w, float h, float scale, bool es, 
                    cache_cleared_feedback_ = true;
                  }
                });
-  } else {
+  } else if (settings_section_ == 6) {
     const auto up = updater_.GetSnapshot();
     add_group(es ? "ACTUALIZACIONES AUTOMATICAS" : "AUTO-UPDATES");
     if (up.phase == applehead::updater::UpdatePhase::kManagedByLauncher) {
@@ -2696,6 +2894,67 @@ void LauncherHubDialog::DrawSettingsTab(float w, float h, float scale, bool es, 
                  es ? "ACTUALIZACIONES" : "UPDATES", sub, cur_lbl,
                  [this]() { updater_.StartBackgroundCheck(); });
     }
+  } else {
+    add_group(es ? "COMPONENTES DE SISTEMA Y SDKs" : "SYSTEM RUNTIMES & OFFICIAL SDKs");
+    const auto plist = applehead::prereqs::GetStatuses(es);
+    for (const auto& pr : plist) {
+      std::string val_str;
+      switch (pr.state) {
+        case applehead::prereqs::PrereqState::kInstalled:
+          val_str = es ? "Instalado" : "Installed";
+          break;
+        case applehead::prereqs::PrereqState::kNotApplicable:
+          val_str = es ? "Solo Windows" : "Windows only";
+          break;
+        case applehead::prereqs::PrereqState::kDownloading:
+          val_str = std::format("{} %", pr.progress_pct);
+          break;
+        case applehead::prereqs::PrereqState::kInstalling:
+          val_str = es ? "Instalando..." : "Installing...";
+          break;
+        case applehead::prereqs::PrereqState::kError:
+          val_str = es ? "Reintentar" : "Retry";
+          break;
+        default:
+          val_str = pr.can_auto_install ? (es ? "Instalar" : "Install")
+                                        : (es ? "Sitio oficial" : "Official Site");
+          break;
+      }
+      const std::string help_txt =
+          pr.required_note +
+          (pr.detail_msg.empty() ? std::string() : ("\n" + pr.detail_msg)) +
+          "\nURL: " + pr.official_url;
+      add_action(std::format("req_{}", static_cast<int>(pr.id)), pr.name, pr.category, help_txt,
+                 val_str, [pid = pr.id, can_dl = pr.can_auto_install, st_val = pr.state]() {
+                   if (can_dl && st_val != applehead::prereqs::PrereqState::kNotApplicable) {
+                     applehead::prereqs::StartInstallOrDownload(pid);
+                   } else {
+                     applehead::prereqs::OpenOfficialPage(pid);
+                   }
+                 });
+    }
+    add_group(es ? "COMPROBACION Y ENLACES" : "VERIFICATION & LINKS");
+    add_action("req_refresh",
+               es ? "Volver a verificar requisitos ahora" : "Re-check Installed SDKs Now",
+               es ? "DIAGNOSTICO" : "DIAGNOSTICS",
+               es ? "Escanea System32, Registro de Windows, Vulkan y carpeta webcam_ai."
+                  : "Scans System32, Windows Registry, Vulkan loader, and webcam_ai folder.",
+               es ? "Verificar" : "Verify", [this, es]() {
+                 applehead::prereqs::RefreshAll(es);
+                 RefreshDevices();
+               });
+    add_action("req_web_v1",
+               es ? "Abrir pagina oficial Microsoft Kinect SDK 1.8"
+                  : "Open Microsoft Kinect SDK 1.8 Page",
+               "KINECT V1", "https://www.microsoft.com/en-us/download/details.aspx?id=40278",
+               es ? "Abrir" : "Open",
+               []() { applehead::prereqs::OpenOfficialPage(applehead::prereqs::PrereqId::kKinectSdk18); });
+    add_action("req_web_v2",
+               es ? "Abrir pagina oficial Microsoft Kinect SDK 2.0"
+                  : "Open Microsoft Kinect SDK 2.0 Page",
+               "KINECT V2", "https://www.microsoft.com/en-us/download/details.aspx?id=44561",
+               es ? "Abrir" : "Open",
+               []() { applehead::prereqs::OpenOfficialPage(applehead::prereqs::PrereqId::kKinectSdk20); });
   }
 
   std::vector<int> interactive_indices;
@@ -2773,7 +3032,7 @@ void LauncherHubDialog::DrawSettingsTab(float w, float h, float scale, bool es, 
     DrawKeyCap(dl, ImVec2(sx + shsz.x + 8.0f * scale, ky), 20.0f * scale, rz, mono, 11.0f * scale,
                scale);
 
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 8; ++i) {
       const float ry = top_y + 38.0f * scale + static_cast<float>(i) * 44.0f * scale;
       const float rw = left_w - 6.0f * scale;
       const float rh = 38.0f * scale;

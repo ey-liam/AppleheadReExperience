@@ -46,3 +46,12 @@ Componentes principales incluidos por `NativeXRenderer` (cada uno conserva su li
 - **RecompLauncher**: https://github.com/elripalda/RecompLauncher  --  Estandar abierto de manifiesto `recomplauncher.json`, integracion de launchers, Looks y soporte runtime de DLSS.
 - **Quiver Launcher**: https://quiverlauncher.com  --  Launcher de recompilaciones y API de validacion automatica de lanzamientos compatible con `recomplauncher.json` y variables `QUIVERLAUNCHER` / `QUIVER_DATA`.
 - **RecompAchievements**: https://github.com/elripalda/RecompAchievements  --  Licencia **Recomp Achievements License 1.1**, Copyright (c) 2026 Ripalda (`thirdparty/recomp-achievements/`). Puente nativo `x360` de logros hacia RecompLauncher, con componentes MIT incluidos (**rcheevos** y **cJSON**).
+
+## 7. Kinect v2, Legacy Sensor Open Source, Webcam IA y herramientas de analisis
+
+- **Legacy Sensor Open Source (`VexorstudioitsVexorOpenSource`)**: https://github.com/VexorstudioitsVexorOpenSource/LegacySensorOpenSource y https://itsvexor.github.io/LegacySensor/  --  Licencia **MIT**. Referencia del formato de memoria compartida (`LegacyWebcamKinectPoseV2`/`V1`, `LegacyWebcamKinectImageV2`/`V1`) y pipeline basado en MoveNet MultiPose.
+- **ONNX Runtime v1.20.1 (`microsoft/onnxruntime`)**: https://github.com/microsoft/onnxruntime  --  Licencia **MIT** (`thirdparty/onnxruntime/LICENSE`). Cabecera C API `thirdparty/onnxruntime/onnxruntime_c_api.h` incluida para carga dinamica opcional de `onnxruntime.dll` / `libonnxruntime.so` / `libonnxruntime.dylib`.
+- **MoveNet MultiPose Lightning**: Modelo de estimacion de postura multiusuario (Google Research, licencia **Apache 2.0**), descargado bajo demanda por el usuario para el modo Webcam IA.
+- **LegacyDownloader (`VenB304/LegacyDownloader`)**: https://github.com/VenB304/LegacyDownloader  --  Referencia de flujo de comprobacion y descarga asistida de SDKs y dependencias oficiales para juegos de ritmo/camara en PC.
+- **Ghidra (`NationalSecurityAgency/ghidra`)**: https://github.com/NationalSecurityAgency/ghidra  --  Licencia **Apache 2.0**, National Security Agency. Herramienta de ingenieria inversa empleada para documentar estructuras internas del motor Yeti / Shape360.
+- **Microsoft Kinect for Windows SDK v1.8 y SDK v2.0 (1409)**: Componentes oficiales de Microsoft Corporation descargados e instalados directamente por el usuario final; no se redistribuyen binarios propietarios (`Kinect10.dll` / `Kinect20.dll`) dentro de este repositorio ni en los paquetes de lanzamiento.
